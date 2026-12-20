@@ -246,14 +246,28 @@ fn persistent_accept_failure_is_an_error() {
 // req: DEV-006
 #[test]
 fn unwritable_recording_stops_accepting_without_hanging() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let (addr, proxy_thread) = proxy("127.0.0.1:1", dir.path(), 5);
-    let mut client = TcpStream::connect(&addr).unwrap();
-    let mut got = Vec::new();
-    client.read_to_end(&mut got).unwrap(); // EOF: the client was dropped, not left dangling
-    proxy_thread.join().unwrap().unwrap();
-    assert_eq!(got, Vec::<u8>::new());
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A directory squatting on `000.c2s` makes File::create fail even for root. OUTDIR must be
+    // empty when `serve` validates it, so the squatter goes in afterwards; if it landed before
+    // validation `serve` returns Err and we retry. Ok therefore means the create-failure path ran.
+    for _ in 0..50 {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("rec");
+        let (addr, proxy_thread) = proxy("127.0.0.1:1", &out, 5);
+        while !out.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        std::fs::create_dir(out.join("000.c2s")).unwrap();
+        let mut got = Vec::new();
+        // EOF: the client was dropped, not left dangling
+        TcpStream::connect(&addr)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        if proxy_thread.join().unwrap().is_ok() {
+            assert_eq!(got, Vec::<u8>::new());
+            return;
+        }
+    }
+    panic!("squatter always landed before validation");
 }
