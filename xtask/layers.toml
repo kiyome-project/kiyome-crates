@@ -9,3 +9,5 @@ kiyome-core = 0
 kiyome-codec = 0
 
 kiyome-testkit = 1
+
+kiyome-raft = 3
