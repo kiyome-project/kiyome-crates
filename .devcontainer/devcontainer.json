@@ -3,7 +3,7 @@
   // "image" is rewritten by `./dev image build|sync` and the dev-image workflow so
   // it always matches devenv/image.lock.
   "name": "kiyome-crates",
-  "image": "ghcr.io/moser-systems/rsmad-dev@sha256:b795c730ba62ef6c0c091cfe9f24abc1eab7b84ebb66bd10c075f85b1423cd33",
+  "image": "ghcr.io/kiyome-project/kiyome-dev@sha256:d2da16552f10151efc6a8905cdc4d5c03a46aeaa99055229733d2a21afb441dc",
   "runArgs": ["--userns=keep-id", "--init"],
   "workspaceMount": "source=${localWorkspaceFolder},target=/work,type=bind,Z",
   "workspaceFolder": "/work",
