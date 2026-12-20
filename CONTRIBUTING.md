@@ -28,6 +28,7 @@ Everything runs in the pinned Podman image (`devenv/image.lock`). The host needs
 ./dev cargo fmt --all
 ./dev cargo xtask layers           # crate layering
 ./dev cargo xtask trace            # requirement traceability report
+./dev cargo xtask wire-capture LISTEN UPSTREAM OUTDIR  # recording TCP proxy
 ./dev bats devenv/tests            # tests for ./dev
 ```
 

@@ -152,3 +152,26 @@ fn mutation_score_gate() {
         .code(1)
         .stdout_contains("score 50.00% is below 85.00%");
 }
+
+// req: DEV-006
+#[test]
+fn wire_capture_subcommand_is_wired() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "wire-capture",
+        "127.0.0.1:0",
+        "127.0.0.1:1",
+        "cap",
+        "--max-connections",
+        "0",
+    ];
+    xtask(&args, Some(dir.path()))
+        .success()
+        .stdout_contains("wire-capture: 127.0.0.1:0");
+    assert!(dir.path().join("cap").is_dir());
+    xtask(
+        &["wire-capture", "not-an-address", "127.0.0.1:1", "cap2"],
+        Some(dir.path()),
+    )
+    .code(1);
+}

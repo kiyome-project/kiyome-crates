@@ -13,6 +13,7 @@
 //! | `fixtures` | 02 §3, 08 §5: record and diff black-box API fixtures |
 //! | `schema-check` | 02 §3, 04 §4: captured objects against the wire schema |
 //! | `structs-gen` | 03 §2: wire types generated from the wire schema |
+//! | `wire-capture` | recording TCP proxy for raw wire captures |
 //!
 //! A product adds its own `fixtures <sub>` commands by matching them in its binary
 //! before delegating to [`run`]; the items of [`fixtures`] are public for that.
@@ -28,6 +29,7 @@ pub mod similarity;
 pub mod structs_gen;
 pub mod trace;
 pub mod vendor;
+pub mod wire_capture;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -117,11 +119,23 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Recording TCP proxy: connection k is written to OUTDIR/{k:03}.c2s and .s2c.
+    WireCapture(WireCaptureArgs),
     /// Record and compare black-box API fixtures.
     Fixtures {
         #[command(subcommand)]
         command: FixturesCommand,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct WireCaptureArgs {
+    listen: String,
+    upstream: String,
+    outdir: PathBuf,
+    /// Stop after this many connections have finished.
+    #[arg(long)]
+    max_connections: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -277,8 +291,26 @@ fn execute(command: Command, root: &Path, out: &mut dyn Write) -> Result<()> {
             writeln!(out, "{}", structs_gen::run(root, config.schema()?, check)?)?;
             Ok(())
         }
+        Command::WireCapture(args) => wire_capture_command(args, root, out),
         Command::Fixtures { command } => fixtures_command(command, root, out),
     }
+}
+
+fn wire_capture_command(args: WireCaptureArgs, root: &Path, out: &mut dyn Write) -> Result<()> {
+    let WireCaptureArgs {
+        listen,
+        upstream,
+        outdir,
+        max_connections,
+    } = args;
+    let listener =
+        std::net::TcpListener::bind(&listen).with_context(|| format!("listen on {listen}"))?;
+    writeln!(
+        out,
+        "wire-capture: {listen} -> {upstream}, recording to {}",
+        outdir.display()
+    )?;
+    wire_capture::serve(listener, &upstream, &root.join(outdir), max_connections)
 }
 
 fn schema_check(root: &Path, out: &mut dyn Write) -> Result<()> {

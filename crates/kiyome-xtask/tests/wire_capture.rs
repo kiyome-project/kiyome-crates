@@ -1,0 +1,179 @@
+//! The recording proxy against loopback upstreams.
+
+#![allow(clippy::unwrap_used)] // test-only crate
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::Path;
+use std::thread::{self, JoinHandle};
+
+use kiyome_xtask::wire_capture::serve;
+
+/// An upstream that echoes every connection until EOF, `n` connections in total.
+fn echo_upstream(n: usize) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = thread::spawn(move || {
+        let conns: Vec<_> = (0..n)
+            .map(|_| {
+                let (s, _) = listener.accept().unwrap();
+                thread::spawn(move || {
+                    std::io::copy(&mut &s, &mut &s).unwrap();
+                    s.shutdown(Shutdown::Write).unwrap();
+                })
+            })
+            .collect();
+        for c in conns {
+            c.join().unwrap();
+        }
+    });
+    (addr, handle)
+}
+
+/// Starts the proxy for `max` connections; returns its address and the serve thread.
+fn proxy(upstream: &str, out: &Path, max: usize) -> (String, JoinHandle<anyhow::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (upstream, out) = (upstream.to_owned(), out.to_owned());
+    let handle = thread::spawn(move || serve(listener, &upstream, &out, Some(max)));
+    (addr, handle)
+}
+
+/// Sends `payload`, half-closes and returns everything echoed back.
+fn round_trip(addr: &str, payload: Vec<u8>) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let sender = thread::spawn(move || {
+        writer.write_all(&payload).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+    });
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).unwrap();
+    sender.join().unwrap();
+    got
+}
+
+fn xorshift(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+// req: DEV-006
+#[test]
+fn records_both_directions_byte_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (up, up_thread) = echo_upstream(1);
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 1);
+    let payload = xorshift(0x9E37_79B9_7F4A_7C15, 1 << 20);
+    assert_eq!(round_trip(&addr, payload.clone()), payload);
+    proxy_thread.join().unwrap().unwrap();
+    up_thread.join().unwrap();
+    assert_eq!(std::fs::read(dir.path().join("000.c2s")).unwrap(), payload);
+    assert_eq!(std::fs::read(dir.path().join("000.s2c")).unwrap(), payload);
+}
+
+// req: DEV-006
+#[test]
+fn half_close_reaches_the_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = upstream.local_addr().unwrap().to_string();
+    let up_thread = thread::spawn(move || {
+        let (mut s, _) = upstream.accept().unwrap();
+        let mut seen = Vec::new();
+        s.read_to_end(&mut seen).unwrap(); // returns only if EOF was forwarded
+        s.write_all(b"reply").unwrap();
+        seen
+    });
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 1);
+    let mut client = TcpStream::connect(&addr).unwrap();
+    client.write_all(b"hello").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"reply");
+    assert_eq!(up_thread.join().unwrap(), b"hello");
+    proxy_thread.join().unwrap().unwrap();
+}
+
+// req: DEV-006
+#[test]
+fn connections_are_numbered_in_accept_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (up, up_thread) = echo_upstream(3);
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 3);
+    for k in 0..3u8 {
+        assert_eq!(round_trip(&addr, vec![k; 4]), vec![k; 4]);
+    }
+    proxy_thread.join().unwrap().unwrap();
+    up_thread.join().unwrap();
+    for k in 0..3u8 {
+        let c2s = dir.path().join(format!("{k:03}.c2s"));
+        assert_eq!(std::fs::read(c2s).unwrap(), vec![k; 4]);
+    }
+}
+
+// req: DEV-006
+#[test]
+fn concurrent_connections_do_not_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (up, up_thread) = echo_upstream(8);
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 8);
+    let clients: Vec<_> = (0..8u64)
+        .map(|i| {
+            let addr = addr.clone();
+            thread::spawn(move || {
+                let payload = xorshift(i + 1, 64 * 1024);
+                assert_eq!(round_trip(&addr, payload.clone()), payload);
+                payload
+            })
+        })
+        .collect();
+    let mut sent: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    proxy_thread.join().unwrap().unwrap();
+    up_thread.join().unwrap();
+    let mut recorded = Vec::new();
+    for k in 0..8 {
+        let c2s = std::fs::read(dir.path().join(format!("{k:03}.c2s"))).unwrap();
+        let s2c = std::fs::read(dir.path().join(format!("{k:03}.s2c"))).unwrap();
+        assert_eq!(c2s, s2c);
+        recorded.push(c2s);
+    }
+    sent.sort();
+    recorded.sort();
+    assert_eq!(sent, recorded);
+}
+
+// req: DEV-006
+#[test]
+fn non_empty_outdir_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stale"), b"x").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err = serve(listener, "127.0.0.1:1", dir.path(), Some(1)).unwrap_err();
+    assert!(err.to_string().contains(&dir.path().display().to_string()));
+}
+
+// req: DEV-006
+#[test]
+fn unreachable_upstream_is_skipped_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 1);
+    let mut got = Vec::new();
+    TcpStream::connect(&addr)
+        .unwrap()
+        .read_to_end(&mut got)
+        .unwrap();
+    proxy_thread.join().unwrap().unwrap();
+    assert_eq!(got, b"");
+}
