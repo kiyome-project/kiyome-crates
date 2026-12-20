@@ -1,0 +1,5 @@
+.DS_Store
+*.profraw
+/mutants.out*
+/target
+lcov.info

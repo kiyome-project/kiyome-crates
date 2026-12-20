@@ -1,0 +1,28 @@
+{
+  // Dev Containers configuration (docs/spec/13-dev-environment.md, DEV-005).
+  // "image" is rewritten by `./dev image build|sync` and the dev-image workflow so
+  // it always matches devenv/image.lock.
+  "name": "kiyome-crates",
+  "image": "ghcr.io/moser-systems/rsmad-dev@sha256:b795c730ba62ef6c0c091cfe9f24abc1eab7b84ebb66bd10c075f85b1423cd33",
+  "runArgs": ["--userns=keep-id", "--init"],
+  "workspaceMount": "source=${localWorkspaceFolder},target=/work,type=bind,Z",
+  "workspaceFolder": "/work",
+  "mounts": [
+    "source=kiyome-cargo-registry,target=/opt/cargo/registry,type=volume",
+    "source=kiyome-cargo-git,target=/opt/cargo/git,type=volume",
+    "source=kiyome-crates-target,target=/cache/target,type=volume",
+    "source=kiyome-crates-playwright,target=/cache/playwright,type=volume"
+  ],
+  "containerEnv": { "HOME": "/home/dev" },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "timonwong.shellcheck",
+        "jetmore.vscode-bats"
+      ],
+      "settings": { "dev.containers.dockerPath": "podman" }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+# cargo-deny configuration (docs/spec/08-testing.md §7, supply chain).
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerabilities fail; unmaintained/unsound are reviewed.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Allow-list per spec 08 §7. BUSL and other source-available licenses are not allowed.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+# The allow-list anticipates future dependencies.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates are Apache-2.0 but unpublished.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # TLS must use rustls + aws-lc-rs (DEP-5).
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  { name = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

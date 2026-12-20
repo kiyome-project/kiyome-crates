@@ -1,0 +1,207 @@
+#!/bin/sh
+# kiyome dev wrapper: runs every dev tool inside the pinned Podman image.
+# Product values come from devenv/dev.conf. Host prerequisite: Podman only.
+#
+# Usage: ./dev [--privileged] <command> [args...]
+#   image build|pull|verify|sync
+#                             manage the dev image pinned in devenv/image.lock
+#   shell                     interactive shell in the container
+#   test [args]               cargo nextest run --workspace [args]
+#   cov [args]                coverage with gates (as in CI)
+#   compat-api [scenario...]  compat-api against a dev agent (default: the client-free scenarios)
+#   e2e [args]                Playwright UI suite
+#   fuzz <target> [args]      cargo fuzz run <target> on the pinned nightly
+#   compose <args>            podman compose with devenv/compose.yaml
+#   <any command...>          run that command in the container
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+PODMAN=${PODMAN:-podman}
+LOCK="$ROOT/devenv/image.lock"
+TOOLS="$ROOT/devenv/tools.toml"
+COMPOSE_FILE="$ROOT/devenv/compose.yaml"
+CONF="$ROOT/devenv/dev.conf"
+LOCAL_IMAGE=localhost/kiyome-dev
+COSIGN_IMAGE=${COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign:v3.1.3}
+PASSTHROUGH_ENV="CARGO_TERM_COLOR RUST_LOG RUST_BACKTRACE NEXTEST_PROFILE CARGO_BUILD_JOBS CI GITHUB_ACTIONS UPDATE_BASELINE"
+
+die() {
+    printf 'dev: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Read `key = "value"` from a flat TOML file.
+toml_get() {
+    file=$1
+    key=$2
+    sed -n "s/^${key}[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*\$/\1/p" "$file" | head -n 1
+}
+
+# Prints the image reference to run, as pinned in devenv/image.lock.
+image_ref() {
+    [ -f "$LOCK" ] || die "devenv/image.lock not found; run './dev image build' or './dev image pull'"
+    image=$(toml_get "$LOCK" image)
+    digest=$(toml_get "$LOCK" digest)
+    [ -n "$image" ] || die "devenv/image.lock: missing 'image'"
+    case $digest in
+        sha256:????????????????????????????????????????????????????????????????) ;;
+        *) die "devenv/image.lock: 'digest' must be sha256:<64 hex>" ;;
+    esac
+    if [ "$image" = "$LOCAL_IMAGE" ]; then
+        # Local builds have no registry digest; run by image ID.
+        printf '%s\n' "${digest#sha256:}"
+    else
+        printf '%s@%s\n' "$image" "$digest"
+    fi
+}
+
+write_lock() {
+    cat >"$LOCK" <<EOF
+# Pinned dev image (DEV-003). Managed by './dev image build' and the dev-image workflow.
+image = "$1"
+digest = "$2"
+EOF
+    sync_devcontainer
+}
+
+# Points .devcontainer/devcontainer.json at the pinned image (DEV-005).
+sync_devcontainer() {
+    file="$ROOT/.devcontainer/devcontainer.json"
+    [ -f "$file" ] || return 0
+    ref=$(image_ref)
+    sed "s|^\(  \"image\": \"\).*\(\",\)\$|\1$ref\2|" "$file" >"$file.tmp"
+    mv "$file.tmp" "$file"
+}
+
+# Prints podman's registry auth file, if any (same format cosign reads as Docker config).
+auth_file() {
+    for f in "${REGISTRY_AUTH_FILE:-}" "${XDG_RUNTIME_DIR:-}/containers/auth.json" \
+        "$HOME/.config/containers/auth.json" "$HOME/.docker/config.json"; do
+        if [ -n "$f" ] && [ -f "$f" ]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Converts every `key = "value"` in tools.toml into `--build-arg KEY=value`.
+build_args() {
+    sed -n 's/^\([a-z0-9_]*\)[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1 \2/p' "$TOOLS" |
+        while IFS=" " read -r key value; do
+            printf -- '--build-arg\n%s=%s\n' "$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')" "$value"
+        done
+}
+
+cmd_image() {
+    sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case $sub in
+        build)
+            rust=$(toml_get "$TOOLS" rust_version)
+            tag="$LOCAL_IMAGE:$rust-local"
+            # --format docker: the OCI format ignores SHELL, which would drop pipefail.
+            # shellcheck disable=SC2046 # word splitting on newline-separated args is intended
+            (IFS='
+'
+                exec "$PODMAN" build --format docker -f "$ROOT/devenv/Containerfile" -t "$tag" $(build_args) "$@" "$ROOT/devenv")
+            id=$("$PODMAN" image inspect --format '{{.Id}}' "$tag")
+            case $id in sha256:*) ;; *) id="sha256:$id" ;; esac
+            write_lock "$LOCAL_IMAGE" "$id"
+            printf 'dev: pinned %s (%s) in devenv/image.lock\n' "$tag" "$id"
+            ;;
+        pull)
+            ref=$(image_ref)
+            [ "$(toml_get "$LOCK" image)" != "$LOCAL_IMAGE" ] || die "image.lock pins a local build; nothing to pull"
+            "$PODMAN" pull "$ref"
+            ;;
+        verify)
+            ref=$(image_ref)
+            [ "$(toml_get "$LOCK" image)" != "$LOCAL_IMAGE" ] || die "image.lock pins a local build; it is not signed"
+            identity=${COSIGN_IDENTITY_REGEXP:-'^https://github.com/kiyome-project/kiyome-crates/\.github/workflows/dev-image\.yml@.+$'}
+            # cosign runs in a container; give it podman's registry login (read-only).
+            set --
+            if auth=$(auth_file); then
+                set -- --security-opt label=disable --volume "$auth:/cosign-auth/config.json:ro" --env DOCKER_CONFIG=/cosign-auth
+            fi
+            "$PODMAN" run --rm "$@" "$COSIGN_IMAGE" verify \
+                --certificate-identity-regexp "$identity" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "$ref"
+            ;;
+        sync) sync_devcontainer ;;
+        *) die "usage: ./dev image build|pull|verify|sync" ;;
+    esac
+}
+
+# Runs a command inside the dev image. $PRIVILEGED=1 adds privileged flags (DEV-007).
+run_in_container() {
+    [ -f "$CONF" ] || die "devenv/dev.conf missing"
+    product=$(toml_get "$CONF" product)
+    [ -n "$product" ] || die "devenv/dev.conf: missing 'product'"
+    ref=$(image_ref)
+    set -- "$ref" "$@"
+    for name in $PASSTHROUGH_ENV; do
+        eval "isset=\${$name+x}"
+        # shellcheck disable=SC2154 # isset is assigned by eval
+        if [ -n "$isset" ]; then
+            set -- --env "$name" "$@"
+        fi
+    done
+    set -- \
+        --volume "$ROOT:/work${DEV_VOLUME_OPTS-:Z}" \
+        --workdir /work \
+        --volume kiyome-cargo-registry:/opt/cargo/registry \
+        --volume kiyome-cargo-git:/opt/cargo/git \
+        --volume "$product-target:/cache/target" \
+        --volume "$product-playwright:/cache/playwright" \
+        "$@"
+    if [ "${PRIVILEGED:-0}" = 1 ]; then
+        set -- --privileged --cgroupns=private "$@"
+    else
+        set -- --userns=keep-id "$@"
+    fi
+    if [ -t 0 ] && [ -t 1 ]; then
+        set -- --tty "$@"
+    fi
+    exec "$PODMAN" run --rm --init --interactive "$@"
+}
+
+PRIVILEGED=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --privileged) PRIVILEGED=1; shift ;;
+        -h | --help | help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+
+cmd=$1
+shift
+case $cmd in
+    image) cmd_image "$@" ;;
+    shell) run_in_container bash "$@" ;;
+    test) run_in_container cargo nextest run --workspace "$@" ;;
+    cov) run_in_container devenv/scripts/coverage.sh "$@" ;;
+    compat-api) run_in_container devenv/scripts/compat-api.sh "$@" ;;
+    e2e)
+        [ -f "$ROOT/ui/playwright.config.ts" ] || die "no UI E2E suite yet (ui/playwright.config.ts missing; spec 11 Phase 3)"
+        # shellcheck disable=SC2016 # expanded inside the container
+        run_in_container sh -c 'cd ui && npm ci --silent --no-audit --no-fund && exec npx playwright test "$@"' e2e "$@"
+        ;;
+    fuzz)
+        [ $# -gt 0 ] || die "usage: ./dev fuzz <target> [args]"
+        # shellcheck disable=SC2016 # expanded inside the container
+        run_in_container sh -c 'exec cargo "+$RSMAD_NIGHTLY" fuzz run "$@"' fuzz "$@"
+        ;;
+    compose) exec "$PODMAN" compose --file "$COMPOSE_FILE" "$@" ;;
+    *) run_in_container "$cmd" "$@" ;;
+esac

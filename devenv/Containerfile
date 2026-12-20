@@ -1,0 +1,140 @@
+# kiyome dev image (docs/spec/13-dev-environment.md, DEV-002).
+# Every version comes from dev/tools.toml via --build-arg. Build with `./dev image build`.
+
+ARG DEBIAN_IMAGE
+FROM ${DEBIAN_IMAGE} AS base
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl git xz-utils unzip zstd \
+      build-essential pkg-config clang lld cmake \
+      musl-tools python3 python3-venv jq \
+ && if [ "$(uname -m)" = "x86_64" ]; then apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+    else apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross; fi \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    CARGO_TARGET_DIR=/cache/target \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    PATH=/opt/cargo/bin:/opt/node/bin:/opt/go/bin:/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# ---------------------------------------------------------------- Rust toolchains
+FROM base AS rust
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG RUST_VERSION
+ARG RUST_NIGHTLY
+RUN arch="$(uname -m)" \
+ && curl -fsSL "https://static.rust-lang.org/rustup/dist/${arch}-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+      --component rustfmt,clippy,llvm-tools,rust-src \
+ && rustup target add --toolchain "${RUST_VERSION}" \
+      x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
+ && rustup toolchain install "${RUST_NIGHTLY}" --profile minimal --component llvm-tools,miri,rust-src \
+ && rm /tmp/rustup-init
+
+# ---------------------------------------------------------------- Cargo tools
+FROM rust AS cargo-tools
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG CARGO_BINSTALL
+ARG CARGO_NEXTEST
+ARG CARGO_LLVM_COV
+ARG CARGO_MUTANTS
+ARG CARGO_DENY
+ARG CARGO_AUDIT
+ARG CARGO_MACHETE
+ARG CARGO_SEMVER_CHECKS
+ARG CARGO_HACK
+ARG CARGO_FUZZ
+ARG TYPOS_CLI
+ARG CARGO_DIST
+RUN curl -fsSL "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL}/cargo-binstall-$(uname -m)-unknown-linux-musl.tgz" \
+      | tar -xz -C "${CARGO_HOME}/bin" \
+ && cargo binstall --no-confirm --locked --disable-telemetry \
+      "cargo-nextest@${CARGO_NEXTEST}" \
+      "cargo-llvm-cov@${CARGO_LLVM_COV}" \
+      "cargo-mutants@${CARGO_MUTANTS}" \
+      "cargo-deny@${CARGO_DENY}" \
+      "cargo-audit@${CARGO_AUDIT}" \
+      "cargo-machete@${CARGO_MACHETE}" \
+      "cargo-semver-checks@${CARGO_SEMVER_CHECKS}" \
+      "cargo-hack@${CARGO_HACK}" \
+      "cargo-fuzz@${CARGO_FUZZ}" \
+      "typos-cli@${TYPOS_CLI}" \
+      "cargo-dist@${CARGO_DIST}" \
+ && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
+
+# ---------------------------------------------------------------- Other tools
+FROM base AS tools
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG NODE_VERSION
+ARG PROTOC_VERSION
+ARG BATS_VERSION
+ARG SHELLCHECK_VERSION
+ARG HADOLINT_VERSION
+ARG DIFF_COVER_VERSION
+RUN mkdir -p /opt/tools/bin /opt/node \
+ && case "$(uname -m)" in \
+      x86_64)  node_arch=x64;   protoc_arch=x86_64;  sc_arch=x86_64;  hl_arch=x86_64 ;; \
+      aarch64) node_arch=arm64; protoc_arch=aarch_64; sc_arch=aarch64; hl_arch=arm64 ;; \
+      *) echo "unsupported arch" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+      | tar -xJ -C /opt/node --strip-components=1 \
+ && curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${protoc_arch}.zip" \
+ && unzip -q /tmp/protoc.zip -d /opt/tools bin/protoc 'include/*' && rm /tmp/protoc.zip \
+ && curl -fsSL "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" | tar -xz -C /tmp \
+ && "/tmp/bats-core-${BATS_VERSION}/install.sh" /opt/tools && rm -rf "/tmp/bats-core-${BATS_VERSION}" \
+ && curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${sc_arch}.tar.xz" \
+      | tar -xJ -C /tmp && mv "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /opt/tools/bin/ && rm -rf /tmp/shellcheck-* \
+ && curl -fsSL -o /opt/tools/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-${hl_arch}" \
+ && chmod +x /opt/tools/bin/hadolint \
+ && python3 -m venv /opt/tools/venv \
+ && /opt/tools/venv/bin/pip install --no-cache-dir "diff-cover==${DIFF_COVER_VERSION}" \
+ && ln -s /opt/tools/venv/bin/diff-cover /opt/tools/bin/diff-cover
+
+# ---------------------------------------------------------------- Go (reference implementation for differential tests)
+FROM base AS go
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GO_VERSION
+RUN case "$(uname -m)" in x86_64) go_arch=amd64 ;; aarch64) go_arch=arm64 ;; *) exit 1 ;; esac \
+ && mkdir -p /opt/go \
+ && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" | tar -xz -C /opt/go --strip-components=1
+
+# ---------------------------------------------------------------- Final image
+FROM base AS final
+ARG PLAYWRIGHT_VERSION
+COPY --from=rust /opt/rustup /opt/rustup
+COPY --from=cargo-tools /opt/cargo /opt/cargo
+COPY --from=tools /opt/node /opt/node
+COPY --from=tools /opt/tools /opt/tools
+COPY --from=go /opt/go /opt/go
+
+# Playwright + browsers (UI E2E only, spec 07 §5). The package is installed globally so
+# tests can `import '@playwright/test'` without a node_modules checkout.
+RUN npm install -g --no-fund --no-audit "@playwright/test@${PLAYWRIGHT_VERSION}" \
+ && npx --yes "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium firefox webkit \
+ && rm -rf /root/.npm /var/lib/apt/lists/*
+
+# Caches are named volumes (DEV-004). Podman copies mode bits to a fresh volume, so
+# world-writable mount points let the host user (--userns=keep-id) write into them.
+RUN mkdir -p /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /home/dev /work \
+ && chmod 1777 /cache /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /home/dev \
+ && chmod -R a+rwX /opt/rustup
+
+ENV HOME=/home/dev \
+    NPM_CONFIG_CACHE=/cache/playwright/npm \
+    GOPATH=/cache/go \
+    GOCACHE=/cache/go/build \
+    GOTOOLCHAIN=local \
+    GOTELEMETRY=off \
+    RSMAD_DEV_IMAGE=1
+ARG RUST_NIGHTLY
+ENV RSMAD_NIGHTLY=${RUST_NIGHTLY}
+
+WORKDIR /work
+CMD ["bash"]

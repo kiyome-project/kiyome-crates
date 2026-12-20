@@ -1,0 +1,4 @@
+# Pinned toolchain (spec 09). Must match devenv/tools.toml `rust_version`.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy", "llvm-tools", "rust-src"]
