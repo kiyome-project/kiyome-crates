@@ -16,10 +16,19 @@ use serde::ser::{self, Serialize};
 use crate::error::{Error, Result};
 use crate::write;
 
+/// Encoder options. The default is Nomad's (ronin's) rules.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Write non-negative values of signed integers in the smallest
+    /// *unsigned* form, as Consul does (`docs/protocol/rpc.md` §4).
+    pub positive_signed_as_unsigned: bool,
+}
+
 /// Serializes into a byte buffer.
 #[derive(Debug, Default)]
 pub struct Serializer {
     out: Vec<u8>,
+    opts: Options,
 }
 
 impl Serializer {
@@ -29,6 +38,15 @@ impl Serializer {
         Self::default()
     }
 
+    /// A serializer with an empty buffer and the given options.
+    #[must_use]
+    pub fn with_options(opts: Options) -> Self {
+        Self {
+            out: Vec::new(),
+            opts,
+        }
+    }
+
     /// The encoded bytes.
     #[must_use]
     pub fn into_inner(self) -> Vec<u8> {
@@ -36,8 +54,8 @@ impl Serializer {
     }
 }
 
-fn encode<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut s = Serializer::new();
+fn encode<T: ?Sized + Serialize>(value: &T, opts: Options) -> Result<Vec<u8>> {
+    let mut s = Serializer::with_options(opts);
     value.serialize(&mut s)?;
     Ok(s.out)
 }
@@ -54,6 +72,7 @@ impl Collection<'_> {
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         let mut inner = Serializer {
             out: std::mem::take(&mut self.body),
+            opts: self.ser.opts,
         };
         let result = value.serialize(&mut inner);
         self.body = inner.out;
@@ -131,7 +150,10 @@ impl<'a> ser::Serializer for &'a mut Serializer {
     }
 
     fn serialize_i64(self, v: i64) -> Result<()> {
-        write::int(&mut self.out, v);
+        match u64::try_from(v) {
+            Ok(u) if self.opts.positive_signed_as_unsigned => write::uint(&mut self.out, u),
+            _ => write::int(&mut self.out, v),
+        }
         Ok(())
     }
 
@@ -372,7 +394,7 @@ impl ser::SerializeStruct for Struct<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.fields.push((key, encode(value)?));
+        self.fields.push((key, encode(value, self.ser.opts)?));
         Ok(())
     }
 

@@ -13,6 +13,9 @@
 //! - maps keep their iteration order (Go writes its maps in random order, so
 //!   decode them into an order-preserving map to re-encode identically).
 //!
+//! [`Options`] switches the encoder to Consul's rule: non-negative signed
+//! integers take the unsigned forms (`to_vec_with`).
+//!
 //! [`Value`] is a generic value that keeps all of this, for framing layers,
 //! unknown snapshot records and tooling.
 //!
@@ -35,7 +38,7 @@ mod write;
 
 pub use de::{Deserializer, MAX_DEPTH};
 pub use error::{Error, Result};
-pub use ser::Serializer;
+pub use ser::{Options, Serializer};
 pub use value::Value;
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +49,16 @@ use serde::{Deserialize, Serialize};
 /// Fails if the value has no msgpack form (a 128-bit integer beyond 64 bits,
 /// a collection longer than `u32::MAX`) or its `Serialize` impl fails.
 pub fn to_vec<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut s = Serializer::new();
+    to_vec_with(value, Options::default())
+}
+
+/// Encodes a value with the given [`Options`] (Consul: unsigned forms for
+/// non-negative signed integers).
+///
+/// # Errors
+/// As [`to_vec`].
+pub fn to_vec_with<T: ?Sized + Serialize>(value: &T, opts: Options) -> Result<Vec<u8>> {
+    let mut s = Serializer::with_options(opts);
     value.serialize(&mut s)?;
     Ok(s.into_inner())
 }
