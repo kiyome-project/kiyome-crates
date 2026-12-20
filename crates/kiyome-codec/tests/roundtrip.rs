@@ -429,3 +429,33 @@ fn value_accessors_and_foreign_deserializers() {
         Value::deserialize(IntoDeserializer::<DeError>::into_deserializer(1i128)).unwrap_err();
     assert!(err.to_string().contains("any msgpack value"));
 }
+
+// req: WIRE-007
+#[test]
+fn declared_lengths_do_not_drive_preallocation() {
+    // A huge declared length with a few bytes of input is an error, not an allocation.
+    let mut huge = vec![0xdd, 0xff, 0xff, 0xff, 0xff];
+    huge.extend([0xc0; 8]);
+    assert!(from_slice::<Value>(&huge).is_err());
+
+    // The declared length is honest here, but the up-front reservation is capped
+    // (1 MiB of elements), so the vector grew by doubling and has spare capacity.
+    let n: u32 = 100_000;
+    let mut honest = vec![0xdd];
+    honest.extend(n.to_be_bytes());
+    honest.extend(std::iter::repeat_n(0xc0, n as usize));
+    let Value::Array(items) = from_slice::<Value>(&honest).unwrap() else {
+        panic!("expected an array");
+    };
+    assert_eq!(items.len(), n as usize);
+    assert!(items.capacity() > items.len());
+
+    let mut map = vec![0xdf];
+    map.extend(n.to_be_bytes());
+    map.extend(std::iter::repeat_n(0xc0, 2 * n as usize));
+    let Value::Map(entries) = from_slice::<Value>(&map).unwrap() else {
+        panic!("expected a map");
+    };
+    assert_eq!(entries.len(), n as usize);
+    assert!(entries.capacity() > entries.len());
+}

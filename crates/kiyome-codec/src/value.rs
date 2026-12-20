@@ -103,6 +103,14 @@ impl Serialize for Value {
     }
 }
 
+/// Up-front reservation for a decoded collection: the declared length, bounded
+/// to 1 MiB of elements like serde's own collections, so a lying length prefix
+/// cannot force a large allocation (nested values multiply the damage).
+fn capped<T>(hint: Option<usize>) -> usize {
+    hint.unwrap_or(0)
+        .min((1 << 20) / std::mem::size_of::<T>().max(1))
+}
+
 struct ValueVisitor;
 
 impl<'de> Visitor<'de> for ValueVisitor {
@@ -153,7 +161,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut items = Vec::with_capacity(capped::<Value>(seq.size_hint()));
         while let Some(item) = seq.next_element()? {
             items.push(item);
         }
@@ -161,7 +169,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        let mut entries = Vec::with_capacity(capped::<(Value, Value)>(map.size_hint()));
         while let Some(entry) = map.next_entry()? {
             entries.push(entry);
         }
