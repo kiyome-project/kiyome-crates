@@ -552,15 +552,36 @@ mod tests {
         assert_eq!(initial_capacity(10), 10);
     }
 
+    /// Serves `data`, then EOF, and records the largest read window offered.
+    struct ProbeReader {
+        max_window: usize,
+        data: &'static [u8],
+    }
+
+    impl AsyncRead for ProbeReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.max_window = self.max_window.max(buf.remaining());
+            let n = self.data.len().min(buf.remaining());
+            buf.put_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     // req: RFT-002
     #[tokio::test]
-    async fn truncated_frame_keeps_received_bytes_and_small_buffer() {
-        let mut input: &[u8] = &[1, 2, 3];
-        let mut buf = Vec::with_capacity(initial_capacity(64 << 20));
-        let err = fill(&mut input, 64 << 20, &mut buf).await.unwrap_err();
+    async fn read_payload_offers_only_a_small_read_window() {
+        let mut probe = ProbeReader {
+            max_window: 0,
+            data: &[1, 2, 3],
+        };
+        let err = read_payload(&mut probe, 64 << 20).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(buf, [1, 2, 3]);
-        assert!(buf.capacity() < 64 << 20);
+        assert!(probe.max_window <= INITIAL_CAPACITY, "{}", probe.max_window);
     }
 
     // req: RFT-002
