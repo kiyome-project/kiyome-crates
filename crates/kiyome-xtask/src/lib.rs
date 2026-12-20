@@ -13,7 +13,7 @@
 //! | `fixtures` | 02 §3, 08 §5: record and diff black-box API fixtures |
 //! | `schema-check` | 02 §3, 04 §4: captured objects against the wire schema |
 //! | `structs-gen` | 03 §2: wire types generated from the wire schema |
-//! | `wire-capture` | recording TCP proxy for raw wire captures |
+//! | `wire-capture` | unsu 13 DEV-006: recording TCP proxy for raw wire captures |
 //!
 //! A product adds its own `fixtures <sub>` commands by matching them in its binary
 //! before delegating to [`run`]; the items of [`fixtures`] are public for that.
