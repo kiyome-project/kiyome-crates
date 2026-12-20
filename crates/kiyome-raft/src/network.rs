@@ -91,9 +91,30 @@ where
     T: DeserializeOwned,
 {
     let len = checked_len(reader.read_u32().await?, max)?;
-    let mut buf = vec![0; len];
-    reader.read_exact(&mut buf).await?;
+    let buf = read_payload(reader, len).await?;
     postcard::from_bytes(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Initial payload capacity; the buffer grows only with bytes that arrive.
+const INITIAL_CAPACITY: usize = 16 * 1024;
+
+async fn read_payload<R: AsyncRead + Unpin>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(INITIAL_CAPACITY));
+    fill(reader, len, &mut buf).await?;
+    Ok(buf)
+}
+
+/// Reads exactly `len` bytes into `buf`, allocating only as data arrives.
+async fn fill<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    reader.take(len as u64).read_to_end(buf).await?;
+    if buf.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 /// Validates an incoming frame length against `max`.
@@ -518,6 +539,28 @@ mod tests {
         a.write_all(&[0xff]).await.unwrap();
         let err = read_frame::<_, String>(&mut b).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn truncated_frame_does_not_preallocate_announced_length() {
+        let len = 64 << 20;
+        let mut input: &[u8] = &[1, 2, 3];
+        let mut buf = Vec::with_capacity(INITIAL_CAPACITY);
+        let err = fill(&mut input, len, &mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(buf, [1, 2, 3]);
+        assert!(buf.capacity() < len);
+
+        let mut input: &[u8] = &[1, 2, 3];
+        let err = read_payload(&mut input, len).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let data = vec![7_u8; 40_000];
+        let mut input = data.as_slice();
+        assert_eq!(
+            read_payload(&mut input, 40_000).await.unwrap().len(),
+            40_000
+        );
     }
 
     #[test]

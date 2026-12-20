@@ -2,7 +2,7 @@
 //!
 //! It exercises the consensus layer in tests and the Phase 0 spike: storage
 //! conformance (openraft's suite), replication, snapshots and recovery. The
-//! product state machine (`kiyome-fsm`) will plug into the same traits.
+//! products' state machines (`ronin-fsm`, `unsu-fsm`) will plug into the same traits.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
