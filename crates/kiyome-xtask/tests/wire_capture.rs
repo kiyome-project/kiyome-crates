@@ -177,3 +177,44 @@ fn unreachable_upstream_is_skipped_and_counted() {
     proxy_thread.join().unwrap().unwrap();
     assert_eq!(got, b"");
 }
+
+// req: DEV-006
+#[test]
+fn client_reset_ends_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = upstream.local_addr().unwrap().to_string();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    // Sends a greeting, then never closes until released.
+    let up_thread = thread::spawn(move || {
+        let (mut s, _) = upstream.accept().unwrap();
+        s.write_all(b"hi").unwrap();
+        let _ = hold.recv();
+    });
+    let (addr, proxy_thread) = proxy(&up, dir.path(), 1);
+    let client = TcpStream::connect(&addr).unwrap();
+    client.peek(&mut [0u8; 1]).unwrap(); // greeting arrived, left unread
+    drop(client); // closing with unread data sends an RST
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::spawn(move || done.send(proxy_thread.join().unwrap()));
+    let served = finished.recv_timeout(std::time::Duration::from_secs(10));
+    release.send(()).unwrap();
+    up_thread.join().unwrap();
+    served.expect("serve hung after a client reset").unwrap();
+}
+
+// req: DEV-006
+#[test]
+fn accept_errors_are_survived() {
+    let dir = tempfile::tempdir().unwrap();
+    let (up, up_thread) = echo_upstream(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap(); // accept fails with WouldBlock until a client arrives
+    let addr = listener.local_addr().unwrap().to_string();
+    let out = dir.path().to_owned();
+    let proxy_thread = thread::spawn(move || serve(listener, &up, &out, Some(1)));
+    thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(round_trip(&addr, b"ok".to_vec()), b"ok");
+    proxy_thread.join().unwrap().unwrap();
+    up_thread.join().unwrap();
+}

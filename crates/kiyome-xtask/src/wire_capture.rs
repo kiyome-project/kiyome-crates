@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 /// Returns after `max` connections have finished (never, without `max`).
 ///
 /// # Errors
-/// `out` is not an empty directory, or accepting or creating a recording fails.
+/// `out` is not an empty directory, or creating a recording fails.
 pub fn serve(listener: TcpListener, upstream: &str, out: &Path, max: Option<usize>) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     if std::fs::read_dir(out)?.next().is_some() {
@@ -21,8 +21,14 @@ pub fn serve(listener: TcpListener, upstream: &str, out: &Path, max: Option<usiz
     }
     // Scoped threads join on exit and propagate panics.
     let served = thread::scope(|scope| -> Result<()> {
-        for k in 0..max.unwrap_or(usize::MAX) {
-            let (client, _) = listener.accept()?;
+        let mut k = 0;
+        while k < max.unwrap_or(usize::MAX) {
+            let Ok((client, _)) = listener.accept().inspect_err(|e| {
+                let _ = writeln!(std::io::stderr(), "wire-capture: accept: {e}");
+            }) else {
+                continue;
+            };
+            client.set_nonblocking(false)?; // may be inherited from the listener
             let c2s = File::create(out.join(format!("{k:03}.c2s")))?;
             let s2c = File::create(out.join(format!("{k:03}.s2c")))?;
             scope.spawn(move || {
@@ -30,6 +36,7 @@ pub fn serve(listener: TcpListener, upstream: &str, out: &Path, max: Option<usiz
                     let _ = writeln!(std::io::stderr(), "wire-capture: connection {k:03}: {e:#}");
                 }
             });
+            k += 1;
         }
         Ok(())
     });
@@ -41,17 +48,25 @@ fn proxy(client: &TcpStream, upstream: &str, c2s: File, s2c: File) -> Result<()>
     let server = TcpStream::connect(upstream).with_context(|| format!("connect {upstream}"))?;
     let (client_r, client_w) = (client.try_clone()?, client.try_clone()?);
     let (server_r, server_w) = (server.try_clone()?, server);
-    thread::scope(|scope| {
-        let up = scope.spawn(|| pump(client_r, server_w, c2s));
-        let down = pump(server_r, client_w, s2c);
-        up.join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
-            .and(down)
-    })
+    let mut up = Ok(());
+    let down = thread::scope(|scope| {
+        scope.spawn(|| up = pump(client_r, server_w, c2s));
+        pump(server_r, client_w, s2c)
+    });
+    up.and(down)
 }
 
-/// Copies `from` to `to` and `log`; at EOF half-closes `to`.
-fn pump(mut from: TcpStream, mut to: TcpStream, mut log: File) -> Result<()> {
+/// Copies `from` to `to` and `log`; at EOF half-closes `to`, on error closes both so the sibling ends.
+fn pump(mut from: TcpStream, mut to: TcpStream, log: File) -> Result<()> {
+    let copied = copy(&mut from, &mut to, log);
+    if copied.is_err() {
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = to.shutdown(Shutdown::Both);
+    }
+    copied
+}
+
+fn copy(from: &mut TcpStream, to: &mut TcpStream, mut log: File) -> Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = from.read(&mut buf)?;
