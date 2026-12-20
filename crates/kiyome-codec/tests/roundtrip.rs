@@ -331,6 +331,7 @@ fn value_accessors() {
     assert_eq!(v.get("Nope"), None);
     assert_eq!(Value::Nil.get("Seq"), None);
     assert_eq!(Value::Int(-1).as_u64(), None);
+    assert_eq!(Value::Nil.as_u64(), None);
     assert_eq!(Value::Int(3).as_u64(), Some(3));
     assert_eq!(Value::str("a").as_str(), Some("a"));
     assert_eq!(Value::Bool(true).as_str(), None);
@@ -373,4 +374,58 @@ proptest! {
         let _ = from_slice::<Value>(&input);
         let _ = from_slice::<Everything>(&input);
     }
+}
+
+// req: WIRE-007
+#[test]
+fn types_with_a_text_form_use_their_binary_form() {
+    let addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
+    let bytes = to_vec(&addr).unwrap();
+    assert_eq!(hex(&bytes), "940a000001");
+    assert_eq!(from_slice::<std::net::Ipv4Addr>(&bytes).unwrap(), addr);
+}
+
+// req: WIRE-007
+#[test]
+fn serialize_errors_raised_by_impls_become_messages() {
+    struct Bad;
+    impl Serialize for Bad {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("nope"))
+        }
+    }
+    assert!(matches!(to_vec(&Bad), Err(Error::Message(m)) if m == "nope"));
+}
+
+// req: WIRE-007
+#[test]
+fn value_accessors_and_foreign_deserializers() {
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error as DeError;
+
+    // A foreign self-describing format that reports options.
+    struct Opt(Option<u8>);
+    impl<'de> serde::Deserializer<'de> for Opt {
+        type Error = DeError;
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, DeError> {
+            match self.0 {
+                Some(n) => v.visit_some(n.into_deserializer()),
+                None => v.visit_none(),
+            }
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            struct enum identifier ignored_any
+        }
+    }
+    assert_eq!(Value::Int(5).as_u64(), Some(5));
+    assert_eq!(Value::Int(-1).as_u64(), None);
+    assert_eq!(Value::Nil.as_u64(), None);
+    assert_eq!(Value::deserialize(Opt(Some(7))).unwrap(), Value::Uint(7));
+    assert_eq!(Value::deserialize(Opt(None)).unwrap(), Value::Nil);
+    // i128 has no msgpack form: the visitor reports what it expects.
+    let err =
+        Value::deserialize(IntoDeserializer::<DeError>::into_deserializer(1i128)).unwrap_err();
+    assert!(err.to_string().contains("any msgpack value"));
 }
