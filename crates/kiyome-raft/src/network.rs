@@ -98,8 +98,12 @@ where
 /// Initial payload capacity; the buffer grows only with bytes that arrive.
 const INITIAL_CAPACITY: usize = 16 * 1024;
 
+fn initial_capacity(len: usize) -> usize {
+    len.min(INITIAL_CAPACITY)
+}
+
 async fn read_payload<R: AsyncRead + Unpin>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(len.min(INITIAL_CAPACITY));
+    let mut buf = Vec::with_capacity(initial_capacity(len));
     fill(reader, len, &mut buf).await?;
     Ok(buf)
 }
@@ -542,25 +546,32 @@ mod tests {
     }
 
     // req: RFT-002
+    #[test]
+    fn initial_capacity_is_bounded() {
+        assert_eq!(initial_capacity(64 << 20), INITIAL_CAPACITY);
+        assert_eq!(initial_capacity(10), 10);
+    }
+
+    // req: RFT-002
     #[tokio::test]
-    async fn truncated_frame_does_not_preallocate_announced_length() {
-        let len = 64 << 20;
+    async fn truncated_frame_keeps_received_bytes_and_small_buffer() {
         let mut input: &[u8] = &[1, 2, 3];
-        let mut buf = Vec::with_capacity(INITIAL_CAPACITY);
-        let err = fill(&mut input, len, &mut buf).await.unwrap_err();
+        let mut buf = Vec::with_capacity(initial_capacity(64 << 20));
+        let err = fill(&mut input, 64 << 20, &mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(buf, [1, 2, 3]);
-        assert!(buf.capacity() < len);
+        assert!(buf.capacity() < 64 << 20);
+    }
 
+    // req: RFT-002
+    #[tokio::test]
+    async fn read_payload_reports_eof_and_reads_full_frames() {
         let mut input: &[u8] = &[1, 2, 3];
-        let err = read_payload(&mut input, len).await.unwrap_err();
+        let err = read_payload(&mut input, 64 << 20).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         let data = vec![7_u8; 40_000];
         let mut input = data.as_slice();
-        assert_eq!(
-            read_payload(&mut input, 40_000).await.unwrap().len(),
-            40_000
-        );
+        assert_eq!(read_payload(&mut input, 40_000).await.unwrap(), data);
     }
 
     #[test]

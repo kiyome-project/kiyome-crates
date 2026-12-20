@@ -5,8 +5,8 @@
 //! - [`kv`]: a reference key-value state machine used by tests and the
 //!   Phase 0 consensus spike.
 //!
-//! Nothing here is Nomad-specific; the replicated state machine (`kiyome-fsm`)
-//! and the `kiyome-rpc` transport plug in later.
+//! Nothing here is Nomad-specific; the replicated state machines (`ronin-fsm`,
+//! `unsu-fsm`) and the `kiyome-rpc` transport plug in later.
 
 // openraft's storage traits are async; the redb and in-memory implementations are synchronous.
 #![allow(clippy::unused_async_trait_impl)]
