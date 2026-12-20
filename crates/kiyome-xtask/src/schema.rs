@@ -558,6 +558,7 @@ pub fn run(root: &Path, config: &crate::config::Schema) -> Result<(Vec<String>, 
     let schema = Schema::from_config(root, config)?;
     let samples_path = root.join(&config.base).with_file_name("samples.toml");
     let samples: Samples = toml::from_str(&std::fs::read_to_string(samples_path)?)?;
+    samples.validate()?;
     let mut checker = Checker::new(&schema);
     let mut unmapped = BTreeSet::new();
     let mut bad = Vec::new();
@@ -623,7 +624,7 @@ pub fn run(root: &Path, config: &crate::config::Schema) -> Result<(Vec<String>, 
             &mut checker,
             &mut unmapped,
             &mut bad,
-        )?;
+        );
     }
     let mut lines: Vec<String> = checker
         .findings()
@@ -642,39 +643,68 @@ pub fn run(root: &Path, config: &crate::config::Schema) -> Result<(Vec<String>, 
     Ok((lines, clean))
 }
 
+/// Whether `[cli]` pattern segment `p` can match segment `s` (`*` needs a
+/// non-empty segment).
+fn segment_matches(p: &str, s: &str) -> bool {
+    p == s || (p == "*" && !s.is_empty())
+}
+
+impl Samples {
+    /// Rejects `[cli]` keys that could tie: two patterns of equal specificity
+    /// (same segment count and number of `*`) that match a common path.
+    ///
+    /// # Errors
+    /// Names the first ambiguous pair.
+    pub fn validate(&self) -> Result<()> {
+        let keys: Vec<(&String, Vec<&str>)> = self
+            .cli
+            .keys()
+            .map(|k| (k, k.split('/').collect()))
+            .collect();
+        let stars = |p: &[&str]| p.iter().filter(|s| **s == "*").count();
+        for (i, (k, p)) in keys.iter().enumerate() {
+            for (l, q) in keys.iter().skip(i + 1) {
+                if p.len() == q.len()
+                    && stars(p) == stars(q)
+                    && p.iter()
+                        .zip(q)
+                        .all(|(x, y)| x == y || *x == "*" || *y == "*")
+                {
+                    anyhow::bail!("ambiguous [cli] patterns: {k} and {l}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The `[cli]` type for `key` (`"<METHOD> <path>"`): the exact key, else the
 /// matching pattern (a `*` segment matches one segment) with the fewest `*`.
-fn cli_type<'a>(samples: &'a Samples, key: &str) -> Result<Option<&'a String>> {
+/// Ties are impossible after `Samples::validate`.
+fn cli_type<'a>(samples: &'a Samples, key: &str) -> Option<&'a String> {
     if let Some(ty) = samples.cli.get(key) {
-        return Ok(Some(ty));
+        return Some(ty);
     }
     let segments: Vec<&str> = key.split('/').collect();
-    let mut best: Vec<(usize, &String, &String)> = Vec::new();
-    for (pattern, ty) in &samples.cli {
-        let parts: Vec<&str> = pattern.split('/').collect();
-        if parts.len() == segments.len()
-            && parts
-                .iter()
-                .zip(&segments)
-                .all(|(p, s)| p == s || *p == "*")
-        {
-            best.push((parts.iter().filter(|p| **p == "*").count(), pattern, ty));
-        }
-    }
-    best.sort_by_key(|b| b.0);
-    if let [(a, p, _), (b, q, _), ..] = best.as_slice()
-        && a == b
-    {
-        anyhow::bail!("ambiguous [cli] patterns for {key}: {p} and {q}");
-    }
-    Ok(best.first().map(|b| b.2))
+    samples
+        .cli
+        .iter()
+        .filter_map(|(pattern, ty)| {
+            let parts: Vec<&str> = pattern.split('/').collect();
+            (parts.len() == segments.len()
+                && parts
+                    .iter()
+                    .zip(&segments)
+                    .all(|(p, s)| segment_matches(p, s)))
+            .then(|| (parts.iter().filter(|p| **p == "*").count(), ty))
+        })
+        .min_by_key(|m| m.0)
+        .map(|m| m.1)
 }
 
 /// Checks the JSON response bodies of a CLI recording, mapped by
 /// `"<METHOD> <path>"` in `[cli]`; a 200 body that is not JSON goes to `bad`.
 ///
-/// # Errors
-/// Fails on ambiguous `[cli]` patterns.
 fn check_cli(
     file: &str,
     recording: &serde_json::Value,
@@ -682,7 +712,7 @@ fn check_cli(
     checker: &mut Checker<'_>,
     unmapped: &mut BTreeSet<String>,
     bad: &mut Vec<String>,
-) -> Result<()> {
+) {
     let text = |v: &serde_json::Value, p: &str| {
         v.pointer(p)
             .and_then(serde_json::Value::as_str)
@@ -715,7 +745,7 @@ fn check_cli(
                     continue;
                 }
             };
-            match cli_type(samples, &key)? {
+            match cli_type(samples, &key) {
                 Some(ty) if ty == "-" => {}
                 Some(ty) => checker.check(
                     ty,
@@ -729,7 +759,6 @@ fn check_cli(
             }
         }
     }
-    Ok(())
 }
 
 fn sorted_dirs(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
@@ -1129,8 +1158,7 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
             &mut checker,
             &mut unmapped,
             &mut bad,
-        )
-        .unwrap();
+        );
         assert_eq!(bad.len(), 0);
         assert_eq!(unmapped, BTreeSet::from(["cli GET /v1/nope".to_owned()]));
         let found: Vec<String> = checker
@@ -1146,16 +1174,14 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
         );
     }
 
-    /// Runs `check_cli` for one 200 exchange per path against `[cli]` text.
-    fn cli_run(
-        cli: &str,
-        paths: &[&str],
-        body: &str,
-    ) -> (Result<()>, BTreeSet<String>, Vec<String>) {
+    /// Runs `check_cli` for one 200 exchange per path against `[cli]` text;
+    /// returns unmapped keys, unparsable lines and the checker's findings.
+    fn cli_run(cli: &str, paths: &[&str], body: &str) -> (BTreeSet<String>, Vec<String>, usize) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("base.toml"), BASE).unwrap();
         let schema = Schema::load(&dir.path().join("base.toml"), None).unwrap();
         let samples: Samples = toml::from_str(cli).unwrap();
+        samples.validate().unwrap();
         let exchanges: Vec<_> = paths
             .iter()
             .map(|p| serde_json::json!({"method": "GET", "path": p, "status": 200, "body": body}))
@@ -1164,7 +1190,7 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
             serde_json::json!({"name": "c", "steps": [{"name": "one", "exchanges": exchanges}]});
         let mut checker = Checker::new(&schema);
         let (mut unmapped, mut bad) = (BTreeSet::new(), Vec::new());
-        let r = check_cli(
+        check_cli(
             "r.json",
             &recording,
             &samples,
@@ -1172,49 +1198,74 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
             &mut unmapped,
             &mut bad,
         );
-        (r, unmapped, bad)
+        (unmapped, bad, checker.findings().len())
     }
 
     #[test]
     fn cli_patterns_match_one_segment() {
         // req: WIRE-007
-        let (r, unmapped, _) = cli_run(
+        let (unmapped, _, _) = cli_run(
             "[cli]\n\"GET /v1/job/*\" = \"-\"\n",
-            &["/v1/job/web", "/v1/job/web/allocations"],
+            &["/v1/job/web", "/v1/job/web/allocations", "/v1/job/"],
             "{}",
         );
-        r.unwrap();
         assert_eq!(
             unmapped,
-            BTreeSet::from(["cli GET /v1/job/web/allocations".to_owned()])
+            BTreeSet::from([
+                "cli GET /v1/job/".to_owned(),
+                "cli GET /v1/job/web/allocations".to_owned()
+            ])
         );
     }
 
     #[test]
     fn exact_cli_keys_beat_patterns() {
         // req: WIRE-007
-        let cli = "[cli]\n\"GET /v1/a/*\" = \"Nope\"\n\"GET /v1/a/b\" = \"-\"\n\"GET /v1/*/*\" = \"Nope\"\n\"GET /v1/c/*\" = \"-\"\n";
-        // /v1/a/b: exact; /v1/c/d: fewest `*` among two matching patterns.
-        let (r, unmapped, bad) = cli_run(cli, &["/v1/a/b", "/v1/c/d"], "{}");
-        r.unwrap();
-        assert_eq!(unmapped.len() + bad.len(), 0);
+        // Body {"Zzz":1} is an unknown-key finding against Outer, fine for "-":
+        // only the intended winner may be "-", so any wrong pick is observable.
+        let (unmapped, bad, found) = cli_run(
+            "[cli]\n\"GET /v1/a/*\" = \"Outer\"\n\"GET /v1/a/b\" = \"-\"\n",
+            &["/v1/a/b"],
+            "{\"Zzz\":1}",
+        );
+        assert_eq!((unmapped.len(), bad.len(), found), (0, 0, 0));
+        // Fewest `*` wins among patterns.
+        let (unmapped, bad, found) = cli_run(
+            "[cli]\n\"GET /v1/*/*\" = \"Outer\"\n\"GET /v1/c/*\" = \"-\"\n",
+            &["/v1/c/d"],
+            "{\"Zzz\":1}",
+        );
+        assert_eq!((unmapped.len(), bad.len(), found), (0, 0, 0));
+        // Sanity: the losing type does produce a finding.
+        let (_, _, found) = cli_run(
+            "[cli]\n\"GET /v1/*/*\" = \"Outer\"\n",
+            &["/v1/c/d"],
+            "{\"Zzz\":1}",
+        );
+        assert!(found > 0);
     }
 
     #[test]
     fn ambiguous_cli_patterns_are_an_error() {
         // req: WIRE-007
-        let cli = "[cli]\n\"GET /v1/*/b\" = \"-\"\n\"GET /v1/a/*\" = \"-\"\n";
-        let (r, _, _) = cli_run(cli, &["/v1/a/b"], "{}");
-        let msg = r.unwrap_err().to_string();
+        // Detected at load, though no recording hits /v1/a/b.
+        let samples: Samples =
+            toml::from_str("[cli]\n\"GET /v1/*/b\" = \"-\"\n\"GET /v1/a/*\" = \"-\"\n").unwrap();
+        let msg = samples.validate().unwrap_err().to_string();
         assert!(msg.contains("GET /v1/*/b"), "{msg}");
         assert!(msg.contains("GET /v1/a/*"), "{msg}");
+        // Disjoint, or of different specificity, is fine.
+        let ok: Samples = toml::from_str(
+            "[cli]\n\"GET /v1/*/b\" = \"-\"\n\"GET /v1/a/c\" = \"-\"\n\"GET /v1/*/*\" = \"-\"\n\"POST /v1/*/b\" = \"-\"\n\"GET /v1/*\" = \"-\"\n",
+        )
+        .unwrap();
+        ok.validate().unwrap();
     }
 
     #[test]
     fn unparsable_cli_body_is_a_finding() {
         // req: WIRE-007
-        let (r, _, bad) = cli_run("[cli]\n", &["/v1/text"], "not json");
-        r.unwrap();
+        let (_, bad, _) = cli_run("[cli]\n", &["/v1/text"], "not json");
         assert_eq!(bad.len(), 1);
         assert!(bad[0].starts_with("unparsable cli body r.json step one GET /v1/text"));
     }
