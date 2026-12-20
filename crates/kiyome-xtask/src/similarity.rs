@@ -25,6 +25,9 @@ pub const W: usize = 16;
 /// Corpus file extensions that are scanned.
 pub const CORPUS_EXTENSIONS: [&str; 7] = ["go", "proto", "hcl", "js", "ts", "hbs", "rs"];
 
+/// Extensions of our own sources that are scanned.
+pub const SOURCE_EXTENSIONS: [&str; 7] = ["rs", "go", "sh", "html", "js", "css", "proto"];
+
 /// A token and the 1-based line it starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -185,11 +188,11 @@ struct Indexed {
 fn collect(root: &Path, dirs: &[PathBuf], extensions: &[&str]) -> Result<Vec<Indexed>> {
     let mut out = Vec::new();
     for dir in dirs {
-        for entry in WalkDir::new(dir)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        if !dir.is_dir() {
+            bail!("source directory {} does not exist", dir.display());
+        }
+        for entry in WalkDir::new(dir).sort_by_file_name() {
+            let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
             let path = entry.path();
             let wanted = path
                 .extension()
@@ -276,7 +279,7 @@ fn compare(
     matches
 }
 
-/// Scans the Rust sources under `sources` (relative to `root`) against `corpus`.
+/// Scans the sources under `sources` (relative to `root`) against `corpus`.
 ///
 /// # Errors
 /// Fails if the corpus is missing or a file cannot be read.
@@ -291,7 +294,7 @@ pub fn scan(
         bail!("corpus directory {} does not exist", corpus.display());
     }
     let dirs: Vec<PathBuf> = sources.iter().map(|s| root.join(s)).collect();
-    let ours = collect(root, &dirs, &["rs"])?;
+    let ours = collect(root, &dirs, &SOURCE_EXTENSIONS)?;
     let theirs = collect(corpus, &[corpus.to_path_buf()], &CORPUS_EXTENSIONS)?;
     Ok(compare(&ours, &theirs, min_tokens, allow))
 }
@@ -465,5 +468,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // req: CR-4
+    #[test]
+    fn scans_every_source_type_we_keep() {
+        let ws = tempfile::tempdir().unwrap();
+        let corpus = tempfile::tempdir().unwrap();
+        let shared = words(40, "t");
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        for ext in ["rs", "go", "sh", "html", "js", "css", "proto"] {
+            std::fs::write(ws.path().join(format!("src/f.{ext}")), &shared).unwrap();
+        }
+        std::fs::write(ws.path().join("src/f.md"), &shared).unwrap();
+        std::fs::write(corpus.path().join("c.go"), &shared).unwrap();
+        let srcs = [PathBuf::from("src")];
+        let found = scan(ws.path(), &srcs, corpus.path(), 30, &AllowList::default()).unwrap();
+        let mut files: Vec<&str> = found.iter().map(|m| m.file.as_str()).collect();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            [
+                "src/f.css",
+                "src/f.go",
+                "src/f.html",
+                "src/f.js",
+                "src/f.proto",
+                "src/f.rs",
+                "src/f.sh"
+            ]
+        );
+    }
+
+    // req: CR-4
+    #[test]
+    fn a_missing_source_directory_is_an_error_naming_it() {
+        let ws = tempfile::tempdir().unwrap();
+        let corpus = tempfile::tempdir().unwrap();
+        let srcs = [PathBuf::from("nope")];
+        let err = scan(ws.path(), &srcs, corpus.path(), 30, &AllowList::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("nope"), "{err:#}");
+    }
+
+    // req: CR-4
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let corpus = tempfile::tempdir().unwrap();
+        let locked = ws.path().join("src/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let srcs = [PathBuf::from("src")];
+        let result = scan(ws.path(), &srcs, corpus.path(), 30, &AllowList::default());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Fails when run as root (mode bits are ignored); the dev image runs as a user.
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("locked"), "{err:#}");
     }
 }

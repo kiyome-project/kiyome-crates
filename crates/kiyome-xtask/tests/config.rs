@@ -73,6 +73,7 @@ fn similarity_corpus_env_comes_from_config() {
         .collect::<Vec<_>>()
         .join(" ");
     std::fs::create_dir_all(dir.path().join("tools")).unwrap();
+    std::fs::create_dir_all(dir.path().join("crates")).unwrap();
     std::fs::write(dir.path().join("tools/lib.rs"), &shared).unwrap();
     std::fs::write(a.path().join("other.go"), "package other").unwrap();
     std::fs::write(b.path().join("copied.go"), &shared).unwrap();
