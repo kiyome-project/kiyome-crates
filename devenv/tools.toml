@@ -1,7 +1,7 @@
 # Pinned versions of every tool in the kiyome dev image (docs/spec/13-dev-environment.md, DEV-002).
 #
 # This file is the single source of truth: `./dev image build` turns each key into a
-# `--build-arg <KEY_UPPERCASE>=<value>` and `dev/tests/smoke.sh` checks that the image
+# `--build-arg <KEY_UPPERCASE>=<value>` and `devenv/tests/smoke.sh` checks that the image
 # reports exactly these versions. Keep it flat: one `key = "value"` per line.
 # Renovate updates the annotated lines (see renovate.json).
 

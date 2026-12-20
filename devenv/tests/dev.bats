@@ -36,6 +36,8 @@ logged() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"image build|pull|verify"* ]]
     [[ "$output" == *"compat-api [scenario...]"* ]]
+    [[ "$output" == "Usage:"* ]]
+    [[ "$output" != *"set -eu"* ]]
     run "$WS/dev"
     [ "$status" -eq 2 ]
     run "$WS/dev" --bogus
@@ -230,4 +232,18 @@ EOF
     run "$WS/dev" true
     [ "$status" -eq 1 ]
     [[ "$output" == *"dev: devenv/dev.conf missing"* ]]
+}
+
+# req: DEV-004
+@test "publishes a port when PUBLISH is set" {
+    PUBLISH=8080:80 run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    logged --publish
+    logged 8080:80
+}
+
+# req: DEV-004
+@test "no --publish without PUBLISH" {
+    run "$WS/dev" true
+    run ! logged --publish
 }

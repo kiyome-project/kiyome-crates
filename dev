@@ -31,7 +31,7 @@ die() {
 }
 
 usage() {
-    sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '5,15p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Read `key = "value"` from a flat TOML file.
@@ -167,6 +167,10 @@ run_in_container() {
     fi
     if [ -t 0 ] && [ -t 1 ]; then
         set -- --tty "$@"
+    fi
+    # PUBLISH=host:container publishes a port (the CLI recorder's proxy).
+    if [ -n "${PUBLISH:-}" ]; then
+        set -- --publish "$PUBLISH" "$@"
     fi
     exec "$PODMAN" run --rm --init --interactive "$@"
 }

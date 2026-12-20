@@ -1,5 +1,5 @@
 # kiyome dev image (docs/spec/13-dev-environment.md, DEV-002).
-# Every version comes from dev/tools.toml via --build-arg. Build with `./dev image build`.
+# Every version comes from devenv/tools.toml via --build-arg. Build with `./dev image build`.
 
 ARG DEBIAN_IMAGE
 FROM ${DEBIAN_IMAGE} AS base
