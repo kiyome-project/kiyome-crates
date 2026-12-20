@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use kiyome_codec::Value;
 
 /// One captured msgpack message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     /// `"<Method> request"`, `"<Method> response"` or `"snapshot <type>"`.
     pub label: String,
@@ -60,6 +60,16 @@ fn yamux(
 /// # Errors
 /// Fails on malformed framing or msgpack.
 pub fn rpc_bodies(c2s: &[u8], s2c: &[u8], origin: &str) -> Result<Vec<Message>, Error> {
+    rpc_streams(c2s, s2c, origin, true)
+}
+
+/// Nomad opens each request stream with a stream-type byte; Consul does not.
+fn rpc_streams(
+    c2s: &[u8],
+    s2c: &[u8],
+    origin: &str,
+    stream_type_byte: bool,
+) -> Result<Vec<Message>, Error> {
     let mut streams = BTreeMap::new();
     let mut opener = BTreeMap::new();
     yamux(
@@ -72,7 +82,7 @@ pub fn rpc_bodies(c2s: &[u8], s2c: &[u8], origin: &str) -> Result<Vec<Message>, 
     let mut out = Vec::new();
     for ((id, c2s), data) in &streams {
         let request = opener.get(id) == Some(c2s);
-        let mut body = if request {
+        let mut body = if request && stream_type_byte {
             data.get(1..).unwrap_or_default()
         } else {
             data.as_slice()
@@ -97,6 +107,56 @@ pub fn rpc_bodies(c2s: &[u8], s2c: &[u8], origin: &str) -> Result<Vec<Message>, 
         }
     }
     Ok(out)
+}
+
+/// A recorded Consul connection (docs/protocol/rpc.md §2, §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    /// `0x04`: the bodies of the yamux-multiplexed msgpack-RPC streams.
+    Rpc(Vec<Message>),
+    /// `0x05`: a snapshot save.
+    Snapshot {
+        /// The request header map.
+        request: Vec<u8>,
+        /// The response header map.
+        response: Vec<u8>,
+        /// The streamed archive after the response header.
+        archive: Vec<u8>,
+    },
+}
+
+impl Connection {
+    /// The RPC messages of a `0x04` connection.
+    ///
+    /// # Errors
+    /// Fails if this is a snapshot connection.
+    pub fn into_rpc(self) -> Result<Vec<Message>, Error> {
+        match self {
+            Self::Rpc(messages) => Ok(messages),
+            Self::Snapshot { .. } => Err("not an RPC connection".into()),
+        }
+    }
+}
+
+/// Reads one Consul connection by its type byte.
+///
+/// # Errors
+/// Fails on an unknown type byte, malformed framing or malformed msgpack.
+pub fn consul_connection(c2s: &[u8], s2c: &[u8], origin: &str) -> Result<Connection, Error> {
+    match c2s.first() {
+        Some(4) => Ok(Connection::Rpc(rpc_streams(c2s, s2c, origin, false)?)),
+        Some(5) => {
+            let rest = c2s.get(1..).unwrap_or_default();
+            let (_, used) = kiyome_codec::from_slice_partial::<Value>(rest)?;
+            let (_, used_resp) = kiyome_codec::from_slice_partial::<Value>(s2c)?;
+            Ok(Connection::Snapshot {
+                request: rest.get(..used).unwrap_or_default().to_vec(),
+                response: s2c.get(..used_resp).unwrap_or_default().to_vec(),
+                archive: s2c.get(used_resp..).unwrap_or_default().to_vec(),
+            })
+        }
+        other => Err(format!("{origin}: unknown Consul connection type {other:?}").into()),
+    }
 }
 
 /// The `state.bin` of a snapshot archive (empty if it has none).
@@ -156,6 +216,13 @@ pub fn corpus_in(dir: &Path) -> Result<Vec<Message>, Error> {
         .collect();
     versions.sort();
     for version in versions {
+        // Consul captures have their own reader ([`consul_connection`]).
+        if version
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("consul-"))
+        {
+            continue;
+        }
         let mut conns: Vec<PathBuf> = std::fs::read_dir(version.join("conns"))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
@@ -269,6 +336,48 @@ mod tests {
         assert!(corpus_in(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(corpus_in(&dir).is_err());
+    }
+
+    fn consul(name: &str) -> Vec<u8> {
+        std::fs::read(corpus_dir().join("consul-2.1.1").join(name)).unwrap()
+    }
+
+    #[test]
+    fn consul_multiplexed_connection_has_43_messages() {
+        let (c2s, s2c) = (consul("conns/000.c2s"), consul("conns/000.s2c"));
+        let conn = consul_connection(&c2s, &s2c, "000").unwrap();
+        let m = conn.clone().into_rpc().unwrap();
+        let count = |f: fn(&str) -> bool| m.iter().filter(|m| f(&m.label)).count();
+        assert_eq!(m.len(), 43);
+        assert_eq!(count(|l| l.ends_with(" request")), 22);
+        assert_eq!(count(|l| l.starts_with(' ')), 0);
+        let empty = consul_connection(&[4], &[], "x").unwrap();
+        assert_eq!(empty, Connection::Rpc(Vec::new()));
+        let snap = consul_connection(&consul("conns/001.c2s"), &consul("conns/001.s2c"), "x");
+        assert!(snap.unwrap().into_rpc().is_err());
+    }
+
+    #[test]
+    fn consul_snapshot_connection_splits_header_response_and_archive() {
+        let (c2s, s2c) = (consul("conns/001.c2s"), consul("conns/001.s2c"));
+        let conn = consul_connection(&c2s, &s2c, "001").unwrap();
+        let snap = consul("snapshot.snap");
+        let expected = Connection::Snapshot {
+            request: c2s[1..].to_vec(),
+            response: s2c[..104].to_vec(),
+            archive: snap.clone(),
+        };
+        assert_eq!(conn, expected);
+        assert_eq!(snapshot_records(&snap, "001").unwrap().len(), 42);
+    }
+
+    #[test]
+    fn consul_connection_errors() {
+        assert!(consul_connection(&[], &[], "x").is_err());
+        assert!(consul_connection(&[9], &[], "x").is_err());
+        assert!(consul_connection(&[5, 0xc1], &[], "x").is_err());
+        assert!(consul_connection(&[5, 0x80], &[0xc1], "x").is_err());
+        assert!(consul_connection(&[4, 0, 0], &[], "x").is_err());
     }
 
     #[test]

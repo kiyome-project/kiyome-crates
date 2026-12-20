@@ -1,0 +1,54 @@
+$ consul members
+Node      Address            Status  Type    Build  Protocol  DC        Partition  Segment
+server-1  10.89.231.10:8301  alive   server  2.1.1  2         unsu-ref  default    <all>
+client-1  10.89.231.30:8301  alive   client  2.1.1  2         unsu-ref  default    <default>
+
+$ consul kv put capture/hello world
+Success! Data written to: capture/hello
+
+$ consul kv get capture/hello
+world
+
+$ consul kv get -recurse capture/
+capture/hello:world
+
+$ consul kv delete capture/hello
+Success! Deleted key: capture/hello
+
+$ curl -sf -X PUT --data-binary @/capture/service.json http://127.0.0.1:8500/v1/agent/service/register
+
+$ consul catalog services -tags
+consul      
+web         v1
+
+$ curl -sf http://127.0.0.1:8500/v1/health/service/web?passing=true
+[{"Node":{"ID":"00000000-0000-4000-8000-000000000004","Node":"client-1","Address":"10.89.231.30","Datacenter":"unsu-ref","TaggedAddresses":{"lan":"10.89.231.30","lan_ipv4":"10.89.231.30","wan":"10.89.231.30","wan_ipv4":"10.89.231.30"},"Meta":{"consul-network-segment":"","consul-version":"2.1.1"},"CreateIndex":16,"ModifyIndex":18},"Service":{"ID":"web-1","Service":"web","Tags":["v1"],"Address":"","Meta":{"capture":"yes"},"Port":8080,"Weights":{"Passing":1,"Warning":1},"EnableTagOverride":false,"Proxy":{"Mode":"","MeshGateway":{},"Expose":{}},"Connect":{},"PeerName":"","CreateIndex":24,"ModifyIndex":24},"Checks":[{"Node":"client-1","CheckID":"serfHealth","Name":"Serf Health Status","Status":"passing","Notes":"","Output":"Agent alive and reachable","ServiceID":"","ServiceName":"","ServiceTags":[],"Type":"","Interval":"","Timeout":"","ExposedPort":0,"Definition":{},"CreateIndex":16,"ModifyIndex":16},{"Node":"client-1","CheckID":"service:web-1","Name":"Service 'web' check","Status":"passing","Notes":"","Output":"","ServiceID":"web-1","ServiceName":"web","ServiceTags":["v1"],"Type":"ttl","Interval":"","Timeout":"","ExposedPort":0,"Definition":{},"CreateIndex":24,"ModifyIndex":24}]}]
+$ curl -sf -X PUT -d '{"Name":"capture","TTL":"30s"}' http://127.0.0.1:8500/v1/session/create
+session: 4fa0ba34-e801-0946-f752-c1e6e7eba358
+$ consul kv put -acquire -session=4fa0ba34-e801-0946-f752-c1e6e7eba358 capture/lock held
+Success! Lock acquired on: capture/lock
+
+$ consul kv get -detailed capture/lock
+CreateIndex      26
+Flags            0
+Key              capture/lock
+LockIndex        1
+ModifyIndex      26
+Session          4fa0ba34-e801-0946-f752-c1e6e7eba358
+Value            held
+
+$ consul kv put -release -session=4fa0ba34-e801-0946-f752-c1e6e7eba358 capture/lock released
+Success! Lock released on: capture/lock
+
+$ curl -sf -X PUT http://127.0.0.1:8500/v1/session/destroy/4fa0ba34-e801-0946-f752-c1e6e7eba358
+true
+$ curl -sf -X PUT --data-binary @/capture/txn.json http://127.0.0.1:8500/v1/txn
+{"Results":[{"KV":{"LockIndex":0,"Key":"capture/txn/a","Flags":0,"Value":null,"CreateIndex":29,"ModifyIndex":29}},{"KV":{"LockIndex":0,"Key":"capture/txn/a","Flags":0,"Value":"YQ==","CreateIndex":29,"ModifyIndex":29}}],"Errors":null}
+$ curl -sf -X PUT http://127.0.0.1:8500/v1/agent/service/deregister/web-1
+
+$ consul catalog services
+consul
+
+$ consul snapshot save /out/snapshot.snap
+Saved and verified snapshot to index 30
+
