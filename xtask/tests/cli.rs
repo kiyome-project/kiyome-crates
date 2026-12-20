@@ -75,3 +75,62 @@ fn similarity_scans_every_corpus_that_is_set() {
             "NOMAD_CORPUS_DIR, CONSUL_CORPUS_DIR",
         ));
 }
+
+/// Regression: held stdio locks once blocked the connection thread's log line, so a failed
+/// connection never closed the client and `--max-connections` never returned.
+#[test]
+fn wire_capture_failed_upstream_closes_client_and_exits() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap().to_string();
+    drop(free);
+    let out = tempfile::tempdir().unwrap();
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("xtask"))
+        .args(["wire-capture", &listen, "127.0.0.1:1"])
+        .arg(out.path().join("rec"))
+        .args(["--max-connections", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match TcpStream::connect(&listen) {
+            Ok(c) => break c,
+            Err(e) => assert!(Instant::now() < deadline, "proxy never listened: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let eof = client.read(&mut [0u8; 1]);
+    let exited = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(matches!(eof, Ok(0)), "client did not see EOF: {eof:?}");
+    assert!(
+        exited.is_some_and(|s| s.success()),
+        "proxy did not exit: {stderr}"
+    );
+    assert!(stderr.contains("connection 000"), "{stderr}");
+}

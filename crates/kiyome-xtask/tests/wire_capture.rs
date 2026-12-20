@@ -242,3 +242,18 @@ fn persistent_accept_failure_is_an_error() {
     let err = serve_with(listener, "127.0.0.1:1", dir.path(), None, policy).unwrap_err();
     assert_eq!(err.to_string(), "accept failed 3 times in a row");
 }
+
+// req: DEV-006
+#[test]
+fn unwritable_recording_stops_accepting_without_hanging() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (addr, proxy_thread) = proxy("127.0.0.1:1", dir.path(), 5);
+    let mut client = TcpStream::connect(&addr).unwrap();
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).unwrap(); // EOF: the client was dropped, not left dangling
+    proxy_thread.join().unwrap().unwrap();
+    assert!(got.is_empty());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+}

@@ -14,7 +14,8 @@ use anyhow::{Context, Result, bail};
 /// Returns after `max` connections have finished (never, without `max`).
 ///
 /// # Errors
-/// `out` is not an empty directory, creating a recording fails, or accepting keeps failing.
+/// `out` is not an empty directory or accepting keeps failing. A recording that cannot be created
+/// is logged and ends accepting; live connections finish and `Ok` is returned.
 pub fn serve(listener: TcpListener, upstream: &str, out: &Path, max: Option<usize>) -> Result<()> {
     serve_with(listener, upstream, out, max, on_accept_error)
 }
@@ -51,21 +52,37 @@ pub fn serve_with(
             let accepted = listener
                 .accept()
                 .and_then(|(c, _)| c.set_nonblocking(false).map(|()| c));
-            let Ok(client) = accepted else {
-                failures += 1;
-                let e = accepted.err();
-                let _ = writeln!(std::io::stderr(), "wire-capture: accept: {e:?}");
-                let Some(pause) = policy(failures) else {
-                    bail!("accept failed {failures} times in a row");
-                };
-                thread::sleep(pause);
-                continue;
+            let client = match accepted {
+                Ok(client) => client,
+                Err(e) => {
+                    failures += 1;
+                    let _ = writeln!(std::io::stderr(), "wire-capture: accept: {e}");
+                    let Some(pause) = policy(failures) else {
+                        bail!("accept failed {failures} times in a row");
+                    };
+                    thread::sleep(pause);
+                    continue;
+                }
             };
             failures = 0;
-            let c2s = File::create(out.join(format!("{k:03}.c2s")))?;
-            let s2c = File::create(out.join(format!("{k:03}.s2c")))?;
+            // A recording that cannot be created stops accepting (live connections still finish)
+            // and is reported by name, rather than failing silently behind the wait.
+            let files = File::create(out.join(format!("{k:03}.c2s")))
+                .and_then(|c| File::create(out.join(format!("{k:03}.s2c"))).map(|s| (c, s)));
+            let (c2s, s2c) = match files {
+                Ok(files) => files,
+                Err(e) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "wire-capture: connection {k:03}: create recording: {e}"
+                    );
+                    drop(client);
+                    break;
+                }
+            };
             scope.spawn(move || {
                 if let Err(e) = proxy(&client, upstream, c2s, s2c) {
+                    drop(client); // close before logging so the peer sees EOF at once
                     let _ = writeln!(std::io::stderr(), "wire-capture: connection {k:03}: {e:#}");
                 }
             });
