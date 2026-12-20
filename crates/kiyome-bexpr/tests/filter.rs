@@ -502,7 +502,7 @@ mod evaluation {
 
 mod limits {
     use super::*;
-    use kiyome_bexpr::{MAX_DEPTH, MAX_TERMS};
+    use kiyome_bexpr::{MAX_DEPTH, MAX_REGEXES, MAX_TERMS};
     use serde_json::json;
 
     /// Runs `f` on a thread with a tokio worker's 2 MiB stack.
@@ -552,6 +552,39 @@ mod limits {
                 );
             }
         });
+    }
+
+    fn regex_filter(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("Name matches \"a{i}\""))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
+    // req: API-005 (a pattern whose compiled program exceeds 256 KiB is a
+    // parse error)
+    #[test]
+    fn oversized_regex_is_a_parse_error() {
+        assert!(matches!(
+            parse("Name matches \"a{1000}{1000}\""),
+            Err(FilterError::Parse { .. })
+        ));
+    }
+
+    // req: API-005 (at most MAX_REGEXES distinct patterns per filter)
+    #[test]
+    fn distinct_regex_count_is_capped() {
+        assert!(parse(&regex_filter(MAX_REGEXES)).is_ok());
+        let err = parse(&regex_filter(MAX_REGEXES + 1)).unwrap_err();
+        assert!(matches!(err, FilterError::Parse { .. }));
+        assert!(err.to_string().contains("16"), "{err}");
+    }
+
+    // req: API-005 (a repeated pattern does not count again)
+    #[test]
+    fn repeated_regex_does_not_count_twice() {
+        let src = vec!["Name matches \"a\""; 20].join(" or ");
+        assert!(parse(&src).is_ok());
     }
 
     // req: API-005 (a filter of more than MAX_TERMS matches is a parse

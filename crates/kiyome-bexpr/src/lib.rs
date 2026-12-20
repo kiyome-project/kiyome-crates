@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde_json::Value;
 
@@ -32,6 +32,10 @@ pub const MAX_DEPTH: usize = 64;
 /// The most matches a filter may combine (each deepens its `and`/`or`
 /// chain by one level).
 pub const MAX_TERMS: usize = 256;
+/// The most distinct regular expressions a filter may compile.
+pub const MAX_REGEXES: usize = 16;
+/// The compiled-size limit of one regular expression, in bytes.
+const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 /// A parsed filter expression.
 #[derive(Debug, Clone)]
@@ -628,7 +632,17 @@ impl Parser {
         };
         let value = self.value()?;
         if matches!(op, Op::Matches | Op::NotMatches) && !self.regexes.contains_key(&value) {
-            let re = Regex::new(&value).map_err(|e| parse_error(at, &e.to_string()))?;
+            if self.regexes.len() == MAX_REGEXES {
+                return Err(parse_error(
+                    at,
+                    &format!("filter has more than {MAX_REGEXES} distinct regular expressions"),
+                ));
+            }
+            let re = RegexBuilder::new(&value)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|e| parse_error(at, &e.to_string()))?;
             self.regexes.insert(value.clone(), re);
         }
         Ok(Expr::Match {
