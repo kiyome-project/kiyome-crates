@@ -252,6 +252,20 @@ EOF
     run ! logged --publish
 }
 
+# req: DEV-004
+@test "joins a network when NETWORK is set" {
+    NETWORK=ref_default run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    logged --network
+    logged ref_default
+}
+
+# req: DEV-004
+@test "no --network without NETWORK" {
+    run "$WS/dev" true
+    run ! logged --network
+}
+
 @test "image verify pins the signer to the protected ref and cosign to a digest" {
     printf 'image = "ghcr.io/o/kiyome-dev"\ndigest = "%s"\n' "$DIGEST" >"$WS/devenv/image.lock"
     run "$WS/dev" image verify
