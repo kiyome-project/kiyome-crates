@@ -247,3 +247,18 @@ EOF
     run "$WS/dev" true
     run ! logged --publish
 }
+
+@test "image verify pins the signer to the protected ref and cosign to a digest" {
+    printf 'image = "ghcr.io/o/kiyome-dev"\ndigest = "%s"\n' "$DIGEST" >"$WS/devenv/image.lock"
+    run "$WS/dev" image verify
+    [ "$status" -eq 0 ]
+    logged '^https://github.com/kiyome-project/kiyome-crates/\.github/workflows/dev-image\.yml@refs/heads/main$'
+    grep -qE '^ghcr\.io/sigstore/cosign/cosign:v[0-9.]+@sha256:[0-9a-f]{64}$' "$LOG"
+}
+
+# req: DEV-004
+@test "the advisory database lives in a writable named volume" {
+    run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    logged kiyome-cargo-advisory-dbs:/opt/cargo/advisory-dbs:U
+}

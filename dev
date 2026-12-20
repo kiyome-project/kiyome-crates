@@ -22,7 +22,8 @@ TOOLS="$ROOT/devenv/tools.toml"
 COMPOSE_FILE="$ROOT/devenv/compose.yaml"
 CONF="$ROOT/devenv/dev.conf"
 LOCAL_IMAGE=localhost/kiyome-dev
-COSIGN_IMAGE=${COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign:v3.1.3}
+# cosign v3.1.3, pinned by digest.
+COSIGN_IMAGE=${COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign:v3.1.3@sha256:9e5c2f2edc34351160407ca3416c61855bdf9403c3c5936e0f0be7fc261611b8} # v3.1.3
 PASSTHROUGH_ENV="CARGO_TERM_COLOR RUST_LOG RUST_BACKTRACE NEXTEST_PROFILE CARGO_BUILD_JOBS CI GITHUB_ACTIONS UPDATE_BASELINE"
 
 die() {
@@ -122,7 +123,7 @@ cmd_image() {
         verify)
             ref=$(image_ref)
             [ "$(toml_get "$LOCK" image)" != "$LOCAL_IMAGE" ] || die "image.lock pins a local build; it is not signed"
-            identity=${COSIGN_IDENTITY_REGEXP:-'^https://github.com/kiyome-project/kiyome-crates/\.github/workflows/dev-image\.yml@.+$'}
+            identity=${COSIGN_IDENTITY_REGEXP:-'^https://github.com/kiyome-project/kiyome-crates/\.github/workflows/dev-image\.yml@refs/heads/main$'}
             # cosign runs in a container; give it podman's registry login (read-only).
             set --
             if auth=$(auth_file); then
@@ -157,6 +158,7 @@ run_in_container() {
         --workdir /work \
         --volume kiyome-cargo-registry:/opt/cargo/registry \
         --volume kiyome-cargo-git:/opt/cargo/git \
+        --volume kiyome-cargo-advisory-dbs:/opt/cargo/advisory-dbs:U \
         --volume "$product-target:/cache/target" \
         --volume "$product-playwright:/cache/playwright" \
         "$@"
@@ -204,7 +206,7 @@ case $cmd in
     fuzz)
         [ $# -gt 0 ] || die "usage: ./dev fuzz <target> [args]"
         # shellcheck disable=SC2016 # expanded inside the container
-        run_in_container sh -c 'exec cargo "+$RSMAD_NIGHTLY" fuzz run "$@"' fuzz "$@"
+        run_in_container sh -c 'exec cargo "+${KIYOME_NIGHTLY:-$RSMAD_NIGHTLY}" fuzz run "$@"' fuzz "$@"
         ;;
     compose) exec "$PODMAN" compose --file "$COMPOSE_FILE" "$@" ;;
     *) run_in_container "$cmd" "$@" ;;

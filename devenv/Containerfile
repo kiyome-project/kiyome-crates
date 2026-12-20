@@ -122,8 +122,8 @@ RUN npm install -g --no-fund --no-audit "@playwright/test@${PLAYWRIGHT_VERSION}"
 
 # Caches are named volumes (DEV-004). Podman copies mode bits to a fresh volume, so
 # world-writable mount points let the host user (--userns=keep-id) write into them.
-RUN mkdir -p /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /home/dev /work \
- && chmod 1777 /cache /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /home/dev \
+RUN mkdir -p /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /opt/cargo/advisory-dbs /home/dev /work \
+ && chmod 1777 /cache /cache/target /cache/playwright /cache/go /opt/cargo/registry /opt/cargo/git /opt/cargo/advisory-dbs /home/dev \
  && chmod -R a+rwX /opt/rustup
 
 ENV HOME=/home/dev \
@@ -132,9 +132,9 @@ ENV HOME=/home/dev \
     GOCACHE=/cache/go/build \
     GOTOOLCHAIN=local \
     GOTELEMETRY=off \
-    RSMAD_DEV_IMAGE=1
+    KIYOME_DEV_IMAGE=1
 ARG RUST_NIGHTLY
-ENV RSMAD_NIGHTLY=${RUST_NIGHTLY}
+ENV KIYOME_NIGHTLY=${RUST_NIGHTLY}
 
 WORKDIR /work
 CMD ["bash"]
