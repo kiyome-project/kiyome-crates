@@ -1,0 +1,70 @@
+# A shared-crate change must keep the products green: build and test ronin and unsu
+# (both public) against this checkout. The [patch] section lives in each product's
+# .cargo/config.toml, never committed (see CONTRIBUTING.md).
+name: downstream
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: downstream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.lock.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: lock
+        run: |
+          image=$(sed -n 's/^image = "\(.*\)"$/\1/p' devenv/image.lock)
+          digest=$(sed -n 's/^digest = "\(.*\)"$/\1/p' devenv/image.lock)
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+
+  product:
+    name: ${{ matrix.product }}
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [ronin, unsu]
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: kiyome-crates
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: kiyome-project/${{ matrix.product }}
+          ref: main
+          path: ${{ matrix.product }}
+      - run: git config --global --add safe.directory '*'
+      - name: Patch the product to this checkout
+        run: |
+          mkdir -p "${{ matrix.product }}/.cargo"
+          cat >> "${{ matrix.product }}/.cargo/config.toml" <<EOF
+
+          [patch."https://github.com/kiyome-project/kiyome-crates"]
+          kiyome-core = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-core" }
+          kiyome-codec = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-codec" }
+          kiyome-testkit = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-testkit" }
+          kiyome-raft = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-raft" }
+          kiyome-gotypes = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-gotypes" }
+          kiyome-bexpr = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-bexpr" }
+          kiyome-xtask = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-xtask" }
+          EOF
+      - name: Test the product
+        working-directory: ${{ matrix.product }}
+        run: cargo nextest run --workspace

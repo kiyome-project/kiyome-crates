@@ -1,0 +1,111 @@
+# Builds, signs and pins the multi-arch dev image (DEV-002/003).
+# The result is proposed as a pull request that updates devenv/image.lock and the devcontainer.
+name: dev-image
+
+on:
+  push:
+    branches: [main]
+    paths: [devenv/Containerfile, devenv/tools.toml]
+  schedule:
+    - cron: "17 3 * * 1" # weekly rebuild for base-OS fixes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/kiyome-dev
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: tag
+        run: |
+          rust=$(sed -n 's/^rust_version = "\(.*\)"$/\1/p' devenv/tools.toml)
+          echo "tag=$rust-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+      - name: Free disk space
+        # The image is ~8 GB and podman keeps intermediate layers; runners start with ~14 GB free.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+      - name: Build
+        run: ./dev image build
+      - name: Smoke test (DEV-010)
+        run: ./dev devenv/tests/smoke.sh
+      - uses: redhat-actions/podman-login@v1.1.2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        run: |
+          src="localhost/kiyome-dev:$(sed -n 's/^rust_version = "\(.*\)"$/\1/p' devenv/tools.toml)-local"
+          podman push "$src" "docker://$IMAGE:${{ steps.tag.outputs.tag }}-${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write # keyless signing
+      pull-requests: write
+    steps:
+      # Base the pin PR on the latest main, not the commit that triggered the build:
+      # main may have moved on (e.g. workflow changes the token may not push).
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: redhat-actions/podman-login@v1.1.2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: manifest
+        name: Create multi-arch manifest
+        run: |
+          tag="${{ needs.build.outputs.tag }}"
+          podman manifest create kiyome-dev
+          podman manifest add kiyome-dev "docker://$IMAGE:$tag-amd64"
+          podman manifest add kiyome-dev "docker://$IMAGE:$tag-arm64"
+          podman manifest push --digestfile "$RUNNER_TEMP/digest" kiyome-dev "docker://$IMAGE:$tag"
+          echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@v4.1.2
+      - name: Sign (keyless)
+        # cosign does not read podman's auth file; it needs its own login.
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cosign login ghcr.io --username "${{ github.actor }}" --password "$GHCR_TOKEN"
+          cosign sign --yes "$IMAGE@${{ steps.manifest.outputs.digest }}"
+      - name: Pin in image.lock and devcontainer
+        run: |
+          cat > devenv/image.lock <<LOCK
+          # Pinned dev image (DEV-003). Managed by './dev image build' and the dev-image workflow.
+          image = "$IMAGE"
+          digest = "${{ steps.manifest.outputs.digest }}"
+          LOCK
+          ./dev image sync
+      - uses: peter-evans/create-pull-request@v8.1.1
+        with:
+          branch: dev-image/update
+          commit-message: "build(devenv): pin dev image ${{ needs.build.outputs.tag }}"
+          title: "build(devenv): pin dev image ${{ needs.build.outputs.tag }}"
+          body: |
+            Pins `${{ env.IMAGE }}@${{ steps.manifest.outputs.digest }}` (signed with Sigstore).
+            Built from `devenv/Containerfile` with the versions in `devenv/tools.toml`.

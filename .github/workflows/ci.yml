@@ -1,0 +1,136 @@
+# Pull request and main-branch CI. Every compile/test job runs in the dev image
+# pinned by devenv/image.lock (DEV-009).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  image:
+    name: dev image
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.lock.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: lock
+        name: Resolve pinned image (DEV-009)
+        run: |
+          image=$(sed -n 's/^image = "\(.*\)"$/\1/p' devenv/image.lock)
+          digest=$(sed -n 's/^digest = "\(.*\)"$/\1/p' devenv/image.lock)
+          if [ "$image" != "ghcr.io/kiyome-project/kiyome-dev" ]; then
+            echo "::error file=devenv/image.lock::image.lock must pin ghcr.io/kiyome-project/kiyome-dev (run the dev-image workflow and merge its pin PR)"
+            exit 1
+          fi
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+
+  lint:
+    needs: image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo deny check
+      - run: cargo machete
+      - run: typos
+      - run: cargo xtask layers
+      - run: cargo xtask exemptions --check
+      - run: shellcheck dev devenv/tests/smoke.sh devenv/scripts/*.sh devenv/schema-extract/*.sh && shellcheck -s bash devenv/tests/*.bats
+      - run: hadolint devenv/Containerfile
+
+  test:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: cargo nextest run --workspace --locked
+      - name: Dev wrapper tests (DEV-010)
+        run: bats devenv/tests
+      - name: Dev image smoke test (DEV-010)
+        run: devenv/tests/smoke.sh
+
+  coverage:
+    needs: image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Coverage gates (COV-2, COV-3, COV-5)
+        run: devenv/scripts/coverage.sh
+      - name: Patch coverage (COV-4)
+        if: github.event_name == 'pull_request'
+        run: diff-cover lcov.info --compare-branch "origin/${{ github.base_ref }}" --fail-under 90
+      - name: Traceability report
+        run: cargo xtask trace
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage-and-trace
+          path: |
+            lcov.info
+            target/trace/
+
+  # Isolated job (CR-4, CR-7): the only place the BUSL reference trees are fetched.
+  # No secrets beyond the read-only token, nothing is uploaded, and the scanner prints
+  # file:line pointers only, never corpus text.
+  similarity:
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      NOMAD_TAG: v2.0.7 # ronin's compatibility target
+      CONSUL_TAG: v2.1.1 # unsu's compatibility target
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Fetch the reference trees
+        run: |
+          git clone --quiet --depth 1 --branch "$NOMAD_TAG" https://github.com/hashicorp/nomad.git "$RUNNER_TEMP/nomad"
+          git clone --quiet --depth 1 --branch "$CONSUL_TAG" https://github.com/hashicorp/consul.git "$RUNNER_TEMP/consul"
+      - name: Similarity scan against Nomad and Consul (CR-4)
+        env:
+          NOMAD_CORPUS_DIR: ${{ runner.temp }}/nomad
+          CONSUL_CORPUS_DIR: ${{ runner.temp }}/consul
+        run: cargo xtask similarity

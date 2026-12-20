@@ -1,0 +1,45 @@
+# Nightly quality jobs (spec 08 §7): mutation testing of kiyome-codec (COV-8, score >= 85 %).
+name: nightly
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.lock.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: lock
+        run: |
+          image=$(sed -n 's/^image = "\(.*\)"$/\1/p' devenv/image.lock)
+          digest=$(sed -n 's/^digest = "\(.*\)"$/\1/p' devenv/image.lock)
+          [ "$image" = "ghcr.io/kiyome-project/kiyome-dev" ] || { echo "::error::image.lock must pin ghcr.io/kiyome-project/kiyome-dev"; exit 1; }
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+
+  mutants:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Mutation testing (COV-8)
+        run: devenv/scripts/mutants.sh
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: mutants
+          path: mutants.out/
