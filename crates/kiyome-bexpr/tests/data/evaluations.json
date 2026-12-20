@@ -1,0 +1,654 @@
+{
+  "scenario": "evaluations",
+  "steps": [
+    {
+      "name": "register",
+      "request": {
+        "body": {
+          "Job": {
+            "Datacenters": [
+              "*"
+            ],
+            "ID": "fixture-evals",
+            "Name": "fixture-evals",
+            "TaskGroups": [
+              {
+                "Count": 1,
+                "Name": "g",
+                "Tasks": [
+                  {
+                    "Config": {
+                      "args": [
+                        "-c",
+                        "sleep 3600"
+                      ],
+                      "command": "/bin/sh"
+                    },
+                    "Driver": "raw_exec",
+                    "Name": "t",
+                    "Resources": {
+                      "CPU": 50,
+                      "MemoryMB": 32
+                    }
+                  }
+                ]
+              }
+            ],
+            "Type": "service"
+          }
+        },
+        "method": "PUT",
+        "path": "/v1/jobs"
+      },
+      "response": {
+        "body": {
+          "EvalCreateIndex": "<index:1>",
+          "EvalID": "<uuid:1>",
+          "Index": "<index:1>",
+          "JobModifyIndex": "<index:1>",
+          "KnownLeader": false,
+          "LastContact": 0,
+          "NextToken": "",
+          "Warnings": ""
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:1>"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "read",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluation/<uuid:1>"
+      },
+      "response": {
+        "body": {
+          "CreateIndex": "<index:1>",
+          "CreateTime": "<time>",
+          "DeploymentID": "<uuid:2>",
+          "ID": "<uuid:1>",
+          "JobID": "fixture-evals",
+          "JobModifyIndex": "<index:1>",
+          "ModifyIndex": "<index:3>",
+          "ModifyTime": "<time>",
+          "Namespace": "default",
+          "PlanAnnotations": {
+            "DesiredTGUpdates": {
+              "g": {
+                "Canary": 0,
+                "DestructiveUpdate": 0,
+                "Disconnect": 0,
+                "Ignore": 0,
+                "InPlaceUpdate": 0,
+                "Migrate": 0,
+                "Place": 1,
+                "Preemptions": 0,
+                "Reconnect": 0,
+                "RescheduleLater": 0,
+                "RescheduleNow": 0,
+                "Stop": 0
+              }
+            },
+            "PreemptedAllocs": null
+          },
+          "Priority": 50,
+          "QueuedAllocations": {
+            "g": 0
+          },
+          "SnapshotIndex": "<index:1>",
+          "Status": "complete",
+          "TriggeredBy": "job-register",
+          "Type": "service"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:3>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "read-related",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluation/<uuid:1>?related=true"
+      },
+      "response": {
+        "body": {
+          "CreateIndex": "<index:1>",
+          "CreateTime": "<time>",
+          "DeploymentID": "<uuid:2>",
+          "ID": "<uuid:1>",
+          "JobID": "fixture-evals",
+          "JobModifyIndex": "<index:1>",
+          "ModifyIndex": "<index:3>",
+          "ModifyTime": "<time>",
+          "Namespace": "default",
+          "PlanAnnotations": {
+            "DesiredTGUpdates": {
+              "g": {
+                "Canary": 0,
+                "DestructiveUpdate": 0,
+                "Disconnect": 0,
+                "Ignore": 0,
+                "InPlaceUpdate": 0,
+                "Migrate": 0,
+                "Place": 1,
+                "Preemptions": 0,
+                "Reconnect": 0,
+                "RescheduleLater": 0,
+                "RescheduleNow": 0,
+                "Stop": 0
+              }
+            },
+            "PreemptedAllocs": null
+          },
+          "Priority": 50,
+          "QueuedAllocations": {
+            "g": 0
+          },
+          "SnapshotIndex": "<index:1>",
+          "Status": "complete",
+          "TriggeredBy": "job-register",
+          "Type": "service"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:3>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "allocations",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluation/<uuid:1>/allocations"
+      },
+      "response": {
+        "body": [
+          {
+            "ClientDescription": "Tasks are running",
+            "ClientStatus": "running",
+            "CreateIndex": "<index:2>",
+            "CreateTime": "<time>",
+            "DeploymentStatus": null,
+            "DesiredDescription": "",
+            "DesiredStatus": "run",
+            "DesiredTransition": {
+              "ForceReschedule": null,
+              "Migrate": null,
+              "MigrateDisablePlacement": null,
+              "NoShutdownDelay": null,
+              "Reschedule": null
+            },
+            "EvalID": "<uuid:1>",
+            "FollowupEvalID": "",
+            "ID": "<uuid:3>",
+            "JobID": "fixture-evals",
+            "JobType": "service",
+            "JobVersion": 0,
+            "ModifyIndex": "<index:4>",
+            "ModifyTime": "<time>",
+            "Name": "fixture-evals.g[0]",
+            "Namespace": "default",
+            "NextAllocation": "",
+            "NodeID": "<uuid:4>",
+            "NodeName": "nomad-reference",
+            "PreemptedAllocations": null,
+            "PreemptedByAllocation": "",
+            "RescheduleTracker": null,
+            "TaskGroup": "g",
+            "TaskStates": {
+              "t": {
+                "Events": [
+                  {
+                    "Details": {},
+                    "DiskLimit": 0,
+                    "DisplayMessage": "Task received by client",
+                    "DownloadError": "",
+                    "DriverError": "",
+                    "DriverMessage": "",
+                    "ExitCode": 0,
+                    "FailedSibling": "",
+                    "FailsTask": false,
+                    "GenericSource": "",
+                    "KillError": "",
+                    "KillReason": "",
+                    "KillTimeout": 0,
+                    "Message": "",
+                    "RestartReason": "",
+                    "SetupError": "",
+                    "Signal": 0,
+                    "StartDelay": 0,
+                    "TaskSignal": "",
+                    "TaskSignalReason": "",
+                    "Time": "<time>",
+                    "Type": "Received",
+                    "ValidationError": "",
+                    "VaultError": ""
+                  },
+                  {
+                    "Details": {
+                      "message": "Building Task Directory"
+                    },
+                    "DiskLimit": 0,
+                    "DisplayMessage": "Building Task Directory",
+                    "DownloadError": "",
+                    "DriverError": "",
+                    "DriverMessage": "",
+                    "ExitCode": 0,
+                    "FailedSibling": "",
+                    "FailsTask": false,
+                    "GenericSource": "",
+                    "KillError": "",
+                    "KillReason": "",
+                    "KillTimeout": 0,
+                    "Message": "Building Task Directory",
+                    "RestartReason": "",
+                    "SetupError": "",
+                    "Signal": 0,
+                    "StartDelay": 0,
+                    "TaskSignal": "",
+                    "TaskSignalReason": "",
+                    "Time": "<time>",
+                    "Type": "Task Setup",
+                    "ValidationError": "",
+                    "VaultError": ""
+                  },
+                  {
+                    "Details": {},
+                    "DiskLimit": 0,
+                    "DisplayMessage": "Task started by client",
+                    "DownloadError": "",
+                    "DriverError": "",
+                    "DriverMessage": "",
+                    "ExitCode": 0,
+                    "FailedSibling": "",
+                    "FailsTask": false,
+                    "GenericSource": "",
+                    "KillError": "",
+                    "KillReason": "",
+                    "KillTimeout": 0,
+                    "Message": "",
+                    "RestartReason": "",
+                    "SetupError": "",
+                    "Signal": 0,
+                    "StartDelay": 0,
+                    "TaskSignal": "",
+                    "TaskSignalReason": "",
+                    "Time": "<time>",
+                    "Type": "Started",
+                    "ValidationError": "",
+                    "VaultError": ""
+                  }
+                ],
+                "Failed": false,
+                "FinishedAt": null,
+                "LastRestart": null,
+                "Paused": "",
+                "Restarts": 0,
+                "StartedAt": "<time>",
+                "State": "running"
+              }
+            }
+          }
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:4>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "force-evaluate",
+      "request": {
+        "body": {
+          "EvalOptions": {
+            "ForceReschedule": false
+          },
+          "JobID": "fixture-evals"
+        },
+        "method": "POST",
+        "path": "/v1/job/fixture-evals/evaluate"
+      },
+      "response": {
+        "body": {
+          "EvalCreateIndex": "<index:5>",
+          "EvalID": "<uuid:5>",
+          "Index": "<index:5>",
+          "JobModifyIndex": "<index:2>",
+          "KnownLeader": false,
+          "LastContact": 0,
+          "NextToken": "",
+          "Warnings": ""
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:5>"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "read-forced",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluation/<uuid:5>"
+      },
+      "response": {
+        "body": {
+          "CreateIndex": "<index:5>",
+          "CreateTime": "<time>",
+          "DeploymentID": "<uuid:2>",
+          "ID": "<uuid:5>",
+          "JobID": "fixture-evals",
+          "JobModifyIndex": "<index:2>",
+          "ModifyIndex": "<index:6>",
+          "ModifyTime": "<time>",
+          "Namespace": "default",
+          "PlanAnnotations": {
+            "DesiredTGUpdates": {
+              "g": {
+                "Canary": 0,
+                "DestructiveUpdate": 0,
+                "Disconnect": 0,
+                "Ignore": 1,
+                "InPlaceUpdate": 0,
+                "Migrate": 0,
+                "Place": 0,
+                "Preemptions": 0,
+                "Reconnect": 0,
+                "RescheduleLater": 0,
+                "RescheduleNow": 0,
+                "Stop": 0
+              }
+            },
+            "PreemptedAllocs": null
+          },
+          "Priority": 50,
+          "QueuedAllocations": {
+            "g": 0
+          },
+          "SnapshotIndex": "<index:5>",
+          "Status": "complete",
+          "TriggeredBy": "job-register",
+          "Type": "service"
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:6>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "list",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluations"
+      },
+      "response": {
+        "body": [
+          {
+            "CreateIndex": "<index:1>",
+            "CreateTime": "<time>",
+            "DeploymentID": "<uuid:2>",
+            "ID": "<uuid:1>",
+            "JobID": "fixture-evals",
+            "JobModifyIndex": "<index:1>",
+            "ModifyIndex": "<index:3>",
+            "ModifyTime": "<time>",
+            "Namespace": "default",
+            "PlanAnnotations": {
+              "DesiredTGUpdates": {
+                "g": {
+                  "Canary": 0,
+                  "DestructiveUpdate": 0,
+                  "Disconnect": 0,
+                  "Ignore": 0,
+                  "InPlaceUpdate": 0,
+                  "Migrate": 0,
+                  "Place": 1,
+                  "Preemptions": 0,
+                  "Reconnect": 0,
+                  "RescheduleLater": 0,
+                  "RescheduleNow": 0,
+                  "Stop": 0
+                }
+              },
+              "PreemptedAllocs": null
+            },
+            "Priority": 50,
+            "QueuedAllocations": {
+              "g": 0
+            },
+            "SnapshotIndex": "<index:1>",
+            "Status": "complete",
+            "TriggeredBy": "job-register",
+            "Type": "service"
+          },
+          {
+            "CreateIndex": "<index:5>",
+            "CreateTime": "<time>",
+            "DeploymentID": "<uuid:2>",
+            "ID": "<uuid:5>",
+            "JobID": "fixture-evals",
+            "JobModifyIndex": "<index:2>",
+            "ModifyIndex": "<index:6>",
+            "ModifyTime": "<time>",
+            "Namespace": "default",
+            "PlanAnnotations": {
+              "DesiredTGUpdates": {
+                "g": {
+                  "Canary": 0,
+                  "DestructiveUpdate": 0,
+                  "Disconnect": 0,
+                  "Ignore": 1,
+                  "InPlaceUpdate": 0,
+                  "Migrate": 0,
+                  "Place": 0,
+                  "Preemptions": 0,
+                  "Reconnect": 0,
+                  "RescheduleLater": 0,
+                  "RescheduleNow": 0,
+                  "Stop": 0
+                }
+              },
+              "PreemptedAllocs": null
+            },
+            "Priority": 50,
+            "QueuedAllocations": {
+              "g": 0
+            },
+            "SnapshotIndex": "<index:5>",
+            "Status": "complete",
+            "TriggeredBy": "job-register",
+            "Type": "service"
+          }
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:6>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "list-filtered",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluations?filter=TriggeredBy%20%3D%3D%20%22job-register%22"
+      },
+      "response": {
+        "body": [
+          {
+            "CreateIndex": "<index:1>",
+            "CreateTime": "<time>",
+            "DeploymentID": "<uuid:2>",
+            "ID": "<uuid:1>",
+            "JobID": "fixture-evals",
+            "JobModifyIndex": "<index:1>",
+            "ModifyIndex": "<index:3>",
+            "ModifyTime": "<time>",
+            "Namespace": "default",
+            "PlanAnnotations": {
+              "DesiredTGUpdates": {
+                "g": {
+                  "Canary": 0,
+                  "DestructiveUpdate": 0,
+                  "Disconnect": 0,
+                  "Ignore": 0,
+                  "InPlaceUpdate": 0,
+                  "Migrate": 0,
+                  "Place": 1,
+                  "Preemptions": 0,
+                  "Reconnect": 0,
+                  "RescheduleLater": 0,
+                  "RescheduleNow": 0,
+                  "Stop": 0
+                }
+              },
+              "PreemptedAllocs": null
+            },
+            "Priority": 50,
+            "QueuedAllocations": {
+              "g": 0
+            },
+            "SnapshotIndex": "<index:1>",
+            "Status": "complete",
+            "TriggeredBy": "job-register",
+            "Type": "service"
+          },
+          {
+            "CreateIndex": "<index:5>",
+            "CreateTime": "<time>",
+            "DeploymentID": "<uuid:2>",
+            "ID": "<uuid:5>",
+            "JobID": "fixture-evals",
+            "JobModifyIndex": "<index:2>",
+            "ModifyIndex": "<index:6>",
+            "ModifyTime": "<time>",
+            "Namespace": "default",
+            "PlanAnnotations": {
+              "DesiredTGUpdates": {
+                "g": {
+                  "Canary": 0,
+                  "DestructiveUpdate": 0,
+                  "Disconnect": 0,
+                  "Ignore": 1,
+                  "InPlaceUpdate": 0,
+                  "Migrate": 0,
+                  "Place": 0,
+                  "Preemptions": 0,
+                  "Reconnect": 0,
+                  "RescheduleLater": 0,
+                  "RescheduleNow": 0,
+                  "Stop": 0
+                }
+              },
+              "PreemptedAllocs": null
+            },
+            "Priority": 50,
+            "QueuedAllocations": {
+              "g": 0
+            },
+            "SnapshotIndex": "<index:5>",
+            "Status": "complete",
+            "TriggeredBy": "job-register",
+            "Type": "service"
+          }
+        ],
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:6>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "count",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluations/count"
+      },
+      "response": {
+        "body": {
+          "Count": 2,
+          "Index": "<index:6>",
+          "KnownLeader": true,
+          "LastContact": 0,
+          "NextToken": ""
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:6>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 200
+      }
+    },
+    {
+      "name": "read-missing",
+      "request": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/evaluation/<uuid:6>"
+      },
+      "response": {
+        "body": {
+          "text": "eval not found"
+        },
+        "headers": {
+          "content-type": "text/plain; charset=utf-8",
+          "x-nomad-index": "<index:6>",
+          "x-nomad-knownleader": "true"
+        },
+        "status": 404
+      }
+    },
+    {
+      "name": "purge",
+      "request": {
+        "body": null,
+        "method": "DELETE",
+        "path": "/v1/job/fixture-evals?purge=true"
+      },
+      "response": {
+        "body": {
+          "EvalCreateIndex": "<index:7>",
+          "EvalID": "<uuid:7>",
+          "Index": "<index:7>",
+          "JobModifyIndex": "<index:7>",
+          "KnownLeader": false,
+          "LastContact": 0,
+          "NextToken": "",
+          "VolumeEvalID": "",
+          "VolumeEvalIndex": 0
+        },
+        "headers": {
+          "content-type": "application/json",
+          "x-nomad-index": "<index:7>"
+        },
+        "status": 200
+      }
+    }
+  ]
+}

@@ -16,8 +16,14 @@ kiyome-core = { path = "crates/kiyome-core" }
 kiyome-codec = { path = "crates/kiyome-codec" }
 kiyome-testkit = { path = "crates/kiyome-testkit" }
 kiyome-raft = { path = "crates/kiyome-raft" }
+kiyome-gotypes = { path = "crates/kiyome-gotypes" }
+kiyome-bexpr = { path = "crates/kiyome-bexpr" }
 
 # runtime
+base64 = "0.22.1"
+indexmap = { version = "2.14.2", features = ["serde"] }
+regex = "1.13.1"
+serde_json = "1.0.154"
 flate2 = "1.1.10"
 getrandom = "0.4.3"
 jiff = "0.2.38"

@@ -7,7 +7,9 @@ exempt = ["xtask"]
 [layers]
 kiyome-core = 0
 kiyome-codec = 0
+kiyome-bexpr = 0
 
 kiyome-testkit = 1
+kiyome-gotypes = 1
 
 kiyome-raft = 3

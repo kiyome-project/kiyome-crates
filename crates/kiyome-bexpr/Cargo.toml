@@ -1,0 +1,20 @@
+[package]
+name = "kiyome-bexpr"
+description = "Boolean filter expressions (go-bexpr compatible) over JSON values."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,9 @@
 {
   "crates": {
+    "kiyome-bexpr": {
+      "line": 100.0,
+      "branch": 100.0
+    },
     "kiyome-codec": {
       "line": 99.6,
       "branch": 100.0
@@ -7,6 +11,10 @@
     "kiyome-core": {
       "line": 99.68,
       "branch": 83.33
+    },
+    "kiyome-gotypes": {
+      "line": 98.43,
+      "branch": 90.38
     },
     "kiyome-raft": {
       "line": 98.64,
