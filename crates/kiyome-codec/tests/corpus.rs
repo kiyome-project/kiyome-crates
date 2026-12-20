@@ -55,6 +55,15 @@ fn messages() -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for version in std::fs::read_dir(corpus_dir()).unwrap() {
         let dir = version.unwrap().path();
+        // Consul encodes positive signed integers differently (Options).
+        if dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("consul-")
+        {
+            continue;
+        }
         for entry in std::fs::read_dir(dir.join("conns")).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "c2s") {

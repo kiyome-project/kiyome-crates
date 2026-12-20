@@ -1,0 +1,8 @@
+# Facts of this capture run (CR-1, CR-2), written by fixtures/wire/capture.sh.
+# The capture includes the client agent's own background RPC and differs between runs.
+captured = "2026-12-20T19:18:11Z"
+consul_image = "docker.io/hashicorp/consul:2.1.1@sha256:a88c5e1c766c8060c70310127b045ab9073b97e7bbeb81da63906c8e23738e04"
+consul_version = "Consul v2.1.1"
+dev_image = "ghcr.io/kiyome-project/kiyome-dev@sha256:d2da16552f10151efc6a8905cdc4d5c03a46aeaa99055229733d2a21afb441dc"
+kiyome_xtask = "v0.1.3"
+podman = "5.4.2"
