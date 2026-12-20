@@ -343,7 +343,22 @@ mod tests {
     }
 
     fn consul(name: &str) -> Vec<u8> {
-        std::fs::read(corpus_dir().join("consul-2.1.1").join(name)).unwrap()
+        std::fs::read(consul_dir().join("consul-2.1.1").join(name)).unwrap()
+    }
+
+    fn consul_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/wire/consul-rpc")
+    }
+
+    fn is_snapshot(m: &Message) -> bool {
+        m.label.starts_with("snapshot")
+    }
+
+    #[test]
+    fn the_default_corpus_is_nomad_only() {
+        let all = corpus().unwrap();
+        assert_ne!(all.len(), 0);
+        assert!(all.iter().all(|m| !m.origin.contains("consul-")));
     }
 
     #[test]
@@ -377,48 +392,18 @@ mod tests {
 
     #[test]
     fn consul_directory_yields_all_bodies_and_records() {
-        let dir = std::env::temp_dir().join(format!("kiyome-consul-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let version = dir.join("consul-2.1.1");
-        std::fs::create_dir_all(&version).unwrap();
-        let src = corpus_dir().join("consul-2.1.1");
-        copy_dir(&src, &version);
-        let all = corpus_in(&dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(
-            all.iter()
-                .filter(|m| !m.label.starts_with("snapshot"))
-                .count(),
-            43
-        );
-        assert_eq!(
-            all.iter()
-                .filter(|m| m.label.starts_with("snapshot"))
-                .count(),
-            42
-        );
-    }
-
-    fn copy_dir(from: &Path, to: &Path) {
-        for e in std::fs::read_dir(from).unwrap() {
-            let e = e.unwrap();
-            let target = to.join(e.file_name());
-            if e.path().is_dir() {
-                std::fs::create_dir_all(&target).unwrap();
-                copy_dir(&e.path(), &target);
-            } else {
-                std::fs::copy(e.path(), target).unwrap();
-            }
-        }
+        let all = corpus_in(&consul_dir()).unwrap();
+        assert_eq!(all.iter().filter(|m| !is_snapshot(m)).count(), 43);
+        assert_eq!(all.iter().filter(|m| is_snapshot(m)).count(), 42);
     }
 
     // The Consul capture round-trips byte-identically: the Value decoder
     // keeps cc-cf as unsigned, so both encoders reproduce the unsigned forms.
     #[test]
     fn consul_capture_round_trips_byte_identically() {
-        let mut all: Vec<Message> = corpus_in(&corpus_dir()).unwrap();
-        all.retain(|m| m.origin.contains("consul-"));
-        assert_eq!(all.len(), 43 + 42);
+        let mut all: Vec<Message> = corpus_in(&consul_dir()).unwrap();
+        assert_eq!(all.iter().filter(|m| !is_snapshot(m)).count(), 43);
+        assert_eq!(all.iter().filter(|m| is_snapshot(m)).count(), 42);
         let snap = consul("snapshot.snap");
         let state = snapshot_state_bin(&snap).unwrap();
         let (_, used) = kiyome_codec::from_slice_partial::<Value>(&state).unwrap();
