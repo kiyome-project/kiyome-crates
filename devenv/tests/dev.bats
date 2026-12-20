@@ -35,7 +35,7 @@ logged() {
     run "$WS/dev" --help
     [ "$status" -eq 0 ]
     [[ "$output" == *"image build|pull|verify"* ]]
-    [[ "$output" == *"compat-api [scenario...]"* ]]
+    [[ "$output" == *"compat-<suite> [args]"* ]]
     [[ "$output" == "Usage:"* ]]
     [[ "$output" != *"set -eu"* ]]
     run "$WS/dev"
@@ -107,6 +107,8 @@ logged() {
     [ "$(tail -n 1 "$LOG")" = bash ]
     run "$WS/dev" cov
     [ "$(tail -n 1 "$LOG")" = devenv/scripts/coverage.sh ]
+    mkdir -p "$WS/devenv/scripts"
+    : >"$WS/devenv/scripts/compat-api.sh"
     run "$WS/dev" compat-api example-status
     [ "$(tail -n 2 "$LOG" | tr '\n' ' ')" = "devenv/scripts/compat-api.sh example-status " ]
     run "$WS/dev" fuzz codec
@@ -261,4 +263,15 @@ EOF
     run "$WS/dev" true
     [ "$status" -eq 0 ]
     logged kiyome-cargo-advisory-dbs:/opt/cargo/advisory-dbs:U
+}
+
+@test "compat suites need an existing script and a plain name" {
+    run "$WS/dev" compat-nope
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no devenv/scripts/compat-nope.sh in this repository"* ]]
+    run "$WS/dev" "compat-../x"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"invalid compat suite name"* ]]
+    run "$WS/dev" compat-
+    [ "$status" -eq 1 ]
 }

@@ -8,7 +8,7 @@
 #   shell                     interactive shell in the container
 #   test [args]               cargo nextest run --workspace [args]
 #   cov [args]                coverage with gates (as in CI)
-#   compat-api [scenario...]  compat-api against a dev agent (default: the client-free scenarios)
+#   compat-<suite> [args]     runs devenv/scripts/compat-<suite>.sh (product compatibility suites)
 #   e2e [args]                Playwright UI suite
 #   fuzz <target> [args]      cargo fuzz run <target> on the pinned nightly
 #   compose <args>            podman compose with devenv/compose.yaml
@@ -197,7 +197,14 @@ case $cmd in
     shell) run_in_container bash "$@" ;;
     test) run_in_container cargo nextest run --workspace "$@" ;;
     cov) run_in_container devenv/scripts/coverage.sh "$@" ;;
-    compat-api) run_in_container devenv/scripts/compat-api.sh "$@" ;;
+    compat-*)
+        suite=${cmd#compat-}
+        case $suite in
+            *[!a-z0-9-]* | '') die "invalid compat suite name: $suite" ;;
+        esac
+        [ -f "$ROOT/devenv/scripts/compat-$suite.sh" ] || die "no devenv/scripts/compat-$suite.sh in this repository"
+        run_in_container "devenv/scripts/compat-$suite.sh" "$@"
+        ;;
     e2e)
         [ -f "$ROOT/ui/playwright.config.ts" ] || die "no UI E2E suite yet (ui/playwright.config.ts missing; spec 11 Phase 3)"
         # shellcheck disable=SC2016 # expanded inside the container
