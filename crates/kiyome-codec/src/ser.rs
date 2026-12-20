@@ -18,10 +18,21 @@ use crate::write;
 
 /// Encoder options. The default is Nomad's (ronin's) rules.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Options {
     /// Write non-negative values of signed integers in the smallest
     /// *unsigned* form, as Consul does (`docs/protocol/rpc.md` §4).
     pub positive_signed_as_unsigned: bool,
+}
+
+impl Options {
+    /// Consul's rules: non-negative signed integers in unsigned forms.
+    #[must_use]
+    pub const fn consul() -> Self {
+        Self {
+            positive_signed_as_unsigned: true,
+        }
+    }
 }
 
 /// Serializes into a byte buffer.

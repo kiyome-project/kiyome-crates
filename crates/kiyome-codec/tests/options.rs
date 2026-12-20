@@ -5,9 +5,7 @@
 use kiyome_codec::{Options, to_vec, to_vec_with};
 use serde::Serialize;
 
-const CONSUL: Options = Options {
-    positive_signed_as_unsigned: true,
-};
+const CONSUL: Options = Options::consul();
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
