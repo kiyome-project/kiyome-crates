@@ -11,6 +11,25 @@ repository = "https://github.com/kiyome-project/kiyome-crates"
 publish = false
 
 [workspace.dependencies]
+# workspace crates
+kiyome-core = { path = "crates/kiyome-core" }
+kiyome-codec = { path = "crates/kiyome-codec" }
+kiyome-testkit = { path = "crates/kiyome-testkit" }
+
+# runtime
+flate2 = "1.1.10"
+getrandom = "0.4.3"
+jiff = "0.2.38"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11.19"
+tar = "0.4.46"
+thiserror = "2.0.21"
+tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+uuid = { version = "1.28.0", features = ["v4"] }
+
+# test
+proptest = "1.12.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

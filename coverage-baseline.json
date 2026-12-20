@@ -1,0 +1,16 @@
+{
+  "crates": {
+    "kiyome-codec": {
+      "line": 97.02,
+      "branch": 100.0
+    },
+    "kiyome-core": {
+      "line": 99.68,
+      "branch": 83.33
+    },
+    "kiyome-testkit": {
+      "line": 100.0,
+      "branch": 100.0
+    }
+  }
+}

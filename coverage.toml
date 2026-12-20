@@ -1,0 +1,11 @@
+# Coverage gates. Checked by `cargo xtask coverage-gate`.
+
+# Every crate
+[default]
+line = 90.0
+branch = 80.0
+
+# Critical crates
+[crates.kiyome-codec]
+line = 95.0
+branch = 90.0

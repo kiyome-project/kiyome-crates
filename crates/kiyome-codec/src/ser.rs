@@ -1,0 +1,399 @@
+//! serde `Serializer` writing go-msgpack's encoding.
+//!
+//! - Signed Rust integers use Go's signed rules, unsigned ones the unsigned
+//!   rules (`write::int`, `write::uint`); `i128`/`u128` must fit in 64 bits.
+//! - Strings, `char`s and byte slices are old-spec raw.
+//! - `None` and unit are nil; `Some(x)` is `x`.
+//! - Structs are maps with fields sorted by name (byte order), as go-msgpack
+//!   writes them; skipped fields are left out.
+//! - Maps keep their iteration order, so an order-preserving map re-encodes a
+//!   decoded Go map byte-identically.
+//! - Enums are externally tagged: unit variants as their name, others as a
+//!   one-entry map.
+
+use serde::ser::{self, Serialize};
+
+use crate::error::{Error, Result};
+use crate::write;
+
+/// Serializes into a byte buffer.
+#[derive(Debug, Default)]
+pub struct Serializer {
+    out: Vec<u8>,
+}
+
+impl Serializer {
+    /// A serializer with an empty buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The encoded bytes.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+fn encode<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut s = Serializer::new();
+    value.serialize(&mut s)?;
+    Ok(s.out)
+}
+
+/// Collects array or map elements; writes the header once the count is known.
+pub struct Collection<'a> {
+    ser: &'a mut Serializer,
+    map: bool,
+    count: usize,
+    body: Vec<u8>,
+}
+
+impl Collection<'_> {
+    fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        let mut inner = Serializer {
+            out: std::mem::take(&mut self.body),
+        };
+        let result = value.serialize(&mut inner);
+        self.body = inner.out;
+        result
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.map {
+            write::map_header(&mut self.ser.out, self.count)?;
+        } else {
+            write::array_header(&mut self.ser.out, self.count)?;
+        }
+        self.ser.out.extend_from_slice(&self.body);
+        Ok(())
+    }
+}
+
+/// Collects struct fields and writes them sorted by name.
+pub struct Struct<'a> {
+    ser: &'a mut Serializer,
+    /// For struct variants: the variant name wrapping the struct.
+    variant: Option<&'static str>,
+    fields: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl Struct<'_> {
+    fn finish(mut self) -> Result<()> {
+        self.fields
+            .sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if let Some(variant) = self.variant {
+            write::map_header(&mut self.ser.out, 1)?;
+            write::raw(&mut self.ser.out, variant.as_bytes())?;
+        }
+        write::map_header(&mut self.ser.out, self.fields.len())?;
+        for (name, value) in self.fields {
+            write::raw(&mut self.ser.out, name.as_bytes())?;
+            self.ser.out.extend_from_slice(&value);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> ser::Serializer for &'a mut Serializer {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Collection<'a>;
+    type SerializeTuple = Collection<'a>;
+    type SerializeTupleStruct = Collection<'a>;
+    type SerializeTupleVariant = Collection<'a>;
+    type SerializeMap = Collection<'a>;
+    type SerializeStruct = Struct<'a>;
+    type SerializeStructVariant = Struct<'a>;
+
+    /// msgpack is a binary format: types with a text form (times, byte
+    /// slices, addresses) use their binary form.
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.out.push(if v { 0xc3 } else { 0xc2 });
+        Ok(())
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        self.serialize_i64(i64::from(v))
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<()> {
+        self.serialize_i64(i64::from(v))
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<()> {
+        self.serialize_i64(i64::from(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        write::int(&mut self.out, v);
+        Ok(())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        let v = i64::try_from(v).map_err(|_| Error::OutOfRange("i128"))?;
+        self.serialize_i64(v)
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<()> {
+        self.serialize_u64(u64::from(v))
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<()> {
+        self.serialize_u64(u64::from(v))
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<()> {
+        self.serialize_u64(u64::from(v))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        write::uint(&mut self.out, v);
+        Ok(())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        let v = u64::try_from(v).map_err(|_| Error::OutOfRange("u128"))?;
+        self.serialize_u64(v)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        write::f32(&mut self.out, v);
+        Ok(())
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        write::f64(&mut self.out, v);
+        Ok(())
+    }
+
+    fn serialize_char(self, v: char) -> Result<()> {
+        let mut buf = [0u8; 4];
+        self.serialize_str(v.encode_utf8(&mut buf))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<()> {
+        write::raw(&mut self.out, v.as_bytes())
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+        write::raw(&mut self.out, v)
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        self.serialize_unit()
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        self.out.push(0xc0);
+        Ok(())
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
+        self.serialize_unit()
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<()> {
+        self.serialize_str(variant)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        write::map_header(&mut self.out, 1)?;
+        write::raw(&mut self.out, variant.as_bytes())?;
+        value.serialize(self)
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Collection<'a>> {
+        Ok(Collection {
+            ser: self,
+            map: false,
+            count: 0,
+            body: Vec::new(),
+        })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Collection<'a>> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Collection<'a>> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Collection<'a>> {
+        write::map_header(&mut self.out, 1)?;
+        write::raw(&mut self.out, variant.as_bytes())?;
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Collection<'a>> {
+        Ok(Collection {
+            ser: self,
+            map: true,
+            count: 0,
+            body: Vec::new(),
+        })
+    }
+
+    fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Struct<'a>> {
+        Ok(Struct {
+            ser: self,
+            variant: None,
+            fields: Vec::with_capacity(len),
+        })
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Struct<'a>> {
+        Ok(Struct {
+            ser: self,
+            variant: Some(variant),
+            fields: Vec::with_capacity(len),
+        })
+    }
+}
+
+impl ser::SerializeSeq for Collection<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        self.count += 1;
+        self.push(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTuple for Collection<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTupleStruct for Collection<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeTupleVariant for Collection<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeMap for Collection<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
+        self.count += 1;
+        self.push(key)
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        self.push(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeStruct for Struct<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        self.fields.push((key, encode(value)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}
+
+impl ser::SerializeStructVariant for Struct<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        ser::SerializeStruct::serialize_field(self, key, value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.finish()
+    }
+}

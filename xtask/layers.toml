@@ -1,0 +1,11 @@
+# Crate dependency layers (kiyome-crates architecture).
+# A crate may depend only on workspace crates in a strictly lower layer.
+# Checked by `cargo xtask layers` (available from Task 5) and in CI.
+
+exempt = ["xtask"]
+
+[layers]
+kiyome-core = 0
+kiyome-codec = 0
+
+kiyome-testkit = 1

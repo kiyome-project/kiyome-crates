@@ -1,0 +1,89 @@
+ID        Node Pool  DC   Name          Class   Drain  Eligibility  Status
+ce17f2da  default    dc1  a602f352567a  <none>  false  eligible     ready
+
+
+==> View and manage Nomad clients in the Web UI: http://127.0.0.1:4646/ui/clients
+{
+  "Namespace": "default",
+  "Path": "nomad/jobs/capture",
+  "CreateIndex": 10,
+  "ModifyIndex": 10,
+  "CreateTime": 1792088727730690252,
+  "ModifyTime": 1792088727730690252,
+  "Items": {
+    "key": "hello"
+  }
+}
+
+
+==> View variable details in the Web UI: http://127.0.0.1:4646/ui/variables/var/nomad/jobs/capture@default
+Job Warnings:
+1 warning:
+
+* group "g" defines services, but neither the group nor any of its tasks have shutdown_delay set
+
+Job registration successful
+Evaluation ID: 12bdd1a7-4686-f796-846d-e1ddcb40da8b
+
+
+==> View this job in the Web UI: http://127.0.0.1:4646/ui/jobs/capture@default
+ID                  = 5e8d0a6b-d763-d8ec-06df-cc002d02a4bd
+Eval ID             = 12bdd1a7
+Name                = capture.g[0]
+Node ID             = ce17f2da
+Node Name           = a602f352567a
+Job ID              = capture
+Job Version         = 0
+Client Status       = running
+Client Description  = Tasks are running
+Desired Status      = run
+Desired Description = <none>
+Created             = 5s ago
+Modified            = 5s ago
+Deployment ID       = fd54388a
+Deployment Health   = unset
+
+Task "t" is "running"
+Task Resources:
+CPU     Memory  Disk     Addresses
+50 MHz  32 MiB  300 MiB  
+
+Task Events:
+Started At     = 2026-10-15T18:25:28Z
+Finished At    = N/A
+Total Restarts = 0
+Last Restart   = N/A
+
+Recent Events:
+Time                  Type        Description
+2026-10-15T18:25:28Z  Started     Task started by client
+2026-10-15T18:25:27Z  Task Setup  Building Task Directory
+2026-10-15T18:25:27Z  Received    Task received by client
+
+
+==> View allocation details in the Web UI: http://127.0.0.1:4646/ui/allocations/5e8d0a6b-d763-d8ec-06df-cc002d02a4bd
+started
+tick
+tick
+value=helloService Name  Tags
+capture-svc   []
+Job registration successful
+Evaluation ID: b258bada-fa44-44ff-ce2b-1f53fc3a8a30
+
+
+==> View this job in the Web UI: http://127.0.0.1:4646/ui/jobs/features@default
+Job version 0 tagged with name "v1"
+Job registration successful
+Evaluation ID: c956c840-2328-f9b3-39f5-e5920db9303f
+
+
+==> View this job in the Web UI: http://127.0.0.1:4646/ui/jobs/features2@default
+hi
+Node "ce17f2da-3299-d809-024c-d8c332760e70" drain strategy set
+Node "ce17f2da-3299-d809-024c-d8c332760e70" drain strategy unset
+Node "ce17f2da-3299-d809-024c-d8c332760e70" scheduling eligibility set: eligible for scheduling
+4d388104-663c-00a3-a8b6-d239125a6eae
+Service Name  Tags
+capture-svc   []
+f929b135-fa03-ecc0-4283-eaf64fa00fc4
+State file written to /out/snapshot.snap

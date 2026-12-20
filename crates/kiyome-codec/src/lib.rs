@@ -1,0 +1,75 @@
+//! `MessagePack` codec matching the Nomad wire encoding (ADR-0013,
+//! `docs/protocol/rpc.md` §3).
+//!
+//! Nomad writes msgpack with go-msgpack v2. This crate's serde
+//! [`Serializer`] follows the same rules, so values the product encodes are read by
+//! Go peers and values decoded from Go re-encode to the same bytes:
+//!
+//! - strings and byte slices are old-spec raw (no `str8`, no `bin`);
+//! - unsigned integers take the smallest unsigned form; signed integers a
+//!   positive fixint up to 127 and otherwise the smallest *signed* form, so a
+//!   field's Rust signedness must match the Go field;
+//! - structs are maps with their fields sorted by name;
+//! - maps keep their iteration order (Go writes its maps in random order, so
+//!   decode them into an order-preserving map to re-encode identically).
+//!
+//! [`Value`] is a generic value that keeps all of this, for framing layers,
+//! unknown snapshot records and tooling.
+//!
+//! ```
+//! #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+//! #[serde(rename_all = "PascalCase")]
+//! struct Ping { service_method: String, seq: u64 }
+//!
+//! let bytes = kiyome_codec::to_vec(&Ping { service_method: "Status.Ping".into(), seq: 1 }).unwrap();
+//! // Fields sorted by name: Seq before ServiceMethod.
+//! assert_eq!(&bytes[..5], &[0x82, 0xa3, b'S', b'e', b'q']);
+//! assert_eq!(kiyome_codec::from_slice::<Ping>(&bytes).unwrap().seq, 1);
+//! ```
+
+mod de;
+mod error;
+mod ser;
+mod value;
+mod write;
+
+pub use de::{Deserializer, MAX_DEPTH};
+pub use error::{Error, Result};
+pub use ser::Serializer;
+pub use value::Value;
+
+use serde::{Deserialize, Serialize};
+
+/// Encodes a value.
+///
+/// # Errors
+/// Fails if the value has no msgpack form (a 128-bit integer beyond 64 bits,
+/// a collection longer than `u32::MAX`) or its `Serialize` impl fails.
+pub fn to_vec<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut s = Serializer::new();
+    value.serialize(&mut s)?;
+    Ok(s.into_inner())
+}
+
+/// Decodes exactly one value occupying all of `input`.
+///
+/// # Errors
+/// Fails on malformed or truncated input, a type mismatch, or trailing bytes.
+pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
+    let (value, used) = from_slice_partial(input)?;
+    match input.len() - used {
+        0 => Ok(value),
+        n => Err(Error::TrailingBytes(n)),
+    }
+}
+
+/// Decodes one value from the front of `input`; returns it and the number of
+/// bytes it used. [`Error::Truncated`] means more input is needed.
+///
+/// # Errors
+/// Fails on malformed or truncated input or a type mismatch.
+pub fn from_slice_partial<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<(T, usize)> {
+    let mut d = Deserializer::from_slice(input);
+    let value = T::deserialize(&mut d)?;
+    Ok((value, d.position()))
+}
