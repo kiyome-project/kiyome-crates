@@ -40,7 +40,7 @@ A PR passes all of these (the `ci` workflow runs them in the pinned image):
 1. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 2. `cargo nextest run --workspace`
 3. `cargo xtask layers`, `cargo xtask exemptions --check`
-4. `cargo deny check` (advisories, bans, licenses, sources), `cargo machete`, `typos`
+4. `cargo deny check` (advisories, bans, licenses, sources), `cargo audit`, `cargo machete`, `typos`
 5. `shellcheck`, `hadolint`, `bats devenv/tests`
 6. Coverage (`./dev cov`): `kiyome-codec` >= 95 % line / 90 % branch, every other crate >= 90 % / 80 %, no drop against `coverage-baseline.json`, patch coverage >= 90 %
 7. `cargo xtask trace`: every touched requirement is referenced by a test (`// req: XXX-nnn`)
@@ -52,7 +52,20 @@ Coverage exemptions need `#[cfg_attr(coverage_nightly, coverage(off))]` plus a c
 
 ## Releases
 
-Products depend on a tag: `kiyome-<name> = { git = "https://github.com/kiyome-project/kiyome-crates", tag = "vX.Y.Z" }`. Each product's `dev-sync` job checks that its `dev` and `devenv/tools.toml` equal the copies at the pinned tag.
+Products depend on a tag: `kiyome-<name> = { git = "https://github.com/kiyome-project/kiyome-crates", tag = "vX.Y.Z" }`.
+
+- A tag is cut only from a commit whose `ci` and `downstream` runs are green.
+- The workspace `version` in `Cargo.toml` is bumped with each tag (it names the next tag).
+
+### Files products copy verbatim
+
+Each product's `dev-sync` job checks that these files equal the copies at the pinned tag. Change them here, tag, and copy; never edit them in a product.
+
+- `dev`
+- `devenv/tools.toml`
+- `devenv/image.lock`
+- `devenv/scripts/coverage.sh`
+- `devenv/scripts/mutants.sh`
 
 ## Commits
 
