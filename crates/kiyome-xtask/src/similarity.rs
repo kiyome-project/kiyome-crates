@@ -511,20 +511,13 @@ mod tests {
     }
 
     // req: CR-4
-    #[cfg(unix)]
     #[test]
-    fn an_unreadable_directory_is_an_error() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_source_that_is_a_file_is_an_error_naming_it() {
         let ws = tempfile::tempdir().unwrap();
         let corpus = tempfile::tempdir().unwrap();
-        let locked = ws.path().join("src/locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let srcs = [PathBuf::from("src")];
-        let result = scan(ws.path(), &srcs, corpus.path(), 30, &AllowList::default());
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Fails when run as root (mode bits are ignored); the dev image runs as a user.
-        let err = result.unwrap_err();
-        assert!(format!("{err:#}").contains("locked"), "{err:#}");
+        std::fs::write(ws.path().join("notadir"), "x").unwrap();
+        let srcs = [PathBuf::from("notadir")];
+        let err = scan(ws.path(), &srcs, corpus.path(), 30, &AllowList::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("notadir"), "{err:#}");
     }
 }
