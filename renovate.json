@@ -1,38 +1,60 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": "Dependency updates per DEP-2 and DEV-003.",
-  "extends": ["config:recommended"],
-  "schedule": ["before 6am on monday"],
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
   "timezone": "Europe/Zurich",
-  "lockFileMaintenance": { "enabled": true, "schedule": ["before 6am on monday"] },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on monday"
+    ]
+  },
   "packageRules": [
     {
       "description": "Patch and minor updates merge automatically once all gates pass.",
-      "matchUpdateTypes": ["patch", "minor"],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
       "automerge": true
     },
     {
       "description": "Cargo dependencies are grouped into one weekly PR.",
-      "matchManagers": ["cargo"],
+      "matchManagers": [
+        "cargo"
+      ],
       "groupName": "cargo dependencies"
     },
     {
       "description": "Dev image tools change together; the dev-image workflow then re-pins image.lock.",
-      "matchFileNames": ["devenv/**"],
+      "matchFileNames": [
+        "devenv/**"
+      ],
       "groupName": "dev image",
       "automerge": false
     },
     {
       "description": "GitHub Actions in one PR.",
-      "matchManagers": ["github-actions"],
-      "groupName": "github actions"
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github actions",
+      "automerge": false
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
       "description": "Versions annotated in devenv/tools.toml.",
-      "managerFilePatterns": ["/^devenv/tools\\.toml$/"],
+      "managerFilePatterns": [
+        "/^devenv/tools\\.toml$/"
+      ],
       "matchStrings": [
         "# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)\\n[a-z0-9_]+ = \"(?<currentValue>[^\"@]+)(@(?<currentDigest>sha256:[a-f0-9]+))?\""
       ]
