@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-bexpr"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "regex",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-codec"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "proptest",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.4.4",
  "jiff",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-gotypes"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "indexmap",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-raft"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fjall",
  "openraft",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-testkit"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "jiff",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-xtask"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "assert_cmd",
  "kiyome-xtask",

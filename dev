@@ -213,7 +213,7 @@ case $cmd in
     fuzz)
         [ $# -gt 0 ] || die "usage: ./dev fuzz <target> [args]"
         # shellcheck disable=SC2016 # expanded inside the container
-        run_in_container sh -c 'exec cargo "+${KIYOME_NIGHTLY:-$RSMAD_NIGHTLY}" fuzz run "$@"' fuzz "$@"
+        run_in_container sh -c 'exec cargo "+$KIYOME_NIGHTLY" fuzz run "$@"' fuzz "$@"
         ;;
     compose) exec "$PODMAN" compose --file "$COMPOSE_FILE" "$@" ;;
     *) run_in_container "$cmd" "$@" ;;
