@@ -146,6 +146,17 @@ jobs:
         run: |
           git clone --quiet --depth 1 --branch "$NOMAD_TAG" https://github.com/hashicorp/nomad.git "$RUNNER_TEMP/nomad"
           git clone --quiet --depth 1 --branch "$CONSUL_TAG" https://github.com/hashicorp/consul.git "$RUNNER_TEMP/consul"
+      # R26: the scanner reads its config (xtask.toml [similarity]) and the allow-list from the
+      # tree it scans. Take both from the base ref, so a PR cannot narrow the scanned sources,
+      # drop a corpus or allow-list its own matches. The PR contributes sources only.
+      - name: Use the base ref's similarity config
+        run: |
+          cp base/xtask.toml pr/xtask.toml
+          if [ -f base/xtask/similarity-allow.txt ]; then
+            cp base/xtask/similarity-allow.txt pr/xtask/similarity-allow.txt
+          else
+            rm -f pr/xtask/similarity-allow.txt
+          fi
       - name: Similarity scan against Nomad and Consul (CR-4)
         env:
           NOMAD_CORPUS_DIR: ${{ runner.temp }}/nomad
