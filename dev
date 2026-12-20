@@ -127,7 +127,7 @@ cmd_image() {
             # cosign runs in a container; give it podman's registry login (read-only).
             set --
             if auth=$(auth_file); then
-                set -- --security-opt label=disable --volume "$auth:/cosign-auth/config.json:ro" --env DOCKER_CONFIG=/cosign-auth
+                set -- --user 0:0 --security-opt label=disable --volume "$auth:/cosign-auth/config.json:ro" --env DOCKER_CONFIG=/cosign-auth
             fi
             "$PODMAN" run --rm "$@" "$COSIGN_IMAGE" verify \
                 --certificate-identity-regexp "$identity" \

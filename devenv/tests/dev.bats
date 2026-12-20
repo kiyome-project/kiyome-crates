@@ -212,6 +212,8 @@ EOF
     [ "$status" -eq 0 ]
     logged "$BATS_TEST_TMPDIR/auth.json:/cosign-auth/config.json:ro"
     logged DOCKER_CONFIG=/cosign-auth
+    logged --user
+    logged 0:0
 
     HOME="$BATS_TEST_TMPDIR/nohome" XDG_RUNTIME_DIR="" run "$WS/dev" image verify
     [ "$status" -eq 0 ]
