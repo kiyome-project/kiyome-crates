@@ -254,6 +254,6 @@ fn unwritable_recording_stops_accepting_without_hanging() {
     let mut got = Vec::new();
     client.read_to_end(&mut got).unwrap(); // EOF: the client was dropped, not left dangling
     proxy_thread.join().unwrap().unwrap();
-    assert!(got.is_empty());
+    assert_eq!(got, Vec::<u8>::new());
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
