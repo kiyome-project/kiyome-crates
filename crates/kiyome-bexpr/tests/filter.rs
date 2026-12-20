@@ -565,8 +565,11 @@ mod limits {
     // parse error)
     #[test]
     fn oversized_regex_is_a_parse_error() {
+        // Both compile under the regex crate's default 10 MB limit; only
+        // the second exceeds 256 KiB.
+        assert!(parse("Name matches \"[a-z]{1000}\"").is_ok());
         assert!(matches!(
-            parse("Name matches \"a{1000}{1000}\""),
+            parse("Name matches \"[a-z]{5000}\""),
             Err(FilterError::Parse { .. })
         ));
     }
@@ -577,7 +580,7 @@ mod limits {
         assert!(parse(&regex_filter(MAX_REGEXES)).is_ok());
         let err = parse(&regex_filter(MAX_REGEXES + 1)).unwrap_err();
         assert!(matches!(err, FilterError::Parse { .. }));
-        assert!(err.to_string().contains("16"), "{err}");
+        assert!(err.to_string().contains(&MAX_REGEXES.to_string()), "{err}");
     }
 
     // req: API-005 (a repeated pattern does not count again)
