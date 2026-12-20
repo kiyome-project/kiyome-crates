@@ -66,7 +66,7 @@ jobs:
       packages: write
       id-token: write # keyless signing
       pull-requests: write
-      actions: write # gh workflow run ci.yml for the pin PR
+      actions: write # gh workflow run ci.yml and downstream.yml for the pin PR
     steps:
       # Base the pin PR on the latest main, not the commit that triggered the build:
       # main may have moved on (e.g. workflow changes the token may not push).
@@ -120,4 +120,6 @@ jobs:
         if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ci.yml --ref dev-image/update
+        run: |
+          gh workflow run ci.yml --ref dev-image/update
+          gh workflow run downstream.yml --ref dev-image/update
