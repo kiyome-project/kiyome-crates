@@ -5,6 +5,9 @@ name: downstream
 
 on:
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -53,7 +56,16 @@ jobs:
           path: ${{ matrix.product }}
           persist-credentials: false
       - run: git config --global --add safe.directory '*'
+      - id: has
+        name: Detect a Cargo workspace
+        run: |
+          if [ -f "${{ matrix.product }}/Cargo.toml" ]; then
+            echo "workspace=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${{ matrix.product }} has no Cargo workspace yet; skipping"
+          fi
       - name: Patch the product to this checkout
+        if: steps.has.outputs.workspace == 'true'
         run: |
           mkdir -p "${{ matrix.product }}/.cargo"
           cat >> "${{ matrix.product }}/.cargo/config.toml" <<EOF
@@ -68,5 +80,17 @@ jobs:
           kiyome-xtask = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-xtask" }
           EOF
       - name: Test the product
+        if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
         run: cargo nextest run --workspace
+      - name: Product gates
+        if: steps.has.outputs.workspace == 'true'
+        working-directory: ${{ matrix.product }}
+        run: |
+          cargo xtask layers
+          cargo xtask trace
+          cargo xtask exemptions --check
+          if [ "${{ matrix.product }}" = ronin ]; then
+            cargo xtask structs-gen --check
+            cargo xtask schema-check
+          fi

@@ -1,0 +1,9 @@
+# Only the paths that change what CI trusts or what products copy verbatim.
+/.github/ @resmo
+/xtask.toml @resmo
+/xtask/similarity-allow.txt @resmo
+/deny.toml @resmo
+/.cargo/audit.toml @resmo
+/devenv/ @resmo
+/dev @resmo
+/crates/kiyome-xtask/src/similarity.rs @resmo
