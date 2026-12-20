@@ -12,7 +12,13 @@ product = "acme"
 corpus_envs = ["A_CORPUS_DIR", "B_CORPUS_DIR"]
 sources = ["crates", "tools"]
 [schema]
+base = "spec/base.toml"
+overlay = "spec/later.toml"
+output = "gen/wire.rs"
+title = "Acme wire types"
+wire_corpus = "fixtures/wire"
 [fixtures]
+index_header = "x-acme-index"
 "#;
 
 fn root_with(config: &str) -> tempfile::TempDir {
@@ -34,10 +40,18 @@ fn config_reads_every_key() {
         config.similarity.sources,
         [PathBuf::from("crates"), PathBuf::from("tools")]
     );
-    assert!(config.schema.is_some() && config.fixtures.is_some());
+    let schema = config.schema().unwrap();
+    assert_eq!(schema.base, PathBuf::from("spec/base.toml"));
+    assert_eq!(schema.overlay, Some(PathBuf::from("spec/later.toml")));
+    assert_eq!(schema.output, PathBuf::from("gen/wire.rs"));
+    assert_eq!(schema.title, "Acme wire types");
+    assert_eq!(schema.wire_corpus, PathBuf::from("fixtures/wire"));
+    assert_eq!(config.fixtures().unwrap().index_header, "x-acme-index");
     let minimal = root_with("product = \"p\"\n[similarity]\ncorpus_envs = []\nsources = []\n");
     let config = load_config(minimal.path()).unwrap();
     assert!(config.schema.is_none() && config.fixtures.is_none());
+    assert!(format!("{:#}", config.schema().unwrap_err()).contains("[schema]"));
+    assert!(format!("{:#}", config.fixtures().unwrap_err()).contains("[fixtures]"));
 }
 
 #[test]

@@ -1,0 +1,17 @@
+[types.Outer.change]
+Name = { omitempty = true, evidence = "absent in captures" }
+Count = { type = "int64", evidence = "signed on the wire" }
+
+[types.Outer]
+add = [
+  { name = "JsonOnly", wire = "JsonOnly", type = "bool", only = "json", evidence = "API adds it" },
+  { name = "MpOnly", wire = "MpOnly", type = "int", only = "msgpack", evidence = "API drops it" },
+]
+
+[types.NewType]
+evidence = "new in 2.0"
+fields = [{ name = "Ratio", wire = "Ratio", type = "float32" }]
+
+[types.Labels]
+evidence = "new alias"
+underlying = "map[string]string"

@@ -1,0 +1,125 @@
+source = "test"
+roots = ["Outer"]
+
+[types.Outer]
+file = "outer.go"
+[[types.Outer.fields]]
+name = "Name"
+wire = "Name"
+type = "string"
+[[types.Outer.fields]]
+name = "Count"
+wire = "Count"
+type = "uint64"
+omitempty = true
+[[types.Outer.fields]]
+embedded = true
+type = "*Meta"
+[[types.Outer.fields]]
+embedded = true
+type = "ext.Claims"
+[[types.Outer.fields]]
+embedded = true
+wire = "Sub"
+type = "*Inner"
+[[types.Outer.fields]]
+name = "Hidden"
+wire = "Hidden"
+type = "string"
+skip = true
+[[types.Outer.fields]]
+name = "Items"
+wire = "Items"
+type = "[]*Inner"
+omitempty = true
+[[types.Outer.fields]]
+name = "ByKey"
+wire = "ByKey"
+type = "map[string]Inner"
+[[types.Outer.fields]]
+name = "Ptrs"
+wire = "Ptrs"
+type = "map[string]*Inner"
+[[types.Outer.fields]]
+name = "When"
+wire = "When"
+type = "time.Time"
+omitempty = true
+[[types.Outer.fields]]
+name = "Raw"
+wire = "Raw"
+type = "[]byte"
+[[types.Outer.fields]]
+name = "IP"
+wire = "IP"
+type = "net.IP"
+[[types.Outer.fields]]
+name = "Any"
+wire = "Any"
+type = "interface{}"
+[[types.Outer.fields]]
+name = "Opt"
+wire = "Opt"
+type = "*int"
+[[types.Outer.fields]]
+name = "Ext"
+wire = "Ext"
+type = "pkg.Thing"
+[[types.Outer.fields]]
+name = "Ratio"
+wire = "Ratio"
+type = "float64"
+[[types.Outer.fields]]
+name = "Named"
+wire = "Named"
+type = "Names"
+[[types.Outer.fields]]
+name = "Nested"
+wire = "Nested"
+type = "[][]string"
+[[types.Outer.fields]]
+name = "Type"
+wire = "Type"
+type = "string"
+[[types.Outer.fields]]
+name = "HTTPCheck"
+wire = "HTTPCheck"
+type = "string"
+[[types.Outer.fields]]
+name = "AddressIPv6"
+wire = "AddressIPv6"
+type = "string"
+[[types.Outer.fields]]
+name = "Nodes2"
+wire = "Nodes2"
+type = "int8"
+[[types.Outer.fields]]
+name = "Bin"
+wire = "Bin"
+type = "[]uint8"
+[[types.Outer.fields]]
+name = "Wait"
+wire = "Wait"
+type = "time.Duration"
+
+[types.Meta]
+file = "outer.go"
+[[types.Meta.fields]]
+name = "Index"
+wire = "Index"
+type = "uint64"
+
+[types.Inner]
+file = "outer.go"
+[[types.Inner.fields]]
+name = "Ok"
+wire = "Ok"
+type = "bool"
+
+[types.Names]
+file = "outer.go"
+underlying = "[]string"
+
+[types.Empty]
+file = "outer.go"
+fields = []

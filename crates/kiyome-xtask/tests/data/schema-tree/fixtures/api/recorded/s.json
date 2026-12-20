@@ -1,0 +1,20 @@
+{"scenario": "s", "steps": [
+ {"name": "ok", "response": {"status": 200, "body": {
+   "Name": "a", "Index": "<index:1>", "Sub": {"Ok": true}, "Items": [{"Ok": false}], "ByKey": {"k": {"Ok": true}},
+   "Ptrs": {"p": null}, "When": "<time>", "Raw": "AAE=", "IP": "10.0.0.1", "Any": [1, "x"], "Opt": 3,
+   "Ext": {"x": 1}, "Ratio": 1.5, "Named": ["n"], "Nested": [["a"]], "Type": "t", "HTTPCheck": "", "AddressIPv6": "",
+   "Nodes2": 2, "Bin": "", "Wait": 0, "JsonOnly": true}}},
+ {"name": "list", "response": {"status": 200, "body": [
+   {"Index": 1, "Sub": null, "ByKey": null, "Ptrs": null, "When": null, "Raw": null, "IP": null, "Any": null, "Opt": null,
+    "Ext": null, "Ratio": 2, "Named": null, "Nested": null, "Type": "", "HTTPCheck": "", "AddressIPv6": "",
+    "Nodes2": 0, "Bin": null, "Wait": 0, "JsonOnly": false}]}},
+ {"name": "bad", "response": {"status": 200, "body": {
+   "Count": 0, "Index": "x", "Items": {}, "ByKey": [], "Ptrs": {"p": 3}, "When": 5, "Raw": 5, "IP": 5, "Opt": "x",
+   "Ratio": "x", "Named": "x", "Nested": [[1]], "Type": 1, "HTTPCheck": null, "AddressIPv6": null, "Nodes2": null,
+   "Bin": null, "Wait": "1s", "Zzz": null, "Yyy": null}}},
+ {"name": "bad2", "response": {"status": 200, "body": {"Zzz": "set"}}},
+ {"name": "missing", "response": {"status": 404, "body": "not found"}},
+ {"name": "text", "response": {"status": 200, "body": "plain"}},
+ {"name": "other", "response": {"status": 200, "body": {}}},
+ {"name": "opaque", "response": {"status": 200, "body": {"raw": "outside the schema"}}}
+]}

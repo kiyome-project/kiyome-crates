@@ -15,9 +15,9 @@ pub struct Config {
     pub product: String,
     /// Clean-room similarity scan.
     pub similarity: Similarity,
-    /// Wire-schema checks; the keys are defined with the schema gates.
+    /// Wire-schema checks and generation.
     pub schema: Option<Schema>,
-    /// Fixture tooling; the keys are defined with the fixture gates.
+    /// Fixture recording.
     pub fixtures: Option<Fixtures>,
 }
 
@@ -30,13 +30,49 @@ pub struct Similarity {
     pub sources: Vec<PathBuf>,
 }
 
-/// Placeholder for the `[schema]` table.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Schema {}
+/// The `[schema]` table: the wire schema and what is generated from it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Schema {
+    /// The base schema file, relative to the root; `samples.toml` sits next to it.
+    pub base: PathBuf,
+    /// The overlay of later changes, if any.
+    pub overlay: Option<PathBuf>,
+    /// The generated Rust module.
+    pub output: PathBuf,
+    /// What the generated module's docs call the types.
+    pub title: String,
+    /// The recorded wire corpus (`kiyome_testkit::wire` layout).
+    pub wire_corpus: PathBuf,
+}
 
-/// Placeholder for the `[fixtures]` table.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Fixtures {}
+/// The `[fixtures]` table.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fixtures {
+    /// Response header carrying the index a step's `index_above` wait compares.
+    pub index_header: String,
+}
+
+impl Config {
+    /// The `[schema]` table.
+    ///
+    /// # Errors
+    /// Fails if the table is missing.
+    pub fn schema(&self) -> Result<&Schema> {
+        self.schema
+            .as_ref()
+            .context("xtask.toml has no [schema] table")
+    }
+
+    /// The `[fixtures]` table.
+    ///
+    /// # Errors
+    /// Fails if the table is missing.
+    pub fn fixtures(&self) -> Result<&Fixtures> {
+        self.fixtures
+            .as_ref()
+            .context("xtask.toml has no [fixtures] table")
+    }
+}
 
 /// Reads `<root>/xtask.toml`.
 ///
@@ -47,4 +83,16 @@ pub fn load_config(root: &Path) -> Result<Config> {
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// The `[schema]` table matching `tests/data/schema-tree`, for the unit tests.
+#[cfg(test)]
+pub(crate) fn tree_schema() -> Schema {
+    Schema {
+        base: "docs/protocol/schema/nomad-1.6.5.toml".into(),
+        overlay: Some("docs/protocol/schema/nomad-2.0.7.toml".into()),
+        output: "crates/ronin-structs/src/generated.rs".into(),
+        title: "Nomad wire types".into(),
+        wire_corpus: "fixtures/wire/rpc".into(),
+    }
 }

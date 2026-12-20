@@ -1,0 +1,2 @@
+{"name": "c", "steps": [{"name": "one", "exchanges": [
+  {"method": "GET", "path": "/v1/agent/self", "status": 200, "body": "{\"a\":1}"}]}]}

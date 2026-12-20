@@ -10,13 +10,22 @@
 //! | `similarity` | 02 §2: clean-room similarity scanner (CR-4) |
 //! | `mutation-score` | 08 §3: minimum cargo-mutants score (COV-8) |
 //! | `ui-vendor` | 07 §1: vendored UI assets match `ui/vendor.lock` |
+//! | `fixtures` | 02 §3, 08 §5: record and diff black-box API fixtures |
+//! | `schema-check` | 02 §3, 04 §4: captured objects against the wire schema |
+//! | `structs-gen` | 03 §2: wire types generated from the wire schema |
+//!
+//! A product adds its own `fixtures <sub>` commands by matching them in its binary
+//! before delegating to [`run`]; the items of [`fixtures`] are public for that.
 
 pub mod config;
 pub mod coverage;
 pub mod exemptions;
+pub mod fixtures;
 pub mod layers;
 pub mod mutants;
+pub mod schema;
 pub mod similarity;
+pub mod structs_gen;
 pub mod trace;
 pub mod vendor;
 
@@ -32,7 +41,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "xtask", about = "repository gates")]
 struct Cli {
-    /// Workspace root (defaults to the parent of the xtask crate).
+    /// Workspace root (defaults to the nearest ancestor directory holding xtask.toml).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
@@ -100,6 +109,45 @@ enum Command {
     },
     /// Verify vendored UI assets against ui/vendor.lock (refresh with devenv/scripts/ui-vendor.sh).
     UiVendor,
+    /// Check every captured object against the wire schema (`[schema]` in xtask.toml).
+    SchemaCheck,
+    /// Generate the wire types from the wire schema (`[schema]` in xtask.toml).
+    StructsGen {
+        /// Fail if the generated file is stale instead of writing it.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Record and compare black-box API fixtures.
+    Fixtures {
+        #[command(subcommand)]
+        command: FixturesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FixturesCommand {
+    /// Replay scenarios against an agent and write normalised recordings.
+    Record {
+        /// Base URL of the agent, e.g. `http://127.0.0.1:4646`.
+        #[arg(long)]
+        target: String,
+        /// Output directory.
+        #[arg(long, default_value = "fixtures/api/recorded")]
+        out: PathBuf,
+        /// Scenario files.
+        #[arg(required = true)]
+        scenarios: Vec<PathBuf>,
+    },
+    /// Compare two recordings; fails on any difference.
+    Diff {
+        /// The expected recording (e.g. from the reference agent).
+        expected: PathBuf,
+        /// The actual recording (e.g. from the product).
+        actual: PathBuf,
+        /// A scenario file: both sides are normalised with its rules first.
+        #[arg(long)]
+        scenario: Option<PathBuf>,
+    },
 }
 
 /// Runs xtask with the given arguments. Returns the process exit code.
@@ -223,6 +271,72 @@ fn execute(command: Command, root: &Path, out: &mut dyn Write) -> Result<()> {
             report_violations(out, "mutation-score", &violations)
         }
         Command::UiVendor => report_violations(out, "ui-vendor", &vendor::check(root)?),
+        Command::SchemaCheck => schema_check(root, out),
+        Command::StructsGen { check } => {
+            let config = load_config(root)?;
+            writeln!(out, "{}", structs_gen::run(root, config.schema()?, check)?)?;
+            Ok(())
+        }
+        Command::Fixtures { command } => fixtures_command(command, root, out),
+    }
+}
+
+fn schema_check(root: &Path, out: &mut dyn Write) -> Result<()> {
+    let config = load_config(root)?;
+    let (lines, clean) = schema::run(root, config.schema()?)?;
+    for line in &lines {
+        writeln!(out, "{line}")?;
+    }
+    if !clean {
+        bail!("schema-check: {} finding(s)", lines.len());
+    }
+    writeln!(out, "schema-check: ok")?;
+    Ok(())
+}
+
+fn fixtures_command(command: FixturesCommand, root: &Path, out: &mut dyn Write) -> Result<()> {
+    match command {
+        FixturesCommand::Record {
+            target,
+            out: dir,
+            scenarios,
+        } => {
+            let config = load_config(root)?;
+            let index_header = &config.fixtures()?.index_header;
+            let transport = fixtures::HttpTransport::default();
+            for path in scenarios {
+                let mut scenario = fixtures::Scenario::load(&root.join(&path))?;
+                scenario.root = root.to_path_buf();
+                scenario.index_header = index_header.to_ascii_lowercase();
+                let recording = fixtures::record(&scenario, &target, &transport)?;
+                let file = root.join(&dir).join(format!("{}.json", scenario.name));
+                fixtures::write(&file, &recording)?;
+                writeln!(
+                    out,
+                    "recorded {} ({} steps) to {}",
+                    scenario.name,
+                    scenario.steps.len(),
+                    file.display()
+                )?;
+            }
+            Ok(())
+        }
+        FixturesCommand::Diff {
+            expected,
+            actual,
+            scenario,
+        } => {
+            let expected = fixtures::read(&root.join(expected))?;
+            let actual = fixtures::read(&root.join(actual))?;
+            let differences = match scenario {
+                Some(path) => {
+                    let scenario = fixtures::Scenario::load(&root.join(path))?;
+                    fixtures::compare(&expected, &actual, &scenario.normalize)
+                }
+                None => fixtures::diff(&expected, &actual),
+            };
+            report_violations(out, "fixtures diff", &differences)
+        }
     }
 }
 

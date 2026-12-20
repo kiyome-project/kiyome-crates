@@ -1,0 +1,17 @@
+[rpc]
+"Thing.Get request" = "Outer"
+"Thing.Get response" = "-"
+
+[snapshot]
+"1" = "Outer"
+"2" = "-"
+
+[json]
+"s/ok" = "Outer"
+"s/list" = "[]Outer"
+"s/bad" = "Outer"
+"s/bad2" = "Outer"
+"s/opaque" = "-"
+
+[cli]
+"GET /v1/agent/self" = "-"
