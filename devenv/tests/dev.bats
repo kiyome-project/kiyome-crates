@@ -256,8 +256,7 @@ EOF
 @test "joins a network when NETWORK is set" {
     NETWORK=ref_default run "$WS/dev" true
     [ "$status" -eq 0 ]
-    logged --network
-    logged ref_default
+    grep -xF -A1 -- --network "$LOG" | grep -qxF ref_default
 }
 
 # req: DEV-004
