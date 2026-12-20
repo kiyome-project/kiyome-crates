@@ -1,7 +1,7 @@
 # Fixtures
 
-Recorded black-box behaviour of the reference Nomad 2.0.7 binary. These are facts captured by the
-protocol team under clean-room rules; they contain no Nomad source code.
+Recorded black-box behaviour of the reference Nomad 2.0.7 and Consul 2.1.1 binaries. These are facts
+captured by the protocol teams under clean-room rules; they contain no Nomad or Consul source code.
 
 | Path | Contents |
 |---|---|

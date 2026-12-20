@@ -55,7 +55,8 @@ fn messages() -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for version in std::fs::read_dir(corpus_dir()).unwrap() {
         let dir = version.unwrap().path();
-        // Consul encodes positive signed integers differently (Options).
+        // Consul has no stream-type byte, so this Nomad splitter does not apply;
+        // its capture is round-tripped in kiyome-testkit's wire tests.
         if dir
             .file_name()
             .unwrap()

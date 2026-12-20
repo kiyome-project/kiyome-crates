@@ -1,5 +1,6 @@
-//! The recorded Nomad wire corpus (`fixtures/wire/rpc/<version>/`), split
-//! into msgpack messages (docs/protocol/rpc.md §1–§2, snapshot.md).
+//! The recorded Nomad and Consul wire corpora (`fixtures/wire/rpc/<version>/`),
+//! split into msgpack messages (docs/protocol/rpc.md §1–§2, §6, snapshot.md).
+//! `consul-*` directories are read with [`consul_connection`], the others as Nomad.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -216,13 +217,9 @@ pub fn corpus_in(dir: &Path) -> Result<Vec<Message>, Error> {
         .collect();
     versions.sort();
     for version in versions {
-        // Consul captures have their own reader ([`consul_connection`]).
-        if version
+        let is_consul = version
             .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("consul-"))
-        {
-            continue;
-        }
+            .is_some_and(|n| n.to_string_lossy().starts_with("consul-"));
         let mut conns: Vec<PathBuf> = std::fs::read_dir(version.join("conns"))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
@@ -232,11 +229,18 @@ pub fn corpus_in(dir: &Path) -> Result<Vec<Message>, Error> {
             .filter(|p| p.extension().is_some_and(|e| e == "c2s"))
         {
             let origin = path.display().to_string();
-            out.extend(rpc_bodies(
-                &std::fs::read(path)?,
-                &std::fs::read(path.with_extension("s2c"))?,
-                &origin,
-            )?);
+            let (c2s, s2c) = (
+                std::fs::read(path)?,
+                std::fs::read(path.with_extension("s2c"))?,
+            );
+            if is_consul {
+                // A 0x05 snapshot connection's archive is read via snapshot.snap below.
+                if let Connection::Rpc(messages) = consul_connection(&c2s, &s2c, &origin)? {
+                    out.extend(messages);
+                }
+            } else {
+                out.extend(rpc_bodies(&c2s, &s2c, &origin)?);
+            }
         }
         let snapshot = version.join("snapshot.snap");
         out.extend(snapshot_records(
@@ -369,6 +373,78 @@ mod tests {
         };
         assert_eq!(conn, expected);
         assert_eq!(snapshot_records(&snap, "001").unwrap().len(), 42);
+    }
+
+    #[test]
+    fn consul_directory_yields_all_bodies_and_records() {
+        let dir = std::env::temp_dir().join(format!("kiyome-consul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let version = dir.join("consul-2.1.1");
+        std::fs::create_dir_all(&version).unwrap();
+        let src = corpus_dir().join("consul-2.1.1");
+        copy_dir(&src, &version);
+        let all = corpus_in(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            all.iter()
+                .filter(|m| !m.label.starts_with("snapshot"))
+                .count(),
+            43
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|m| m.label.starts_with("snapshot"))
+                .count(),
+            42
+        );
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.path().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+                copy_dir(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+
+    // The Consul capture round-trips byte-identically: the Value decoder
+    // keeps cc-cf as unsigned, so both encoders reproduce the unsigned forms.
+    #[test]
+    fn consul_capture_round_trips_byte_identically() {
+        let mut all: Vec<Message> = corpus_in(&corpus_dir()).unwrap();
+        all.retain(|m| m.origin.contains("consul-"));
+        assert_eq!(all.len(), 43 + 42);
+        let snap = consul("snapshot.snap");
+        let state = snapshot_state_bin(&snap).unwrap();
+        let (_, used) = kiyome_codec::from_slice_partial::<Value>(&state).unwrap();
+        // snapshot.md §4: the header is a map starting with LastIndex.
+        assert_eq!(state[..2], [0x81, 0xa9]);
+        assert_eq!(&state[2..11], b"LastIndex");
+        let header = Message {
+            label: "snapshot header".into(),
+            origin: "state.bin".into(),
+            bytes: state[..used].to_vec(),
+        };
+        all.push(header);
+        for m in &all {
+            let v: Value = kiyome_codec::from_slice(&m.bytes).unwrap();
+            for opts in [
+                kiyome_codec::Options::default(),
+                kiyome_codec::Options::consul(),
+            ] {
+                assert_eq!(
+                    kiyome_codec::to_vec_with(&v, opts).unwrap(),
+                    m.bytes,
+                    "{}",
+                    m.origin
+                );
+            }
+        }
     }
 
     #[test]
