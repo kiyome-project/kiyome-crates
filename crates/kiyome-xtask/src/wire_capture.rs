@@ -20,14 +20,19 @@ pub fn serve(listener: TcpListener, upstream: &str, out: &Path, max: Option<usiz
 }
 
 /// Backoff before retrying after `consecutive` accept failures in a row; `None` gives up.
-fn on_accept_error(consecutive: u32) -> Option<Duration> {
+#[must_use]
+pub fn on_accept_error(consecutive: u32) -> Option<Duration> {
     (consecutive < 100).then(|| {
         Duration::from_millis(10u64 << consecutive.saturating_sub(1).min(7))
             .min(Duration::from_secs(1))
     })
 }
 
-fn serve_with(
+/// [`serve`] with a custom accept-failure policy (see [`on_accept_error`]).
+///
+/// # Errors
+/// As [`serve`].
+pub fn serve_with(
     listener: TcpListener,
     upstream: &str,
     out: &Path,
@@ -42,8 +47,11 @@ fn serve_with(
     let served = thread::scope(|scope| -> Result<()> {
         let (mut k, mut failures) = (0, 0);
         while k < max.unwrap_or(usize::MAX) {
-            let accepted = listener.accept();
-            let Ok((client, _)) = accepted else {
+            // A socket that cannot be made blocking (inherited non-blocking) counts as a failed accept.
+            let accepted = listener
+                .accept()
+                .and_then(|(c, _)| c.set_nonblocking(false).map(|()| c));
+            let Ok(client) = accepted else {
                 failures += 1;
                 let e = accepted.err();
                 let _ = writeln!(std::io::stderr(), "wire-capture: accept: {e:?}");
@@ -54,11 +62,6 @@ fn serve_with(
                 continue;
             };
             failures = 0;
-            // A socket that cannot be made blocking is dropped; the proxy lives on.
-            if let Err(e) = client.set_nonblocking(false) {
-                let _ = writeln!(std::io::stderr(), "wire-capture: dropping connection: {e}");
-                continue;
-            }
             let c2s = File::create(out.join(format!("{k:03}.c2s")))?;
             let s2c = File::create(out.join(format!("{k:03}.s2c")))?;
             scope.spawn(move || {
@@ -108,30 +111,5 @@ fn copy(from: &mut TcpStream, to: &mut TcpStream, mut log: File) -> Result<()> {
         let chunk = buf.get(..n).unwrap_or_default();
         log.write_all(chunk)?;
         to.write_all(chunk)?;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_doubles_up_to_a_second_then_gives_up() {
-        let ms = |n| on_accept_error(n).map(|d| d.as_millis());
-        assert_eq!(ms(1), Some(10));
-        assert_eq!(ms(2), Some(20));
-        assert_eq!(ms(8), Some(1000));
-        assert_eq!(ms(99), Some(1000));
-        assert_eq!(ms(100), None);
-    }
-
-    #[test]
-    fn persistent_accept_failure_is_an_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap(); // no client: accept fails with WouldBlock
-        let dir = tempfile::tempdir().unwrap();
-        let none = |n| (n < 3).then_some(Duration::ZERO);
-        let err = serve_with(listener, "127.0.0.1:1", dir.path(), None, none).unwrap_err();
-        assert_eq!(err.to_string(), "accept failed 3 times in a row");
     }
 }

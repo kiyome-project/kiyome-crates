@@ -7,7 +7,9 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::thread::{self, JoinHandle};
 
-use kiyome_xtask::wire_capture::serve;
+use std::time::Duration;
+
+use kiyome_xtask::wire_capture::{on_accept_error, serve, serve_with};
 
 /// An upstream that echoes every connection until EOF, `n` connections in total.
 fn echo_upstream(n: usize) -> (String, JoinHandle<()>) {
@@ -217,4 +219,26 @@ fn accept_errors_are_survived() {
     assert_eq!(round_trip(&addr, b"ok".to_vec()), b"ok");
     proxy_thread.join().unwrap().unwrap();
     up_thread.join().unwrap();
+}
+
+// req: DEV-006
+#[test]
+fn backoff_doubles_up_to_a_second_then_gives_up() {
+    let ms = |n| on_accept_error(n).map(|d| d.as_millis());
+    assert_eq!(ms(1), Some(10));
+    assert_eq!(ms(2), Some(20));
+    assert_eq!(ms(8), Some(1000));
+    assert_eq!(ms(99), Some(1000));
+    assert_eq!(ms(100), None);
+}
+
+// req: DEV-006
+#[test]
+fn persistent_accept_failure_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap(); // no client: accept fails with WouldBlock
+    let dir = tempfile::tempdir().unwrap();
+    let policy = |n| (n < 3).then_some(Duration::ZERO);
+    let err = serve_with(listener, "127.0.0.1:1", dir.path(), None, policy).unwrap_err();
+    assert_eq!(err.to_string(), "accept failed 3 times in a row");
 }
