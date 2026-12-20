@@ -136,3 +136,39 @@ fn write_failures_are_reported() {
     std::fs::create_dir_all(dir.path().join("o/trace.html")).unwrap();
     assert_eq!(go(&["trace", "--out", "o"]), 1);
 }
+
+#[test]
+fn missing_tables_are_named() {
+    let dir = root_with("product = \"p\"\n[similarity]\ncorpus_envs = []\nsources = []\n");
+    std::fs::write(
+        dir.path().join("s.toml"),
+        "name = \"s\"\n[[step]]\nname = \"a\"\npath = \"/\"\n",
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    for (args, table) in [
+        (vec!["schema-check"], "[schema]"),
+        (vec!["structs-gen"], "[schema]"),
+        (
+            vec![
+                "fixtures",
+                "record",
+                "--target",
+                "http://127.0.0.1:1",
+                "s.toml",
+            ],
+            "[fixtures]",
+        ),
+    ] {
+        let mut all = vec!["xtask", "--root", root];
+        all.extend(args);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(all.into_iter().map(Into::into), &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            err.contains(&format!("xtask.toml has no {table} table")),
+            "{err}"
+        );
+    }
+}

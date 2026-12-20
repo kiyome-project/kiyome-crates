@@ -44,6 +44,9 @@ for v in REPO TAG DIR ROOTS OUT; do
     eval "[ -n \"\$$v\" ]" || die "missing --$(echo "$v" | tr '[:upper:]' '[:lower:]')"
 done
 DIR=${DIR%/}
+case /$DIR/ in
+    //* | */../*) die "--dir must be a relative path without '..': $DIR" ;;
+esac
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 abs() { case $1 in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac }
@@ -65,13 +68,16 @@ tar -xz -C "$WORK/src" --strip-components=1 --wildcards -f "$WORK/src.tgz" '*/LI
 d=$DIR
 license=""
 while :; do
-    if [ -f "$WORK/src/$d/LICENSE" ]; then
+    if [ -e "$WORK/src/$d/LICENSE" ] || [ -L "$WORK/src/$d/LICENSE" ]; then
         license="$WORK/src/$d/LICENSE"
         break
     fi
     [ "$d" = . ] && break
     d=$(dirname "$d")
 done
+if [ -L "$license" ]; then
+    die "LICENSE at or above $DIR at $TAG is a symlink; refusing to read it"
+fi
 if [ -z "$license" ] || ! grep -q 'Mozilla Public License, version 2.0' "$license"; then
     die "$DIR at $TAG is not MPL-2.0; refusing to read it"
 fi

@@ -59,3 +59,20 @@ extract() {
     run -1 "$EXTRACT" --nope x
     [ "$output" = "extract: unknown flag --nope" ]
 }
+
+@test "extract_rejects_absolute_and_parent_dirs" {
+    run -1 extract --dir /other
+    [ "$output" = "extract: --dir must be a relative path without '..': /other" ]
+    run -1 extract --dir ../other
+    [ "$output" = "extract: --dir must be a relative path without '..': ../other" ]
+    run -1 extract --dir sub/../other
+    [[ "$output" == *"without '..'"* ]]
+}
+
+@test "extract_refuses_a_symlinked_license" {
+    rm "$SRC/LICENSE"
+    ln -s sub/LICENSE "$SRC/LICENSE"
+    tar -czf "$TARBALL" -C "$BATS_TEST_TMPDIR" proj-1.0
+    run -1 extract --dir other
+    [ "$output" = "extract: LICENSE at or above other at v1.0 is a symlink; refusing to read it" ]
+}
