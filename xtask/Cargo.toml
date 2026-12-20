@@ -1,0 +1,20 @@
+[package]
+name = "xtask"
+description = "kiyome-crates repository tooling: a thin binary over kiyome-xtask."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiyome-xtask.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

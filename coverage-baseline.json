@@ -17,12 +17,20 @@
       "branch": 90.38
     },
     "kiyome-raft": {
-      "line": 98.70,
+      "line": 98.73,
       "branch": 100.0
     },
     "kiyome-testkit": {
       "line": 100.0,
       "branch": 100.0
+    },
+    "kiyome-xtask": {
+      "line": 99.44,
+      "branch": 94.44
+    },
+    "xtask": {
+      "line": 100.0,
+      "branch": null
     }
   }
 }

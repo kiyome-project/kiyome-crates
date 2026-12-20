@@ -1,0 +1,5 @@
+product = "kiyome-crates"
+
+[similarity]
+corpus_envs = ["NOMAD_CORPUS_DIR", "CONSUL_CORPUS_DIR"]
+sources = ["crates", "xtask"]
