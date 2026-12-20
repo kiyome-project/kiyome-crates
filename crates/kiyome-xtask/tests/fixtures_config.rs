@@ -87,3 +87,56 @@ fn fixture_helpers_are_public_for_product_subcommands() {
     normalize(&mut value, &rules);
     let _: Option<(Scenario, Step)> = None;
 }
+
+// req: CR-2
+#[test]
+fn scenario_names_cannot_leave_the_fixture_dir() {
+    use kiyome_xtask::fixtures::Scenario;
+    let dir = tempfile::tempdir().unwrap();
+    let load = |name: &str| {
+        let path = dir.path().join("s.toml");
+        std::fs::write(
+            &path,
+            format!("name = \"{name}\"\n[[step]]\nname = \"a\"\npath = \"/\"\n"),
+        )
+        .unwrap();
+        Scenario::load(&path)
+    };
+    for bad in ["../x", "a/b", "..", ".", ""] {
+        let err = format!("{:#}", load(bad).unwrap_err());
+        assert!(
+            err.contains("scenario") && err.contains(bad),
+            "{bad}: {err}"
+        );
+    }
+    assert_eq!(load("ok-name.v2").unwrap().name, "ok-name.v2");
+}
+
+// req: CR-2
+#[test]
+fn body_files_stay_inside_the_root() {
+    use kiyome_xtask::fixtures::{Scenario, request_body};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("in.bin"), b"inside").unwrap();
+    std::fs::write(dir.path().join("outside"), b"secret").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("outside"), root.join("link")).unwrap();
+    let body = |file: &str| {
+        let text =
+            format!("name = \"s\"\n[[step]]\nname = \"a\"\npath = \"/\"\nbody_file = \"{file}\"\n");
+        let scenario: Scenario = toml::from_str(&text).unwrap();
+        request_body(
+            &scenario.steps[0],
+            &root,
+            &std::collections::BTreeMap::new(),
+        )
+    };
+    assert_eq!(body("in.bin").unwrap().unwrap(), b"inside");
+    // A directory is inside the root but cannot be read as a body.
+    assert!(format!("{:#}", body(".").unwrap_err()).contains("reading"));
+    for bad in ["/etc/hostname", "../outside", "link"] {
+        let err = format!("{:#}", body(bad).unwrap_err());
+        assert!(err.contains(bad), "{bad}: {err}");
+    }
+}

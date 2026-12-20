@@ -254,7 +254,23 @@ impl Scenario {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let scenario: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let name = &scenario.name;
+        // The name becomes `<out>/<name>.json`: no separators, no dot-only names.
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            bail!(
+                "{}: scenario name {name:?} must match [A-Za-z0-9._-]+ and not be . or ..",
+                path.display()
+            );
+        }
+        Ok(scenario)
     }
 
     /// The compose profile to record against: `reference` (the dev agent)
@@ -734,13 +750,34 @@ pub fn request_body(
         (Some(_), Some(_)) => bail!("step {:?}: body and body_file together", step.name),
         (Some(body), None) => Ok(Some(substitute(body, vars)?.into_bytes())),
         (None, Some(file)) => {
-            let path = root.join(file);
+            let path = confined(root, file)
+                .with_context(|| format!("step {:?}: body_file {file}", step.name))?;
             Ok(Some(std::fs::read(&path).with_context(|| {
                 format!("step {:?}: reading {}", step.name, path.display())
             })?))
         }
         (None, None) => Ok(None),
     }
+}
+
+/// `file` joined to `root`, refusing absolute paths, `..` and symlinks that leave `root`.
+fn confined(root: &Path, file: &str) -> Result<std::path::PathBuf> {
+    use std::path::Component;
+    let relative = Path::new(file);
+    if !relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        bail!("{file} must be relative to the root without `..`");
+    }
+    let path = root.join(relative);
+    let real = path
+        .canonicalize()
+        .with_context(|| format!("resolving {}", path.display()))?;
+    if !real.starts_with(root.canonicalize()?) {
+        bail!("{file} resolves outside the root ({})", real.display());
+    }
+    Ok(real)
 }
 
 /// A streamed body as recorded: `{"stream": [<line>, …]}`, each line as
