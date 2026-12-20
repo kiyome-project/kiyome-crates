@@ -45,11 +45,13 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           path: kiyome-crates
+          persist-credentials: false
       - uses: actions/checkout@v7.0.1
         with:
           repository: kiyome-project/${{ matrix.product }}
           ref: main
           path: ${{ matrix.product }}
+          persist-credentials: false
       - run: git config --global --add safe.directory '*'
       - name: Patch the product to this checkout
         run: |

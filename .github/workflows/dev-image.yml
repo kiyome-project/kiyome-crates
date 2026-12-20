@@ -65,6 +65,7 @@ jobs:
       packages: write
       id-token: write # keyless signing
       pull-requests: write
+      actions: write # gh workflow run ci.yml for the pin PR
     steps:
       # Base the pin PR on the latest main, not the commit that triggered the build:
       # main may have moved on (e.g. workflow changes the token may not push).
@@ -90,8 +91,9 @@ jobs:
         # cosign does not read podman's auth file; it needs its own login.
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          cosign login ghcr.io --username "${{ github.actor }}" --password "$GHCR_TOKEN"
+          cosign login ghcr.io --username "$ACTOR" --password "$GHCR_TOKEN"
           cosign sign --yes "$IMAGE@${{ steps.manifest.outputs.digest }}"
       - name: Pin in image.lock and devcontainer
         run: |
@@ -101,7 +103,8 @@ jobs:
           digest = "${{ steps.manifest.outputs.digest }}"
           LOCK
           ./dev image sync
-      - uses: peter-evans/create-pull-request@v8.1.1
+      - id: pr
+        uses: peter-evans/create-pull-request@v8.1.1
         with:
           branch: dev-image/update
           commit-message: "build(devenv): pin dev image ${{ needs.build.outputs.tag }}"
@@ -109,3 +112,11 @@ jobs:
           body: |
             Pins `${{ env.IMAGE }}@${{ steps.manifest.outputs.digest }}` (signed with Sigstore).
             Built from `devenv/Containerfile` with the versions in `devenv/tools.toml`.
+      # A PR created with GITHUB_TOKEN never triggers pull_request workflows, so its required
+      # checks would stay pending. A workflow_dispatch from GITHUB_TOKEN is allowed, and the
+      # run's checks attach to the head SHA of the pin branch, i.e. to the PR.
+      - name: Run CI on the pin PR
+        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref dev-image/update

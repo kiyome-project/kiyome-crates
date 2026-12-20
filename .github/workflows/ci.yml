@@ -4,6 +4,9 @@ name: ci
 
 on:
   pull_request:
+  # Dispatched by dev-image.yml for its pin PR: that PR is created with GITHUB_TOKEN and so
+  # never triggers pull_request workflows; a dispatch on its branch attaches checks to its head.
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -51,6 +54,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo deny check
+      # --db: the default location under /opt/cargo is read-only for the dev user.
+      - run: cargo audit --deny warnings --db /opt/cargo/advisory-dbs/audit
       - run: cargo machete
       - run: typos
       - run: cargo xtask layers
@@ -121,10 +126,22 @@ jobs:
       NOMAD_TAG: v2.0.7 # ronin's compatibility target
       CONSUL_TAG: v2.1.1 # unsu's compatibility target
     steps:
+      # The scanner is built from the base ref, never from the PR: a PR must not be able to
+      # change the scanner while the BUSL trees are on disk (print corpus text, always pass).
+      # The PR's sources are only data for it.
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+          path: base
           persist-credentials: false
-      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: pr
+          persist-credentials: false
+      - run: git config --global --add safe.directory '*'
+      - name: Build the scanner from the base ref
+        working-directory: base
+        run: cargo build --locked --package xtask --target-dir "$RUNNER_TEMP/scanner-target"
       - name: Fetch the reference trees
         run: |
           git clone --quiet --depth 1 --branch "$NOMAD_TAG" https://github.com/hashicorp/nomad.git "$RUNNER_TEMP/nomad"
@@ -133,4 +150,5 @@ jobs:
         env:
           NOMAD_CORPUS_DIR: ${{ runner.temp }}/nomad
           CONSUL_CORPUS_DIR: ${{ runner.temp }}/consul
-        run: cargo xtask similarity
+        run: |
+          "$RUNNER_TEMP/scanner-target/debug/xtask" --root "$GITHUB_WORKSPACE/pr" similarity
