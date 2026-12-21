@@ -79,6 +79,17 @@ mod raw {
         s.serialize_bytes(bytes)
     }
 
+    // ruling: M4b-Q61 — an empty value is written as nil `c0`, as the reference writes an
+    // empty ack `Payload` (gossip.md §10.3 obs). It is the only empty byte field in the
+    // Consul-written captures, so the other byte fields keep `serialize`.
+    pub fn nil_if_empty<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if bytes.is_empty() {
+            s.serialize_none()
+        } else {
+            s.serialize_bytes(bytes)
+        }
+    }
+
     // ruling: M4b-Q21 — msgpack nil decodes as an empty byte field (`Meta`, `Addr`,
     // `Payload`, `Target`, `Buf`, `Vsn`) — interop risk: none known; gossip.md does not say
     // whether the reference writes nil for an empty slice, and rejecting it would drop the
@@ -165,7 +176,10 @@ pub struct Ack {
     /// The ping's sequence number.
     pub seq_no: u32,
     /// The delegate's payload (a coordinate on UDP, §15.3; empty on a stream, §8.6).
-    #[serde(with = "raw")]
+    #[serde(
+        serialize_with = "raw::nil_if_empty",
+        deserialize_with = "raw::deserialize"
+    )]
     pub payload: Vec<u8>,
 }
 
