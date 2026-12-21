@@ -1134,6 +1134,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiyome-gossip"
+version = "0.5.0"
+dependencies = [
+ "kiyome-codec",
+ "proptest",
+ "serde",
+ "serde_bytes",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kiyome-gotypes"
 version = "0.5.0"
 dependencies = [

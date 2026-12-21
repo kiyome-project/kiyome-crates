@@ -21,3 +21,7 @@ branch = 90.0
 [crates.kiyome-rpc]
 line = 90.0
 branch = 80.0
+
+[crates.kiyome-gossip]
+line = 90.0
+branch = 80.0

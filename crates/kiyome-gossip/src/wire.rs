@@ -1,0 +1,330 @@
+//! memberlist messages: one type byte, then a msgpack map (`gossip.md` §8.1).
+//!
+//! Structs are maps keyed by field name in alphabetical order, as `kiyome_codec` writes them.
+//! Go `int` fields are `i64`, so they take the signed forms §8.1 observed (656 is `d1 02 90`);
+//! byte slices are old-spec raw. `omitempty` fields are `Option` and left out when `None`.
+//! Every decode of received bytes has a budget of one unit per input byte
+//! (`kiyome_codec::Options::max_elements`), so a length header cannot make it allocate more
+//! than the input holds.
+
+use kiyome_codec::Options;
+use serde::{Deserialize, Serialize};
+
+/// ping (gossip.md §8.1).
+pub const PING: u8 = 0; // gossip.md §8.1
+/// indirectPing.
+pub const INDIRECT_PING: u8 = 1; // gossip.md §8.1
+/// ackResp.
+pub const ACK_RESP: u8 = 2; // gossip.md §8.1
+/// suspect.
+pub const SUSPECT: u8 = 3; // gossip.md §8.1
+/// alive.
+pub const ALIVE: u8 = 4; // gossip.md §8.1
+/// dead.
+pub const DEAD: u8 = 5; // gossip.md §8.1
+/// pushPull (stream only, §10.10).
+pub const PUSH_PULL: u8 = 6; // gossip.md §8.1
+/// compound (framing, §8.2).
+pub const COMPOUND: u8 = 7; // gossip.md §8.1
+/// user (the delegate's payload).
+pub const USER: u8 = 8; // gossip.md §8.1
+/// compress (framing, §8.4).
+pub const COMPRESS: u8 = 9; // gossip.md §8.1
+/// encrypt (stream framing, §8.5).
+pub const ENCRYPT: u8 = 10; // gossip.md §8.1
+/// nackResp.
+pub const NACK_RESP: u8 = 11; // gossip.md §8.1
+/// hasCrc (packet prefix, §8.3).
+pub const HAS_CRC: u8 = 12; // gossip.md §8.1
+/// err (stream reply to a request that could not be read).
+pub const ERR: u8 = 13; // gossip.md §8.1
+/// hasLabel (label prefix, §8.3).
+pub const HAS_LABEL: u8 = 244; // gossip.md §8.1
+
+/// The six version bytes: memberlist protocol min, max and current, then the delegate's
+/// min, max and current (gossip.md §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Vsn(#[serde(with = "serde_bytes")] pub [u8; 6]);
+
+impl Vsn {
+    /// False when the memberlist protocol min or max is 0 or min is above max; such an
+    /// `alive` is dropped (gossip.md §10.6).
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let [min, max, ..] = self.0;
+        min != 0 && max != 0 && min <= max
+    }
+}
+
+/// Member list `State` values (gossip.md §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberState {
+    /// 0.
+    Alive = 0,
+    /// 1.
+    Suspect = 1,
+    /// 2.
+    Dead = 2,
+    /// 3.
+    Left = 3,
+}
+
+/// ping (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Ping {
+    /// Sequence number, echoed by the ack.
+    pub seq_no: u32,
+    /// The node the sender means to reach.
+    pub node: String,
+    /// Address to answer to (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub source_addr: Option<Vec<u8>>,
+    /// Port to answer to (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    /// The sender's node name (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<String>,
+}
+
+/// indirectPing (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct IndirectPing {
+    /// Sequence number.
+    pub seq_no: u32,
+    /// Target address.
+    #[serde(with = "serde_bytes")]
+    pub target: Vec<u8>,
+    /// Target port.
+    pub port: u16,
+    /// Target node name.
+    pub node: String,
+    /// Whether the relay answers with a nack when the target does not.
+    pub nack: bool,
+    /// Address to answer to (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub source_addr: Option<Vec<u8>>,
+    /// Port to answer to (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    /// The sender's node name (omitempty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<String>,
+}
+
+/// ackResp (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Ack {
+    /// The ping's sequence number.
+    pub seq_no: u32,
+    /// The delegate's payload (a coordinate on UDP, §15.3; empty on a stream, §8.6).
+    #[serde(with = "serde_bytes")]
+    pub payload: Vec<u8>,
+}
+
+/// nackResp (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Nack {
+    /// The indirect ping's sequence number.
+    pub seq_no: u32,
+}
+
+/// suspect (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Suspect {
+    /// The member's incarnation.
+    pub incarnation: u32,
+    /// The suspected member.
+    pub node: String,
+    /// The suspecting member.
+    pub from: String,
+}
+
+/// alive (gossip.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Alive {
+    /// The member's incarnation.
+    pub incarnation: u32,
+    /// The member.
+    pub node: String,
+    /// Its address, 4 or 16 bytes.
+    #[serde(with = "serde_bytes")]
+    pub addr: Vec<u8>,
+    /// Its port; 0 means the receiver's own bind port (§8.1).
+    pub port: u16,
+    /// Its meta (the delegate's tags).
+    #[serde(with = "serde_bytes")]
+    pub meta: Vec<u8>,
+    /// Its version bytes.
+    pub vsn: Vsn,
+}
+
+/// dead (gossip.md §8.1). `from == node` announces that the node left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Dead {
+    /// The member's incarnation.
+    pub incarnation: u32,
+    /// The member.
+    pub node: String,
+    /// The member that declares it dead.
+    pub from: String,
+}
+
+/// compress (gossip.md §8.1, §8.4): framing, not a [`Msg`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Compress {
+    /// 0 is LZW; anything else is dropped.
+    pub algo: u8,
+    /// The compressed message.
+    #[serde(with = "serde_bytes")]
+    pub buf: Vec<u8>,
+}
+
+/// err (gossip.md §8.1, §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ErrResp {
+    /// The error text.
+    pub error: String,
+}
+
+/// The header of a `user` message on a stream; that many raw bytes follow (gossip.md §8.1,
+/// §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserMsgHeader {
+    /// Length of the user message (Go `int`).
+    pub user_msg_len: i64,
+}
+
+/// The push/pull header; `nodes` [`PushNodeState`]s and `user_state_len` raw bytes follow
+/// (gossip.md §10.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PushPullHeader {
+    /// Whether this exchange is a join.
+    pub join: bool,
+    /// Number of node states that follow (Go `int`).
+    pub nodes: i64,
+    /// Length of the delegate's state after the nodes (Go `int`).
+    pub user_state_len: i64,
+}
+
+/// One node of a push/pull (gossip.md §10.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PushNodeState {
+    /// Address, 4 or 16 bytes.
+    #[serde(with = "serde_bytes")]
+    pub addr: Vec<u8>,
+    /// Incarnation.
+    pub incarnation: u32,
+    /// Meta (the delegate's tags).
+    #[serde(with = "serde_bytes")]
+    pub meta: Vec<u8>,
+    /// Node name.
+    pub name: String,
+    /// Port; 0 means the receiver's own bind port (§8.1).
+    pub port: u16,
+    /// A [`MemberState`] value (Go `int`).
+    pub state: i64,
+    /// Version bytes.
+    pub vsn: Vsn,
+}
+
+/// A message that is dispatched on its own (gossip.md §8.2 step 4). Compound and compress
+/// are framing; push/pull and the stream `user` form are stream messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    /// ping.
+    Ping(Ping),
+    /// indirectPing.
+    IndirectPing(IndirectPing),
+    /// ackResp.
+    Ack(Ack),
+    /// nackResp.
+    Nack(Nack),
+    /// suspect.
+    Suspect(Suspect),
+    /// alive.
+    Alive(Alive),
+    /// dead.
+    Dead(Dead),
+    /// user in a packet: the delegate's message follows the type byte directly (§8.1).
+    User(Vec<u8>),
+    /// err.
+    Err(ErrResp),
+}
+
+/// A message that could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WireError {
+    /// No bytes.
+    #[error("empty message")]
+    Empty,
+    /// A type byte that is not a [`Msg`], including the framing and stream types.
+    #[error("unknown message type {0}")]
+    UnknownType(u8),
+    /// The body did not decode, or exceeded the decode budget.
+    #[error("message body: {0}")]
+    Decode(#[from] kiyome_codec::Error),
+}
+
+/// Encodes `[type][msgpack body]`.
+#[must_use]
+pub fn encode(msg: &Msg) -> Vec<u8> {
+    let (kind, body) = match msg {
+        Msg::Ping(b) => (PING, kiyome_codec::to_vec(b)),
+        Msg::IndirectPing(b) => (INDIRECT_PING, kiyome_codec::to_vec(b)),
+        Msg::Ack(b) => (ACK_RESP, kiyome_codec::to_vec(b)),
+        Msg::Nack(b) => (NACK_RESP, kiyome_codec::to_vec(b)),
+        Msg::Suspect(b) => (SUSPECT, kiyome_codec::to_vec(b)),
+        Msg::Alive(b) => (ALIVE, kiyome_codec::to_vec(b)),
+        Msg::Dead(b) => (DEAD, kiyome_codec::to_vec(b)),
+        Msg::User(b) => return [&[USER], b.as_slice()].concat(),
+        Msg::Err(b) => (ERR, kiyome_codec::to_vec(b)),
+    };
+    let mut out = vec![kind];
+    // shortcut: the codec fails only on a string or byte slice over 4 GiB, which then
+    // encodes as the bare type byte that every receiver rejects; Limits keep sends far below.
+    out.extend(body.unwrap_or_default());
+    out
+}
+
+/// Decodes one message, with the decode budget of the module docs.
+///
+/// # Errors
+/// [`WireError::Empty`] for no bytes, [`WireError::UnknownType`] for a type that is not a
+/// [`Msg`], and [`WireError::Decode`] for a body that does not decode (including trailing
+/// bytes) or exceeds the budget.
+pub fn decode(buf: &[u8]) -> Result<Msg, WireError> {
+    let (&kind, body) = buf.split_first().ok_or(WireError::Empty)?;
+    Ok(match kind {
+        PING => Msg::Ping(body_of(body)?),
+        INDIRECT_PING => Msg::IndirectPing(body_of(body)?),
+        ACK_RESP => Msg::Ack(body_of(body)?),
+        NACK_RESP => Msg::Nack(body_of(body)?),
+        SUSPECT => Msg::Suspect(body_of(body)?),
+        ALIVE => Msg::Alive(body_of(body)?),
+        DEAD => Msg::Dead(body_of(body)?),
+        USER => Msg::User(body.to_vec()),
+        ERR => Msg::Err(body_of(body)?),
+        other => return Err(WireError::UnknownType(other)),
+    })
+}
+
+fn body_of<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, WireError> {
+    let mut opts = Options::default();
+    opts.max_elements = Some(u64::try_from(body.len()).unwrap_or(u64::MAX));
+    Ok(kiyome_codec::from_slice_with(body, opts)?)
+}
