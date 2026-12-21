@@ -13,6 +13,11 @@
 //!   `u32::MAX` is lost the same way. Wrap-aware comparison would diverge from the reference.
 //!   A sender that can inject gossip can already declare any node dead; gossip encryption
 //!   with `verify_incoming` is the defence.
+//! - **Spoofed acks and reflection** (rulings M4b-Q35, M4b-Q36). Acks are matched by `SeqNo`
+//!   only, not by source address, because relays and multi-homed peers answer from other
+//!   addresses (§10.3), and a ping's reply goes to its `SourceAddr` (§8.3). On a port that
+//!   untrusted hosts can reach, a plaintext pool therefore allows spoofed acks and reflection;
+//!   gossip encryption with `verify_incoming` is the defence.
 
 pub mod awareness;
 pub mod config;

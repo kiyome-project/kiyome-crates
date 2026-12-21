@@ -31,6 +31,8 @@ pub struct Limits {
     pub max_nesting: usize,
     /// Inbound streams open at once, of any type.
     pub max_inbound_streams: usize,
+    /// Indirect pings relayed at once; a new one past this is dropped.
+    pub max_relays: usize,
 }
 
 impl Default for Limits {
@@ -52,6 +54,9 @@ impl Default for Limits {
             max_nesting: 4,
             // ruling: M4b-Q11; no protocol fact involved.
             max_inbound_streams: 256,
+            // ruling: M4b-Q34; the depth of one hand-off queue (gossip.md §9.1), so relay
+            // state from untrusted indirect pings stays as bounded as the queued messages.
+            max_relays: 1024,
         }
     }
 }
@@ -81,5 +86,6 @@ mod tests {
             ),
             (65_536, 4, 256)
         );
+        assert_eq!(l.max_relays, 1024); // ruling M4b-Q34
     }
 }
