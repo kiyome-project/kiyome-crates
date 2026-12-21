@@ -15,5 +15,6 @@ kiyome-gotypes = 1
 kiyome-snapshot = 1
 
 kiyome-xtask = 2
+kiyome-rpc = 2
 
 kiyome-raft = 3

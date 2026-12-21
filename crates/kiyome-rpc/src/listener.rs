@@ -1,0 +1,325 @@
+//! The accept loop and first-byte dispatch (ADR-0015, `rpc.md` §8.1).
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use rustls::pki_types::CertificateDer;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::dispatch::{Action, DispatchTable};
+use crate::net::{BoxIo, Net};
+
+/// Listener settings.
+#[derive(Debug, Clone)]
+pub struct ListenerConfig {
+    /// One deadline from accept for the type byte, a TLS handshake and the inner byte.
+    pub handshake_timeout: Duration,
+    /// Server TLS; `None` closes TLS bytes with [`Closed::NoTls`].
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Refuse plain bytes the table does not allow when TLS is required.
+    pub require_tls: bool,
+    /// Most open connections from one IP address.
+    pub max_conns_per_ip: Option<NonZeroUsize>,
+}
+
+/// A routed connection, handed to the [`Handler`].
+pub struct Conn<R> {
+    /// The route of the byte or ALPN name.
+    pub route: R,
+    /// The stream after the type byte.
+    pub io: BoxIo,
+    /// The dialling peer.
+    pub peer: SocketAddr,
+    /// Set when the connection came through TLS.
+    pub tls: Option<TlsInfo>,
+}
+
+/// What TLS told about the peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The negotiated ALPN name.
+    pub alpn: Option<Vec<u8>>,
+    /// The SNI the client sent.
+    pub sni: Option<String>,
+    /// The client's certificate chain.
+    pub peer_certs: Vec<CertificateDer<'static>>,
+}
+
+/// Serves routed connections.
+pub trait Handler<R>: Clone + Send + Sync + 'static {
+    /// Serves one connection until it ends.
+    fn handle(&self, conn: Conn<R>) -> impl Future<Output = ()> + Send;
+}
+
+/// Why a connection was closed without reaching the handler.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Closed {
+    /// EOF before the first byte.
+    #[error("connection closed before the type byte")]
+    Eof,
+    /// No byte (or handshake) within the deadline.
+    #[error("no type byte or TLS handshake within the handshake timeout")]
+    Timeout,
+    /// A byte the table does not know.
+    #[error("unrecognized RPC byte {0:#04x}")]
+    Unknown(u8),
+    /// The table refuses the byte or ALPN name with this reason.
+    #[error("{0}")]
+    Refused(&'static str),
+    /// A TLS byte inside TLS.
+    #[error("TLS-in-TLS refused (inner byte {0:#04x})")]
+    TlsInTls(u8),
+    /// A TLS byte while TLS is not configured.
+    #[error("TLS connection (byte {0:#04x}) but TLS is not configured")]
+    NoTls(u8),
+    /// A plain byte while TLS is required.
+    #[error("non-TLS connection (type byte {0:#04x}) refused: TLS is required")]
+    PlainRefused(u8),
+    /// The TLS handshake failed.
+    #[error("TLS handshake failed: {0}")]
+    Handshake(String),
+    /// The peer's IP already holds the most connections allowed.
+    #[error("too many connections from this address")]
+    TooManyConns,
+    /// `accept` failed; the listener backs off and keeps listening.
+    #[error("accept failed: {0}")]
+    Accept(io::ErrorKind),
+    /// Reading the first byte failed.
+    #[error("reading the type byte failed: {0}")]
+    Io(io::ErrorKind),
+}
+
+/// One connection's outcome, passed to the product's callback (M4-Q5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report<R> {
+    /// The dialling peer; `None` for an accept error.
+    pub peer: Option<SocketAddr>,
+    /// Set once a route was chosen.
+    pub route: Option<R>,
+    /// Why it closed; `None` when the handler served it.
+    pub closed: Option<Closed>,
+    /// Accept to handler start, or to the close.
+    pub routed_after: Duration,
+}
+
+/// The first accept error waits this long; each further one doubles it.
+// ruling: accept-error backoff (ADR-0015 Consequences names no values; M4a plan Task 5).
+const BACKOFF_MIN: Duration = Duration::from_millis(5);
+/// The longest wait after an accept error.
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+struct Ctx<R, H, F> {
+    table: Arc<DispatchTable<R>>,
+    cfg: ListenerConfig,
+    handler: H,
+    report: F,
+}
+
+/// Accepts on `listener` until `stop`, serving each connection on its own task.
+///
+/// Accept errors are reported, then the loop backs off (5 ms, doubling to 1 s) and keeps
+/// listening. Stopping ends every connection task before this returns.
+pub async fn serve<N: Net, R, H: Handler<R>>(
+    net: N,
+    listener: N::Listener,
+    table: Arc<DispatchTable<R>>,
+    cfg: ListenerConfig,
+    handler: H,
+    report: impl Fn(Report<R>) + Send + Sync + 'static,
+    stop: CancellationToken,
+) where
+    R: Copy + Debug + Send + Sync + 'static,
+{
+    let cap = cfg.max_conns_per_ip;
+    let ctx = Arc::new(Ctx {
+        table,
+        cfg,
+        handler,
+        report,
+    });
+    let per_ip = PerIp::default();
+    let tracker = TaskTracker::new();
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let accepted = tokio::select! {
+            () = stop.cancelled() => break,
+            a = net.accept(&listener) => a,
+        };
+        let start = Instant::now();
+        let (stream, peer) = match accepted {
+            Ok(a) => {
+                backoff = BACKOFF_MIN;
+                a
+            }
+            Err(e) => {
+                (ctx.report)(closed_report(
+                    None,
+                    Closed::Accept(e.kind()),
+                    Duration::ZERO,
+                ));
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                continue;
+            }
+        };
+        let Some(slot) = per_ip.take(peer.ip(), cap) else {
+            drop(stream);
+            (ctx.report)(closed_report(
+                Some(peer),
+                Closed::TooManyConns,
+                Duration::ZERO,
+            ));
+            continue;
+        };
+        let (ctx, stop) = (Arc::clone(&ctx), stop.clone());
+        tracker.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = conn(stream, peer, start, &ctx) => {}
+            }
+            drop(slot);
+        });
+    }
+    tracker.close();
+    tracker.wait().await;
+}
+
+fn closed_report<R>(peer: Option<SocketAddr>, closed: Closed, routed_after: Duration) -> Report<R> {
+    Report {
+        peer,
+        route: None,
+        closed: Some(closed),
+        routed_after,
+    }
+}
+
+/// Routes one connection under the deadline from `start` (accept), runs its handler, then reports.
+async fn conn<S, R, H, F>(stream: S, peer: SocketAddr, start: Instant, ctx: &Ctx<R, H, F>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: Copy + Debug + Send + Sync + 'static,
+    H: Handler<R>,
+    F: Fn(Report<R>),
+{
+    // `timeout`, not `timeout_at`: it cannot overflow on a huge configured timeout.
+    let left = ctx.cfg.handshake_timeout.saturating_sub(start.elapsed());
+    let routed = tokio::time::timeout(left, route(stream, &ctx.table, &ctx.cfg))
+        .await
+        .unwrap_or(Err(Closed::Timeout));
+    let routed_after = start.elapsed();
+    match routed {
+        Ok((route, io)) => {
+            let tls = None;
+            ctx.handler
+                .handle(Conn {
+                    route,
+                    io,
+                    peer,
+                    tls,
+                })
+                .await;
+            (ctx.report)(Report {
+                peer: Some(peer),
+                route: Some(route),
+                closed: None,
+                routed_after,
+            });
+        }
+        Err(closed) => (ctx.report)(closed_report(Some(peer), closed, routed_after)),
+    }
+}
+
+/// Reads the first byte and picks the route (`rpc.md` §8.1).
+async fn route<S, R>(
+    mut stream: S,
+    table: &DispatchTable<R>,
+    cfg: &ListenerConfig,
+) -> Result<(R, BoxIo), Closed>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: Copy + Debug + Send + Sync + 'static,
+{
+    let mut first = [0u8];
+    match stream.read(&mut first).await {
+        Ok(0) => return Err(Closed::Eof),
+        Ok(_) => {}
+        Err(e) => return Err(Closed::Io(e.kind())),
+    }
+    let [b] = first;
+    if table.is_native_tls(b) {
+        return Err(tls(cfg, b));
+    }
+    match table.outer(b) {
+        None => Err(Closed::Unknown(b)),
+        // Checked before `require_tls`, so a refused byte keeps its reason (M6 follow-up).
+        Some(Action::Refuse(reason)) => Err(Closed::Refused(reason)),
+        Some(Action::Tls) => Err(tls(cfg, b)),
+        Some(Action::Serve(_)) if cfg.require_tls && !table.plain_allowed(b) => {
+            Err(Closed::PlainRefused(b))
+        }
+        Some(Action::Serve(r)) => Ok((r, Box::new(stream))),
+    }
+}
+
+fn tls(cfg: &ListenerConfig, b: u8) -> Closed {
+    match cfg.tls {
+        None => Closed::NoTls(b),
+        // shortcut: no handshake yet; M4a Task 6 adds it (and must replay a native-TLS byte).
+        Some(_) => Closed::Handshake("TLS dispatch is not built yet".to_owned()),
+    }
+}
+
+/// Open connections per IP address, for the cap.
+#[derive(Default)]
+struct PerIp(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One counted connection; dropping it frees the slot.
+struct Slot {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl PerIp {
+    /// A slot for `ip`, or `None` when `ip` already holds `cap` connections.
+    fn take(&self, ip: IpAddr, cap: Option<NonZeroUsize>) -> Option<Slot> {
+        let mut map = lock(&self.0);
+        let n = map.entry(ip).or_insert(0);
+        if cap.is_some_and(|cap| *n >= cap.get()) {
+            return None;
+        }
+        *n += 1;
+        Some(Slot {
+            map: Arc::clone(&self.0),
+            ip,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut map = lock(&self.map);
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

@@ -1,0 +1,13 @@
+//! The server RPC port: one listener that dispatches each connection on its first byte
+//! (ADR-0015, unsu `docs/protocol/rpc.md` §1 and §8.1).
+//!
+//! The product passes the [`DispatchTable`]; this crate holds no Consul or Nomad byte (M4-Q2).
+//! Every connection that ends ends in a [`Report`] to the product's callback (M4-Q5).
+
+pub mod dispatch;
+pub mod listener;
+pub mod net;
+
+pub use dispatch::{Action, DispatchTable};
+pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};
+pub use net::{BoxIo, Io, Net, TokioNet};
