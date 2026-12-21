@@ -275,10 +275,12 @@ impl Core {
 
     /// Sends `msg` to `to` as a bare `user` datagram, `[8]` + `msg`, sealed alone without
     /// compound or piggybacked broadcasts (gossip.md §12.1, §12.5 obs). Dropped when `to` is
-    /// unusable (ruling M4b-Q47) or the sealed datagram exceeds the budget (ruling M4b-Q62).
+    /// unusable (ruling M4b-Q47), its port is 0 (as `SourcePort` 0, ruling M4b-Q41) or the
+    /// sealed datagram exceeds the budget (ruling M4b-Q62).
     pub fn send_user(&mut self, to: SocketAddr, msg: &[u8]) {
         let to = canonical(to);
-        if self.usable(to.ip()) {
+        // ruling: M4b-Q41 — port 0, like `SourcePort` 0, names no destination.
+        if self.usable(to.ip()) && to.port() != 0 {
             self.push_packet(to, &[&[USER][..], msg].concat());
         }
     }

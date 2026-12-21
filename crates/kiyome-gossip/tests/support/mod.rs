@@ -103,11 +103,20 @@ pub struct Recorder {
     pub reject: Option<String>,
     pub merge_checks: Mutex<Vec<Vec<Member>>>,
     pub merges: Mutex<Vec<(Vec<u8>, bool)>>,
+    /// When set, every `user` message is queued back to this address for `take_sends`.
+    pub echo_to: Mutex<Option<SocketAddr>>,
+    pub sends: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
 }
 
 impl Delegate for Recorder {
     fn notify_msg(&self, msg: &[u8]) {
         self.msgs.lock().unwrap().push(msg.to_vec());
+        if let Some(to) = *self.echo_to.lock().unwrap() {
+            self.sends.lock().unwrap().push((to, msg.to_vec()));
+        }
+    }
+    fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        std::mem::take(&mut self.sends.lock().unwrap())
     }
     fn broadcasts(&self, overhead: usize, limit: usize) -> Vec<Vec<u8>> {
         self.broadcast_calls.lock().unwrap().push((overhead, limit));

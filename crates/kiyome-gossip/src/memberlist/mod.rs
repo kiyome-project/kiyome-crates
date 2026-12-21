@@ -83,6 +83,9 @@ pub trait Delegate: Send + Sync {
     /// [`Core::flush_sends`] before `handle_packet`, `handle_timeout` and `merge_step` return,
     /// and the shell after a stream `user` message; each goes as [`Core::send_user`] sends it.
     /// Called under the core's lock, like every method here (ruling M4b-Q73).
+    ///
+    /// The core does not cap how many sends are queued, so the delegate must bound them (for
+    /// Serf, the relay factor and the per-second rates of rulings M4b-Q76 and M4b-Q77).
     fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
         Vec::new()
     }
