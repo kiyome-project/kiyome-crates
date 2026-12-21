@@ -168,6 +168,32 @@ fn wire_samples_are_checked_too() {
         .stdout(contains("schema-check: ok"));
 }
 
+// req: WIRE-007
+#[test]
+fn error_replies_are_skipped_not_unmapped() {
+    use kiyome_codec::Value;
+    let dir = tree(&recording(&[STEP.replace("BODY", r#"{"ID":"a"}"#)]));
+    wire_corpus(dir.path());
+    let mut s2c = msgpack(&[
+        ("ServiceMethod", Value::str("Thing.Get")),
+        ("Error", Value::str("boom")),
+    ]);
+    s2c.extend(msgpack(&[]));
+    std::fs::write(
+        dir.path().join("fixtures/wire/rpc/v1/conns/000.s2c"),
+        frame(0, 2, 1, &s2c),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("docs/protocol/schema/samples.toml"),
+        "[rpc]\n\"Thing.Get request\" = \"Thing\"\n[snapshot]\n\"1\" = \"-\"\n\"9\" = \"-\"\n[json]\n\"things/read\" = \"Thing\"\n",
+    )
+    .unwrap();
+    schema_check(&dir)
+        .success()
+        .stdout(contains("schema-check: ok"));
+}
+
 const BASE: &str = r#"
 [types.Job]
 file = "structs.go"

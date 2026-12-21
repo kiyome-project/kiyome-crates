@@ -5,7 +5,9 @@
 //! corpus in `fixtures/wire/rpc` (RPC bodies and snapshot records, split by
 //! `kiyome_testkit::wire`) and the
 //! JSON API recordings in `fixtures/api/recorded`. `samples.toml` names the
-//! schema type of each sample.
+//! schema type of each sample. RPC messages labelled `"{method} error"` (the
+//! body after a response header with a non-empty `Error`) are skipped: neither
+//! checked nor reported as unmapped, so `samples.toml` needs no entry for them.
 //!
 //! Findings, aggregated per type and field:
 //! - `unknown-key`: a key the schema does not have (a field added later);
@@ -566,6 +568,10 @@ pub fn run(root: &Path, config: &crate::config::Schema) -> Result<(Vec<String>, 
     for m in kiyome_testkit::wire::corpus_in(&root.join(&config.wire_corpus))
         .map_err(|e| anyhow::anyhow!(e))?
     {
+        // Error replies carry an empty map, not a reply struct.
+        if m.label.ends_with(" error") {
+            continue;
+        }
         let ty = match m.label.strip_prefix("snapshot ") {
             Some(kind) => samples.snapshot.get(kind),
             None => samples.rpc.get(&m.label),
