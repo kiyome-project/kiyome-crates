@@ -53,8 +53,11 @@ jobs:
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo check -p kiyome-core --no-default-features
-      - run: '! cargo tree -p kiyome-core --no-default-features -e normal | grep -q tokio'
+      - run: cargo clippy -p kiyome-core --no-default-features -- -D warnings
+      # Two steps, not a pipe: a failing `cargo tree` must fail the guard.
+      - run: |
+          cargo tree -p kiyome-core --no-default-features -e normal > "$RUNNER_TEMP/core-tree"
+          ! grep -q tokio "$RUNNER_TEMP/core-tree"
       - run: cargo deny check
       # --db: the default location under /opt/cargo is read-only for the dev user.
       - run: cargo audit --deny warnings --db /opt/cargo/advisory-dbs/audit
