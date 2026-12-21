@@ -34,7 +34,10 @@ pub trait Delegate: Send + Sync {
         let _ = (state, join);
     }
 
-    /// The payload of an ack to a UDP ping (gossip.md §10.3; for Serf, the coordinate).
+    /// The payload of an ack to a UDP ping (gossip.md §10.3; for Serf, the coordinate). It
+    /// must keep the encoded ack, with the label and encryption cost, within the UDP budget
+    /// (1400 bytes, §8.7); a larger payload is dropped and the ack goes without it (ruling
+    /// M4b-Q48).
     fn ack_payload(&self) -> Vec<u8> {
         Vec::new()
     }

@@ -18,6 +18,9 @@
 //!   addresses (§10.3), and a ping's reply goes to its `SourceAddr` (§8.3). On a port that
 //!   untrusted hosts can reach, a plaintext pool therefore allows spoofed acks and reflection;
 //!   gossip encryption with `verify_incoming` is the defence.
+//! - **Unbounded member table** (§8.7). The table has no cap beyond what push/pull bounds, so
+//!   an `alive` storm in a plaintext pool also redirects probes and gossip to the announced
+//!   addresses. Gossip encryption with `verify_incoming` is the defence.
 
 pub mod awareness;
 pub mod config;

@@ -15,11 +15,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use kiyome_gossip::Limits;
 use kiyome_gossip::frame::Label;
+use kiyome_gossip::frame::compound;
 use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{ConfigError, MemberlistConfig, Transmit};
+use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, Transmit};
 use kiyome_gossip::members::MemberState;
-use kiyome_gossip::wire::{Ack, Dead, IndirectPing, Msg, Ping, Suspect, Vsn};
+use kiyome_gossip::wire::{Ack, Dead, IndirectPing, Msg, Ping, Suspect, Vsn, encode};
 use support::{MS, Pool, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
 
 fn ping_to(name: &str, seq_no: u32) -> Msg {
@@ -167,9 +169,9 @@ const PORT_B: u16 = 7050;
 
 // req: WIRE-002, ARC-7
 #[test]
-fn seq_no_starts_random_and_increments() {
-    // gossip.md §10.3 step 2: one u32 counter shared by all pings; ruling M4b-Q35: it starts at
-    // a random value from the injected Rng instead of 1.
+fn seq_nos_are_random_and_reproducible() {
+    // gossip.md §10.3 step 2; ruling M4b-Q35 (revised): every SeqNo is drawn from the injected
+    // Rng, so one ping does not reveal the next.
     let seqs = |seed| {
         let mut p = Pool::new(1, seed);
         p.introduce(0, "b", addr(2), VSN, true);
@@ -182,9 +184,53 @@ fn seq_no_starts_random_and_increments() {
     };
     let a = seqs(3);
     assert!(a.len() >= 4, "{a:?}");
-    assert!(a.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "{a:?}");
-    assert_eq!(seqs(3), a, "same seed, same start");
-    assert_ne!(seqs(4)[0], a[0], "another seed, another start");
+    assert!(a.windows(2).any(|w| w[1] != w[0].wrapping_add(1)), "{a:?}");
+    assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), a.len(), "{a:?}");
+    assert_eq!(seqs(3), a, "same seed, same numbers");
+    assert_ne!(seqs(4), a, "another seed, other numbers");
+}
+
+/// Returns the same value on every call.
+#[derive(Debug)]
+struct ConstRng;
+
+impl kiyome_core::Rng for ConstRng {
+    fn next_u64(&self) -> u64 {
+        0x1234_5678_9abc_def0
+    }
+}
+
+// req: WIRE-002, ARC-7
+#[test]
+fn seq_no_skips_outstanding_values() {
+    // ruling M4b-Q35: a draw that equals an outstanding SeqNo is skipped.
+    let d = support::Recorder::default();
+    let mut core = Core::new(
+        support::config("n0", addr(1), plain()),
+        Arc::new(ConstRng),
+        S,
+    )
+    .unwrap();
+    for seq in [1, 2] {
+        let bytes = support::packet(&plain(), &indirect(seq, addr(6), addr(9)));
+        core.handle_packet(&d, addr(9), &bytes, S);
+    }
+    let relay_seqs: Vec<u32> = std::iter::from_fn(|| core.poll_transmit())
+        .filter_map(|t| match t {
+            Transmit::Packet { to, bytes } if to == addr(6) => Some(bytes),
+            _ => None,
+        })
+        .flat_map(|b| support::leaves(&plain(), &b))
+        .filter_map(|m| match m {
+            Msg::Ping(p) => Some(p.seq_no),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(relay_seqs.len(), 2);
+    assert_ne!(
+        relay_seqs[0], relay_seqs[1],
+        "the second draw skipped the first"
+    );
 }
 
 // req: WIRE-002
@@ -392,17 +438,50 @@ fn failed_probe_raises_awareness_by_missing_nacks() {
 // req: WIRE-002
 #[test]
 fn awareness_scales_the_probe_deadline() {
-    // gossip.md §10.3 step 1, §10.4: deadline = probe interval x (score + 1).
+    // gossip.md §10.3 step 1, §10.4: deadline = probe interval x (score + 1). The silent target
+    // fails each probe with no nack expected, so the score is 0, 1, 2 at the first three.
     let mut p = Pool::new(1, 9);
-    for i in 2..=4 {
-        p.introduce(0, &format!("p{i}"), addr(i), vsn_max(5), false);
-    }
     p.introduce(0, "t", addr(5), vsn_max(3), false);
-    p.run_for(30 * S);
-    let score_seen = stream_pings(&p)
+    p.run_for(10 * S);
+    let waits: Vec<Duration> = stream_pings(&p)
         .into_iter()
-        .any(|(at, t)| matches!(t, Transmit::StreamPing { deadline, .. } if deadline > at + S));
-    assert!(score_seen, "a later probe waits longer than one interval");
+        .map(|(at, t)| match t {
+            // The stream ping goes out at the end of the 500 ms direct stage (§9.1).
+            Transmit::StreamPing { deadline, .. } => {
+                deadline.saturating_sub(at.saturating_sub(500 * MS))
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(waits[..3], [S, 2 * S, 3 * S]);
+}
+
+// req: WIRE-002
+#[test]
+fn probe_tick_during_a_probe_starts_no_second_probe() {
+    // ruling M4b-Q39: the second probe (score 1) runs 2 s, so the tick 1 s into it is skipped.
+    let mut p = Pool::new(1, 9);
+    p.introduce(0, "t", addr(5), VSN, false);
+    p.run_for(10 * S);
+    let at: Vec<Duration> = pings(&p, 0).into_iter().map(|(at, ..)| at).collect();
+    assert_eq!(
+        [at[1].saturating_sub(at[0]), at[2].saturating_sub(at[1])],
+        [S, 2 * S]
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn missed_ticks_are_skipped() {
+    // ruling M4b-Q40: a late call runs each tick once and schedules the next after `now`.
+    let mut p = Pool::new(2, 25);
+    p.join_all();
+    p.flush();
+    p.clock.advance(10 * S);
+    let now = p.now();
+    let n = &mut p.nodes[0];
+    n.core.handle_timeout(&n.d, now);
+    assert!(n.core.poll_deadline().unwrap() > now);
 }
 
 // req: WIRE-002
@@ -766,8 +845,9 @@ fn relay_cap_drops_new_indirect_pings() {
 // req: WIRE-002
 #[test]
 fn ack_to_a_third_address_goes_bare() {
-    // ruling M4b-Q36: an ack to a SourceAddr:SourcePort other than the datagram source carries
-    // no broadcasts; one to the source itself still piggybacks (gossip.md §11.2).
+    // ruling M4b-Q36: an ack to a SourceAddr:SourcePort other than the datagram source, and the
+    // relay's ping to an indirectPing Target, carry no broadcasts; an ack to the source itself
+    // still piggybacks (gossip.md §11.2).
     let mut p = Pool::new(1, 24);
     p.fakes.insert(addr(5));
     let ping = |seq_no, source: SocketAddr| {
@@ -779,12 +859,22 @@ fn ack_to_a_third_address_goes_bare() {
             source_node: Some("x".into()),
         })
     };
+    // Four relays use up no retransmit of the own alive (limit 4 at n = 1, §11.1).
+    for seq in 3..=6 {
+        p.send(0, addr(8), &indirect(seq, addr(5), addr(51)));
+        p.flush();
+    }
     p.send(0, addr(9), &ping(1, addr(50)));
     p.send(0, addr(9), &ping(2, addr(9)));
-    p.send(0, addr(8), &indirect(3, addr(5), addr(51))); // relayed ack to a third address
     p.flush();
-    let acks: BTreeMap<u32, usize> = p
-        .packets()
+    let sent = p.packets();
+    let relay_pings: Vec<usize> = sent
+        .iter()
+        .filter(|(_, from, to, _)| *from == 0 && *to == addr(5))
+        .map(|(.., ms)| ms.len())
+        .collect();
+    assert_eq!(relay_pings, vec![1; 4], "relay pings are bare");
+    let acks: BTreeMap<u32, usize> = sent
         .into_iter()
         .filter_map(|(.., ms)| match ms.first() {
             Some(Msg::Ack(a)) => Some((a.seq_no, ms.len())),
@@ -792,6 +882,176 @@ fn ack_to_a_third_address_goes_bare() {
         })
         .collect();
     assert_eq!(acks[&1], 1, "bare to a third address");
-    assert!(acks[&2] > 1, "piggybacked to the source: {acks:?}");
-    assert_eq!(acks[&3], 1, "relayed ack to a third address is bare");
+    for seq in 3..=6 {
+        assert_eq!(acks[&seq], 1, "relayed ack to a third address is bare");
+    }
+    assert!(
+        acks[&2] > 1,
+        "piggybacked to the source, queue untouched: {acks:?}"
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn replies_per_datagram_are_capped() {
+    // ruling M4b-Q46: at most 8 pings plus indirect pings per datagram; other leaves apply.
+    let mut f = plain();
+    f.compression = true;
+    let pings: Vec<Vec<u8>> = (1..=6).map(|s| encode(&ping_to("n0", s))).collect();
+    let inner = compound(&pings).remove(0);
+    let mut outer = vec![inner.clone(), inner];
+    outer.push(encode(&Msg::User(b"\x01u".to_vec())));
+    let bytes = f.seal_packet(&compound(&outer).remove(0)).unwrap();
+    assert_eq!(f.open_packet(&bytes).unwrap().len(), 13);
+    assert_eq!(
+        bytes[0],
+        kiyome_gossip::wire::COMPRESS,
+        "a compress over compounds"
+    );
+    let mut p = Pool::with(1, 26, &f, |_| {});
+    p.deliver(0, addr(9), &bytes);
+    p.step(p.now());
+    p.flush();
+    let acks = p
+        .packets()
+        .into_iter()
+        .flat_map(|(.., ms)| ms)
+        .filter(|m| matches!(m, Msg::Ack(_)))
+        .count();
+    assert_eq!(acks, Limits::default().max_replies_per_packet);
+    assert_eq!(acks, 8);
+    assert_eq!(
+        p.nodes[0].d.msgs.lock().unwrap().len(),
+        1,
+        "the user leaf still applies"
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn reply_and_relay_addresses_must_be_usable() {
+    // ruling M4b-Q47: unspecified, multicast and broadcast SourceAddr fall back to the datagram
+    // source and such a relay Target is dropped; loopback only for a loopback node.
+    let src = |ip: [u8; 4]| SocketAddr::from((ip, 7000));
+    let ping = |source: SocketAddr| {
+        Msg::Ping(Ping {
+            seq_no: 1,
+            node: String::new(),
+            source_addr: Some(ip_bytes(source)),
+            source_port: Some(source.port()),
+            source_node: None,
+        })
+    };
+    for ip in [
+        [0, 0, 0, 0],
+        [224, 0, 0, 1],
+        [255, 255, 255, 255],
+        [127, 0, 0, 1],
+    ] {
+        let mut p = Pool::new(1, 27);
+        p.send(0, addr(9), &ping(src(ip)));
+        p.send(0, addr(9), &indirect(2, src(ip), addr(9)));
+        p.flush();
+        let to: Vec<SocketAddr> = p.packets().into_iter().map(|(_, _, to, _)| to).collect();
+        assert_eq!(to, vec![addr(9)], "{ip:?}: only the ack, to the source");
+    }
+    let lo = SocketAddr::from(([127, 0, 0, 1], 7000));
+    let mut p = Pool::with(1, 27, &plain(), |c| c.advertise = lo);
+    p.send(0, addr(9), &ping(src([127, 0, 0, 2])));
+    p.flush();
+    assert_eq!(
+        p.packets()[0].2,
+        src([127, 0, 0, 2]),
+        "loopback node answers loopback"
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn oversized_ack_payload_is_dropped() {
+    // ruling M4b-Q48: a payload that would push the ack over the 1400-byte budget is dropped.
+    for (len, kept) in [(1300, true), (1400, false)] {
+        let mut p = Pool::new(1, 28);
+        p.nodes[0].d.payload = vec![7; len];
+        p.send(0, addr(9), &ping_to("n0", 5));
+        p.flush();
+        let ack = p
+            .packets()
+            .into_iter()
+            .flat_map(|(.., ms)| ms)
+            .find_map(|m| match m {
+                Msg::Ack(a) => Some(a),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            (ack.seq_no, ack.payload.len()),
+            (5, if kept { len } else { 0 })
+        );
+    }
+}
+
+// req: WIRE-002
+#[test]
+fn relay_target_rules() {
+    // ruling M4b-Q42: a Target that is not 4 or 16 bytes is dropped. ruling M4b-Q43: Port 0,
+    // or a local protocol below 2, maps to the advertised port.
+    let relay_to = |p: &mut Pool, ip: &IndirectPing| {
+        p.send(0, addr(9), &Msg::IndirectPing(ip.clone()));
+        p.flush();
+        p.packets()
+            .into_iter()
+            .map(|(_, _, to, _)| to)
+            .collect::<Vec<_>>()
+    };
+    let Msg::IndirectPing(base) = indirect(1, addr(5), addr(9)) else {
+        unreachable!()
+    };
+    let mut p = Pool::new(1, 29);
+    assert_eq!(
+        relay_to(
+            &mut p,
+            &IndirectPing {
+                target: vec![10, 0, 0],
+                ..base.clone()
+            }
+        ),
+        vec![]
+    );
+    let mut p = Pool::new(1, 29);
+    let port0 = IndirectPing {
+        port: 0,
+        ..base.clone()
+    };
+    assert_eq!(relay_to(&mut p, &port0), vec![addr(5)]);
+    let mut p = Pool::with(1, 29, &plain(), |c| c.vsn = Vsn([1, 5, 1, 2, 5, 4]));
+    let other_port = IndirectPing { port: 7123, ..base };
+    assert_eq!(relay_to(&mut p, &other_port), vec![addr(5)]);
+}
+
+// req: WIRE-002
+#[test]
+fn bad_leaf_does_not_drop_its_siblings() {
+    // ruling M4b-Q44: a part that frames but does not decode is ignored alone.
+    let bad = vec![kiyome_gossip::wire::PING, 0xc1]; // 0xc1 is never valid msgpack
+    let c = compound(&[bad, encode(&ping_to("n0", 4))]).remove(0);
+    let mut p = Pool::new(1, 30);
+    p.deliver(0, addr(9), &plain().seal_packet(&c).unwrap());
+    p.flush();
+    let acked = p
+        .packets()
+        .into_iter()
+        .flat_map(|(.., ms)| ms)
+        .any(|m| matches!(m, Msg::Ack(Ack { seq_no: 4, .. })));
+    assert!(acked);
+}
+
+// req: WIRE-002
+#[test]
+fn core_new_validates_a_mutated_config() {
+    // M4b-Q45 and §8.7: Core::new re-checks the config, so a field changed after `new` is caught.
+    let mut cfg = support::config("n0", addr(1), plain());
+    cfg.meta = vec![0; 513];
+    let err = Core::new(cfg, Arc::new(ConstRng), Duration::ZERO).unwrap_err();
+    assert_eq!(err, ConfigError::MetaTooLong { len: 513, max: 512 });
 }

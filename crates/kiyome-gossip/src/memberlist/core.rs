@@ -16,7 +16,7 @@ use kiyome_core::rng::{below, shuffle};
 
 use super::Delegate;
 use crate::awareness::Awareness;
-use crate::config::{MemberlistConfig, Timings};
+use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::compound;
 use crate::members::{Effects, Member, MemberEvent, MemberState, Members, MembersConfig};
 use crate::queue::BroadcastQueue;
@@ -38,7 +38,9 @@ pub enum Transmit {
         bytes: Vec<u8>,
     },
     /// Run a stream ping (gossip.md §8.6) until `deadline`, then report it with
-    /// [`Core::stream_ping_done`].
+    /// [`Core::stream_ping_done`]. The probe ends at the same deadline (§10.3 step 6), so the
+    /// shell must report the result before it calls [`Core::handle_timeout`] at `deadline`; a
+    /// later result is ignored.
     StreamPing {
         /// The probe target.
         to: SocketAddr,
@@ -88,8 +90,6 @@ pub struct Core {
     members: Members,
     queue: BroadcastQueue,
     awareness: Awareness,
-    /// The last `SeqNo` used.
-    seq: u32,
     probe: Option<Probe>,
     probe_order: Vec<String>,
     probe_index: usize,
@@ -109,8 +109,15 @@ impl Core {
     /// A core holding only the local member at incarnation 1, with its `alive` queued
     /// (gossip.md §9.1, §10.1). The probe, gossip and push/pull timers start after a random
     /// delay of up to one interval (§10.2, §10.9, §10.10).
-    #[must_use]
-    pub fn new(cfg: MemberlistConfig, rng: Arc<dyn Rng>, now: Duration) -> Self {
+    ///
+    /// # Errors
+    /// As [`MemberlistConfig::validate`]: the fields are public, so they are checked again.
+    pub fn new(
+        cfg: MemberlistConfig,
+        rng: Arc<dyn Rng>,
+        now: Duration,
+    ) -> Result<Self, ConfigError> {
+        cfg.validate()?;
         let t = cfg.timings;
         let local = Member {
             name: cfg.name.clone(),
@@ -128,9 +135,6 @@ impl Core {
             dead_node_reclaim: t.dead_node_reclaim,
             max_meta: cfg.framing.limits.meta,
         };
-        // ruling: M4b-Q35 — the SeqNo counter starts at a random u32 instead of 1 (§10.3 step
-        // 2); peers only echo it, and blind ack spoofing gets harder.
-        let seq = u32::try_from(rng.next_u64() >> 32).unwrap_or(0);
         let (members, fx) = Members::new(local, members_cfg, rng.clone());
         let offset = |d: Duration| now.saturating_add(random_below(rng.as_ref(), d));
         let mut core = Self {
@@ -142,7 +146,6 @@ impl Core {
             cfg,
             rng,
             members,
-            seq,
             probe: None,
             probe_order: Vec::new(),
             probe_index: 0,
@@ -155,7 +158,7 @@ impl Core {
         };
         // The local join event waits for the first call that has a delegate.
         core.apply_queued(fx);
-        core
+        Ok(core)
     }
 
     /// The local member.
@@ -186,16 +189,25 @@ impl Core {
             return;
         };
         let depth = self.cfg.timings.handoff_queue_depth;
+        let mut replies = 0usize;
         for part in parts {
             // gossip.md §8.2 step 4: anything else is ignored.
-            // ruling: a part that frames but does not decode (§8.8 alive checks included) is
-            // ignored alone and its siblings are handled; M4b-Q24 covers framing only.
+            // ruling: M4b-Q44 — a part that frames but does not decode (§8.8 alive checks
+            // included) is ignored alone and its siblings are handled.
             let Ok(msg) = wire::decode(&part) else {
                 continue;
             };
+            // ruling: M4b-Q46 — at most `Limits::max_replies_per_packet` pings plus indirect
+            // pings per datagram; the rest of those are ignored, other parts still apply.
+            if matches!(msg, Msg::Ping(_) | Msg::IndirectPing(_)) {
+                if replies >= self.cfg.framing.limits.max_replies_per_packet {
+                    continue;
+                }
+                replies = replies.saturating_add(1);
+            }
             match msg {
                 Msg::Ping(p) => self.on_ping(d, from, &p),
-                Msg::IndirectPing(p) => self.on_indirect_ping(d, from, p, now),
+                Msg::IndirectPing(p) => self.on_indirect_ping(from, p, now),
                 Msg::Ack(a) => self.on_ack(d, &a, now),
                 Msg::Nack(n) => self.on_nack(&n),
                 Msg::Alive(_) => hand_off(&mut self.high, depth, msg),
@@ -221,8 +233,8 @@ impl Core {
         let t = self.cfg.timings;
         if now >= self.next_probe {
             self.next_probe = next_tick(self.next_probe, t.probe_interval, now);
-            // ruling: a tick while a probe is still in flight (its deadline is scaled by
-            // awareness, §10.3 step 1) starts no second probe; no protocol fact involved.
+            // ruling: M4b-Q39 — a tick while a probe is still in flight (its deadline is scaled
+            // by awareness, §10.3 step 1) starts no second probe.
             if self.probe.is_none() {
                 self.start_probe(d, now);
             }
@@ -321,12 +333,19 @@ impl Core {
         if !p.node.is_empty() && p.node != self.cfg.name {
             return;
         }
-        let ack = Msg::Ack(Ack {
+        let mut ack = Ack {
             seq_no: p.seq_no,
             payload: d.ack_payload(),
-        });
-        let to = reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from);
-        self.reply(d, to, to != from, &encode(&ack));
+        };
+        let mut bytes = encode(&Msg::Ack(ack.clone()));
+        // ruling: M4b-Q48 — a payload that would push the ack over the budget is dropped.
+        let framing = &self.cfg.framing;
+        if bytes.len().saturating_add(framing.packet_overhead()) > framing.limits.udp_budget {
+            ack.payload.clear();
+            bytes = encode(&Msg::Ack(ack));
+        }
+        let to = self.reply_to(p.source_addr.as_deref(), p.source_port, from);
+        self.reply(d, to, to != from, &bytes);
     }
 
     /// Sends a reply to a ping. `bare` (the reply goes to a `SourceAddr:SourcePort` other than
@@ -342,25 +361,23 @@ impl Core {
     }
 
     /// gossip.md §10.3 relay side: ping the target with a fresh `SeqNo`.
-    fn on_indirect_ping(
-        &mut self,
-        d: &dyn Delegate,
-        from: SocketAddr,
-        p: IndirectPing,
-        now: Duration,
-    ) {
-        // ruling: a Target that is not 4 or 16 bytes cannot be pinged and is dropped; no
-        // protocol fact involved.
-        let Some(ip) = ip_from(&p.target) else {
+    fn on_indirect_ping(&mut self, from: SocketAddr, p: IndirectPing, now: Duration) {
+        // ruling: M4b-Q42 — a Target that is not 4 or 16 bytes cannot be pinged and is dropped;
+        // ruling: M4b-Q47 — so is an unusable one.
+        let Some(ip) = ip_from(&p.target).filter(|ip| self.usable(*ip)) else {
             return;
         };
-        // ruling: M4b-Q34 — at most `Limits::max_relays` relays are outstanding; expired ones
-        // are pruned by time first, then a new indirect ping past the cap is dropped.
-        self.expire_relays(now);
-        if self.relays.len() >= self.cfg.framing.limits.max_relays {
-            return;
+        // ruling: M4b-Q34, M4b-Q46 — at most `Limits::max_relays` relays are outstanding; at
+        // the cap, expired ones are pruned by time, then a new one past the cap is dropped.
+        let max = self.cfg.framing.limits.max_relays;
+        if self.relays.len() >= max {
+            self.expire_relays(now);
+            if self.relays.len() >= max {
+                return;
+            }
         }
-        // ruling: M4b-Q27 — Port 0, or a local protocol below 2, is the own (advertised) port.
+        // ruling: M4b-Q43 (as M4b-Q27) — Port 0, or a local protocol below 2, is the own
+        // (advertised) port.
         let [_, _, local_cur, ..] = self.cfg.vsn.0;
         let port = if p.port == 0 || local_cur < 2 {
             self.cfg.advertise.port()
@@ -369,8 +386,9 @@ impl Core {
         };
         let seq = self.next_seq();
         let ping = self.ping(seq, p.node);
-        self.send(d, SocketAddr::new(ip, port), &encode(&ping));
-        let reply_to = reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from);
+        // ruling: M4b-Q36 — the ping to a requested Target goes bare.
+        self.push_packet(SocketAddr::new(ip, port), &encode(&ping));
+        let reply_to = self.reply_to(p.source_addr.as_deref(), p.source_port, from);
         self.relays.push(Relay {
             seq,
             requester_seq: p.seq_no,
@@ -408,10 +426,39 @@ impl Core {
         }
     }
 
-    fn next_seq(&mut self) -> u32 {
-        // ruling: M4b-Q12 — wraps as Go's uint32; M4b-Q35 — from a random start.
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
+    /// A fresh `SeqNo`.
+    // ruling: M4b-Q35 (revised) — drawn from the injected Rng instead of counted from 1
+    // (§10.3 step 2); a value still outstanding is skipped by stepping past it (wrapping, as
+    // M4b-Q12), which ends because at most `max_relays + 1` values are outstanding.
+    fn next_seq(&self) -> u32 {
+        let mut seq = u32::try_from(self.rng.next_u64() >> 32).unwrap_or(0);
+        while self.probe.as_ref().is_some_and(|p| p.seq == seq)
+            || self.relays.iter().any(|r| r.seq == seq)
+        {
+            seq = seq.wrapping_add(1);
+        }
+        seq
+    }
+
+    /// `SourceAddr:SourcePort` when both are present (gossip.md §8.3, §10.3), else `from`.
+    // ruling: M4b-Q41 — a SourceAddr that is not 4 or 16 bytes, or SourcePort 0 (which Go's
+    // omitempty never sends), falls back to the datagram source; M4b-Q47 — so does an
+    // unusable SourceAddr.
+    fn reply_to(&self, addr: Option<&[u8]>, port: Option<u16>, from: SocketAddr) -> SocketAddr {
+        addr.and_then(ip_from)
+            .filter(|ip| self.usable(*ip))
+            .zip(port.filter(|p| *p != 0))
+            .map_or(from, |(ip, port)| SocketAddr::new(ip, port))
+    }
+
+    /// ruling: M4b-Q47 — not unspecified, multicast or broadcast; loopback only when the
+    /// local advertise address is loopback.
+    fn usable(&self, ip: IpAddr) -> bool {
+        let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+        !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !broadcast
+            && (!ip.is_loopback() || self.cfg.advertise.ip().is_loopback())
     }
 
     fn ping(&self, seq_no: u32, node: String) -> Msg {
@@ -698,8 +745,8 @@ impl Core {
         if free > 3 {
             for m in d.broadcasts(OVERHEAD + 1, free) {
                 let cost = m.len().saturating_add(OVERHEAD + 1);
-                // ruling: a delegate message that does not fit the bytes left is dropped, so a
-                // datagram never exceeds the budget; no protocol fact involved.
+                // ruling: M4b-Q38 — a delegate message that does not fit the bytes left is
+                // dropped, so a datagram never exceeds the budget.
                 if cost > free {
                     continue;
                 }
@@ -713,8 +760,8 @@ impl Core {
     /// Sends a single message with piggybacked extras (gossip.md §11.2).
     fn send(&mut self, d: &dyn Delegate, to: SocketAddr, msg: &[u8]) {
         // gossip.md §11.2: budget - message length - 2 - label [- encryption];
-        // ruling: also the message's own 2-byte part length, which the formula leaves out, so
-        // the datagram stays within the budget; no protocol fact involved.
+        // ruling: M4b-Q37 — also the message's own 2-byte part length, which the formula
+        // leaves out, so the datagram stays within the budget.
         let limit = self.cfg.framing.limits.udp_budget.saturating_sub(
             msg.len()
                 .saturating_add(COMPOUND_HEADER + OVERHEAD)
@@ -747,8 +794,7 @@ fn hand_off(q: &mut VecDeque<Msg>, depth: usize, msg: Msg) {
 }
 
 /// The tick after `prev`.
-// ruling: ticks missed by a late call are skipped, not run in a burst; no protocol fact
-// involved.
+// ruling: M4b-Q40 — ticks missed by a late call are skipped, not run in a burst.
 fn next_tick(prev: Duration, interval: Duration, now: Duration) -> Duration {
     let next = prev.saturating_add(interval);
     if next > now {
@@ -762,15 +808,6 @@ fn next_tick(prev: Duration, interval: Duration, now: Duration) -> Duration {
 fn random_below(rng: &dyn Rng, d: Duration) -> Duration {
     let nanos = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     Duration::from_nanos(below(rng, nanos).unwrap_or(0))
-}
-
-/// `SourceAddr:SourcePort` when both are present (gossip.md §8.3, §10.3).
-// ruling: a SourceAddr that is not 4 or 16 bytes, or SourcePort 0 (which Go's omitempty
-// never sends), falls back to the datagram source; no protocol fact involved.
-fn reply_addr(addr: Option<&[u8]>, port: Option<u16>) -> Option<SocketAddr> {
-    let ip = ip_from(addr?)?;
-    let port = port.filter(|p| *p != 0)?;
-    Some(SocketAddr::new(ip, port))
 }
 
 fn ip_from(b: &[u8]) -> Option<IpAddr> {
