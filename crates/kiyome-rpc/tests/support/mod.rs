@@ -257,11 +257,14 @@ pub async fn exchange(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A simulation long enough for the 5 s deadline tests.
+/// A simulation long enough for the 5 s deadline tests. The link latency is fixed: turmoil's
+/// default is random (0 to 100 ms) from an OS-seeded RNG, which made timing bounds flaky.
 pub fn sim<'a>() -> turmoil::Sim<'a> {
     turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(120))
         .tick_duration(TICK)
+        .min_message_latency(TICK)
+        .max_message_latency(TICK)
         .build()
 }
 
