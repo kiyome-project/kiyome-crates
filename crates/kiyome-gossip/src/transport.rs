@@ -82,10 +82,19 @@ fn keepalive(s: tokio::net::TcpStream) -> tokio::net::TcpStream {
 /// An accept error that concerns one connection only. Resource errors have no stable
 /// `ErrorKind`, so everything else counts as one.
 fn per_connection(kind: io::ErrorKind) -> bool {
-    use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    use io::ErrorKind::{
+        ConnectionAborted, ConnectionRefused, ConnectionReset, HostUnreachable, Interrupted,
+        NetworkDown, NetworkUnreachable,
+    };
     matches!(
         kind,
-        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
+        ConnectionAborted
+            | ConnectionRefused
+            | ConnectionReset
+            | Interrupted
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
     )
 }
 
@@ -102,7 +111,8 @@ impl Transport for TokioTransport {
         s.recv_from(buf).await
     }
 
-    /// Retries at once when one connection failed before it was accepted; returns other
+    /// Retries at once when one connection failed before it was accepted (aborted, refused,
+    /// reset, interrupted, or its host or network unreachable or down); returns other
     /// errors (out of descriptors or memory: `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), on which
     /// the shell backs off (ruling M4b-Q55).
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
@@ -147,6 +157,9 @@ mod tests {
             ErrorKind::ConnectionRefused,
             ErrorKind::ConnectionReset,
             ErrorKind::Interrupted,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::NetworkDown,
         ] {
             assert!(super::per_connection(k), "{k:?}");
         }

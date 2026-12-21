@@ -1,5 +1,7 @@
 //! Bounds on untrusted input and on what this node sends.
 
+use std::time::Duration;
+
 const MIB: usize = 1024 * 1024;
 
 /// Size and count limits. `Default` holds the memberlist library limits of `gossip.md` §8.7
@@ -37,6 +39,14 @@ pub struct Limits {
     pub max_replies_per_packet: usize,
     /// Inbound streams reading, decompressing and decoding their body at once; the next waits.
     pub stream_decodes: usize,
+    /// Push/pulls handled at once, from the decoded request through the merge; the next is
+    /// dropped.
+    pub push_pulls: usize,
+    /// Least average rate, bytes per second, at which a stream body must arrive while it holds
+    /// a decode permit; 0 turns the check off.
+    pub stream_body_rate: usize,
+    /// Time a stream body may take before [`Limits::stream_body_rate`] applies.
+    pub stream_body_grace: Duration,
 }
 
 impl Default for Limits {
@@ -64,9 +74,14 @@ impl Default for Limits {
             // ruling: M4b-Q46; a legitimate datagram carries one (§8.2 obs: a compound of two
             // pings got two acks), so 8 bounds the replies one datagram can trigger.
             max_replies_per_packet: 8,
-            // ruling: M4b-Q59; bounds transient memory from inbound streams to 4 x the 40 MiB
-            // decompressed limit (gossip.md §8.7).
+            // ruling: M4b-Q59; at most 4 x the 40 MiB decompressed limit (gossip.md §8.7) for
+            // bodies being read, plus up to `push_pulls` decoded push/pulls held through a reply
+            // the peer may read slowly (until the TCP timeout) and through the merge.
             stream_decodes: 4,
+            push_pulls: 128, // gossip.md §8.6
+            // ruling: M4b-Q60; a body that trickles in loses its decode permit.
+            stream_body_rate: MIB,
+            stream_body_grace: Duration::from_secs(1),
         }
     }
 }
@@ -99,5 +114,11 @@ mod tests {
         assert_eq!(l.max_relays, 1024); // ruling M4b-Q34
         assert_eq!(l.max_replies_per_packet, 8); // ruling M4b-Q46
         assert_eq!(l.stream_decodes, 4); // ruling M4b-Q59
+        assert_eq!(l.push_pulls, 128); // gossip.md §8.6
+        // ruling M4b-Q60
+        assert_eq!(
+            (l.stream_body_rate, l.stream_body_grace),
+            (1 << 20, Duration::from_secs(1))
+        );
     }
 }
