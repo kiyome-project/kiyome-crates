@@ -10,6 +10,7 @@ pub mod frame;
 pub mod keyring;
 pub mod limits;
 pub mod lzw;
+pub mod members;
 pub mod queue;
 pub mod suspicion;
 pub mod wire;

@@ -1142,6 +1142,8 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "kiyome-codec",
+ "kiyome-core",
+ "kiyome-testkit",
  "proptest",
  "serde",
  "serde_bytes",
