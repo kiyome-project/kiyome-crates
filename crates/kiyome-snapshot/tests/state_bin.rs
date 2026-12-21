@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use kiyome_snapshot::{StateBin, StateBinError, read_archive};
+use kiyome_snapshot::{Records, StateBin, StateBinError, read_archive};
 
 fn fixture_state() -> Vec<u8> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/snapshot.snap");
@@ -65,7 +65,7 @@ fn state_bin_splits_consul_records() {
     assert_eq!(last_index, 55);
 
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut total = 0;
+    let mut total = 0_u64;
     let mut rebuilt = Vec::new();
     StateBin::write_header(&mut rebuilt, last_index).unwrap();
     for r in records {
@@ -74,7 +74,7 @@ fn state_bin_splits_consul_records() {
         total += 1;
         StateBin::write_record(&mut rebuilt, r.kind, r.raw);
     }
-    assert_eq!(total, 84);
+    assert_eq!(total, inspect_counts().values().sum::<u64>());
     assert_eq!(counts, inspect_counts());
     // Header and records re-frame to the same bytes.
     assert_eq!(rebuilt, state);
@@ -109,4 +109,55 @@ fn header_and_record_errors() {
     let (last, mut records) = StateBin::parse(&bytes).unwrap();
     assert_eq!(last, 9);
     assert!(records.next().is_none());
+}
+
+// req: SNAP-001
+#[test]
+fn partial_trailing_records_error_at_their_offset() {
+    let mut bytes = Vec::new();
+    StateBin::write_header(&mut bytes, 1).unwrap();
+    // A lone kind byte with no value.
+    let lone = bytes.len();
+    bytes.push(2);
+    let (_, mut records) = StateBin::parse(&bytes).unwrap();
+    let e = records.next().unwrap().unwrap_err();
+    assert!(matches!(e, StateBinError::Record { offset, .. } if offset == lone));
+    assert!(records.next().is_none());
+
+    // A whole record, then a cut one.
+    let mut bytes = Vec::new();
+    StateBin::write_header(&mut bytes, 1).unwrap();
+    StateBin::write_record(&mut bytes, 2, &[0x01]);
+    let cut = bytes.len();
+    StateBin::write_record(&mut bytes, 3, &[0xa5, b'a']);
+    let (_, mut records) = StateBin::parse(&bytes).unwrap();
+    assert_eq!(records.next().unwrap().unwrap().kind, 2);
+    let e = records.next().unwrap().unwrap_err();
+    assert!(matches!(e, StateBinError::Record { offset, .. } if offset == cut));
+    assert!(records.next().is_none());
+}
+
+// req: SNAP-001
+#[test]
+fn deep_nesting_is_an_error_not_a_stack_overflow() {
+    let mut bytes = Vec::new();
+    StateBin::write_header(&mut bytes, 1).unwrap();
+    bytes.push(2);
+    bytes.extend(std::iter::repeat_n(0x91, 300)); // 300 nested one-element arrays
+    bytes.push(0x01);
+    let (_, mut records) = StateBin::parse(&bytes).unwrap();
+    let e = records.next().unwrap().unwrap_err();
+    assert!(matches!(
+        e,
+        StateBinError::Record {
+            source: kiyome_codec::Error::TooDeep(256),
+            ..
+        }
+    ));
+}
+
+// req: SNAP-001
+#[test]
+fn start_past_the_end_is_empty() {
+    assert!(Records::new(&[1, 2], 9).next().is_none());
 }

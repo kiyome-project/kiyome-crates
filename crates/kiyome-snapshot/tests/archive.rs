@@ -12,8 +12,8 @@
 use std::io::Read;
 
 use kiyome_snapshot::{
-    ArchiveError, Configuration, Server, SnapshotMeta, StateBin, read_archive, snapshot_id,
-    write_archive,
+    ArchiveError, Configuration, Limits, Server, SnapshotMeta, StateBin, read_archive,
+    read_archive_with_limits, snapshot_id, write_archive,
 };
 use sha2::{Digest, Sha256};
 
@@ -445,4 +445,74 @@ fn write_then_read_round_trips() {
     assert_eq!(last, 30);
     let kinds: Vec<u8> = records.map(|r| r.unwrap().kind).collect();
     assert_eq!(kinds, [2, 16]);
+}
+
+// req: SNAP-001
+#[test]
+fn oversized_member_is_rejected() {
+    let captured = captured();
+    let fits = Limits {
+        state_bin: 22_490,
+        small_member: 1 << 20,
+    };
+    assert!(read_archive_with_limits(captured.as_slice(), fits).is_ok());
+    let e = read_archive_with_limits(
+        captured.as_slice(),
+        Limits {
+            state_bin: 22_489,
+            ..fits
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        e,
+        ArchiveError::TooLarge {
+            member: "state.bin",
+            limit: 22_489
+        }
+    ));
+    assert!(e.to_string().contains("22489"));
+    let e = read_archive_with_limits(
+        captured.as_slice(),
+        Limits {
+            small_member: 100,
+            ..fits
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        e,
+        ArchiveError::TooLarge {
+            member: "meta.json",
+            ..
+        }
+    ));
+}
+
+// req: SNAP-001 (the tar reader hands out at most `size` bytes of an entry,
+// so a body longer than its header says cannot be read past the header; the
+// surplus is parsed as the next header and fails. The `take(limit + 1)` is
+// defence in depth and is not reachable with this tar crate.)
+#[test]
+fn lying_header_is_bounded() {
+    let mut tar = Vec::new();
+    let mut h = tar::Header::new_ustar();
+    h.set_path("meta.json").unwrap();
+    h.set_size(5); // the body below is 100000 bytes
+    h.set_mode(0o600);
+    h.set_cksum();
+    tar.extend_from_slice(h.as_bytes());
+    tar.extend(std::iter::repeat_n(b'x', 100_000));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let archive = gz.finish().unwrap();
+    let limits = Limits {
+        state_bin: 10,
+        small_member: 10,
+    };
+    let e = read_archive_with_limits(archive.as_slice(), limits).unwrap_err();
+    assert!(
+        matches!(e, ArchiveError::Tar(_) | ArchiveError::Meta(_)),
+        "{e}"
+    );
 }
