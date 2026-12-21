@@ -1,4 +1,4 @@
-# Nightly quality jobs (spec 08 §7): mutation testing of kiyome-codec (COV-8, score >= 85 %).
+# Nightly quality jobs (spec 08 §7): mutation testing of kiyome-codec and kiyome-state (COV-8, score >= 85 %).
 name: nightly
 
 on:
