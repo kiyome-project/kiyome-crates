@@ -66,6 +66,16 @@ pub struct Conn<R> {
     pub tls: Option<TlsInfo>,
 }
 
+impl<R: Debug> Debug for Conn<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn")
+            .field("route", &self.route)
+            .field("peer", &self.peer)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What TLS told about the peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

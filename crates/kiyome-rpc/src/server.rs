@@ -30,8 +30,12 @@ pub trait Router: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Reply> + Send;
 }
 
-/// The most streams a session may allow at once.
-const MAX_STREAMS: usize = 65_536;
+/// The most streams a session may allow at once: 65536, or fewer where a window of
+/// `streams × 256 KiB` would not fit a `usize` (16383 on 32-bit).
+const SESSION_MAX_STREAMS: usize = {
+    let fits = usize::MAX / yamux::DEFAULT_CREDIT as usize;
+    if fits < 65_536 { fits } else { 65_536 }
+};
 
 /// Limits, codec options and the stream report from the product (M4-Q2, M4-Q4, M4-Q5).
 ///
@@ -54,10 +58,12 @@ pub struct SessionConfig {
     /// its stream with [`ReadError::TooLarge`]: its `ServiceMethod` would be held while the body
     /// arrives, given to the router and echoed in the reply, outside the budget. Default 64 KiB.
     pub max_header: usize,
-    /// The most streams open at once, 1 to 65536; anything else is refused with
-    /// [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
+    /// The most streams open at once, 1 to 65536 (16383 on 32-bit); anything else is refused
+    /// with [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
     /// 0.14.1 answers the extra stream with a go-away, and [`serve_session`] then returns
-    /// `Ok(())` as for a client close. Default 256.
+    /// `Ok(())` as for a client close. A stream the client reset keeps its slot until its
+    /// router call returns, so a client that resets streams and opens new ones can go over the
+    /// limit too. Default 256.
     pub max_streams: usize,
     /// The bytes all streams of a session may buffer together. A stream whose read the budget
     /// cannot cover is closed with [`ReadError::OverBudget`] (it does not wait). At least
@@ -176,8 +182,10 @@ pub async fn serve_session<R: Router>(
     router: R,
     cfg: SessionConfig,
 ) -> Result<(), SessionError> {
-    if !(1..=MAX_STREAMS).contains(&cfg.max_streams) {
-        return Err(SessionError::Config("max_streams must be 1 to 65536"));
+    if !(1..=SESSION_MAX_STREAMS).contains(&cfg.max_streams) {
+        return Err(SessionError::Config(
+            "max_streams must be 1 to 65536 (16383 on 32-bit)",
+        ));
     }
     if cfg.max_session_bytes < cfg.max_value.saturating_add(READ_CHUNK).saturating_mul(2) {
         return Err(SessionError::Config(

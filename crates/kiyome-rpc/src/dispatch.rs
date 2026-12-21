@@ -60,7 +60,9 @@ impl<R: Copy + Debug + Send + Sync + 'static> DispatchTable<R> {
         self
     }
 
-    /// First byte that starts native TLS. It is not consumed: it begins the `ClientHello`.
+    /// First byte that starts native TLS. It is not consumed: it begins the `ClientHello`. It
+    /// takes precedence over a [`byte`](Self::byte) or [`inner`](Self::inner) entry for the same
+    /// byte: on the raw connection it starts native TLS, inside TLS it is refused as TLS-in-TLS.
     #[must_use]
     pub fn native_tls(mut self, first_byte: u8) -> Self {
         self.native_tls = Some(first_byte);
@@ -68,10 +70,15 @@ impl<R: Copy + Debug + Send + Sync + 'static> DispatchTable<R> {
     }
 
     /// The action for a negotiated ALPN name on native TLS. A [`Action::Refuse`] name is still
-    /// negotiated, so the close carries its reason (ADR-0015).
+    /// negotiated, so the close carries its reason (ADR-0015). A name given again keeps its place
+    /// in the offered order and takes the new action.
     #[must_use]
     pub fn alpn(mut self, name: impl Into<Vec<u8>>, action: Action<R>) -> Self {
-        self.alpn.push((name.into(), action));
+        let name = name.into();
+        match self.alpn.iter_mut().find(|(n, _)| *n == name) {
+            Some(row) => row.1 = action,
+            None => self.alpn.push((name, action)),
+        }
         self
     }
 
@@ -104,5 +111,21 @@ impl<R: Copy + Debug + Send + Sync + 'static> DispatchTable<R> {
 
     pub(crate) fn plain_allowed(&self, b: u8) -> bool {
         self.plain_allowed.contains(&b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, DispatchTable};
+
+    // req: ARC-6
+    #[test]
+    fn alpn_name_given_twice_is_offered_once() {
+        let t = DispatchTable::new()
+            .alpn("a", Action::Serve(1))
+            .alpn("b", Action::Serve(2))
+            .alpn("a", Action::Serve(3));
+        assert_eq!(t.alpn_names(), [b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(t.alpn_action(b"a"), Some(Action::Serve(3)));
     }
 }
