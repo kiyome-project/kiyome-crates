@@ -9,3 +9,7 @@ branch = 80.0
 [crates.kiyome-codec]
 line = 95.0
 branch = 90.0
+
+[crates.kiyome-state]
+line = 95.0
+branch = 90.0
