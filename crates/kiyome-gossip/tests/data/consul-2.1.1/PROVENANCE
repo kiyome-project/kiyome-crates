@@ -38,3 +38,15 @@ consul_version = "Consul v2.1.1"
 # Varies per run (nonces, so every sealed byte; coordinates and piggybacked broadcasts in acks, so ack lengths and framing (compound(2) or (3)); SeqNo of Consul's pings;
 # Serf user-state counters, event slots and the node-id tags of agents; timestamps). Stable: the framing rules, message fields other than those, error texts, and the nack delay (0.501 s, 0.502 s).
 # Keys and ids are test values; nothing secret. Not normalised.
+
+# ---- M4b task 2 (2026-12-21): Serf datagrams, member status values, old-event replay ----
+# Two full runs of capture-serf.sh: serf-run1/ and serf-run2/. Network: podman --internal 10.89.248.0/24, static IPs, no published ports, torn down by the script on EXIT/INT/TERM.
+# Agents: the image above, trace logs, gossip encrypted with base64 of the 32 bytes "unsu-test-key-not-a-secret-00001" (config.md 9.6); probe from python:3.15-slim.
+# Phase A (server1 .10, client1 .11, client2 .12, probe .20, client4 .14): consul event (plain and with -node/-service/-tag), consul keyring -list, hand-built queries from the probe, consul leave of client4, podman kill of client2.
+# Phase B (s1 .30, c1 .31, c2 .32, c3 .33, c4 .34, c5 .35): events old-1 and old-2, new agents by -retry-join (c3), `consul join` (c4) and -join (c5), restarts of c1 (-retry-join) and c2 (no retry-join) with their snapshots.
+# Phase C (d1 .40, d2 .41): d2 killed, removed, replaced by a fresh agent of the same name and address without any join; d1's reconnect is its only contact.
+# Files per run: serf-datagrams.jsonl (every datagram the probe received and sent: sealed and opened hex), serf-summary.txt (decode-serf.py), encrypted-pushpull-join-{request,response,response.opened,response.plain}.hex
+#   (sealed Join true push/pull, Consul's sealed reply, the opened compress message, the push/pull), cmd-*.txt (CLI output), events.txt (host epoch seconds), event-list-server1.txt,
+#   status-poll.txt (member list of server1 every change, host seconds then name/status pairs), status-final.txt, replay-{1..4}-*.txt (the `/v1/event/list` of each agent: name and LTime), log-*.txt (agent log lines matching event, serf, memberlist, reconnect or snapshot).
+# Varies per run: nonces (all sealed bytes), event and query ids and uuids, node ids, timestamps, which retry-join agent replays which missed event (see gossip.md 13.6). Stable: the framing, field order and widths, the ack bytes, the status values.
+# probe-serf.py, decode-serf.py and capture-serf.sh were written for this task; gossiplib.py is unchanged. Keys and ids are test values; nothing secret. Not normalised.

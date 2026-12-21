@@ -67,6 +67,7 @@ mod lzw;
 mod memberlist;
 mod members;
 mod queue;
+mod serf;
 mod suspicion;
 mod transport;
 mod wire;
@@ -118,6 +119,10 @@ pub mod internals {
     /// The broadcast queue (gossip.md §11).
     pub mod queue {
         pub use crate::queue::*;
+    }
+    /// The Serf wire: Lamport clocks, messages, filters and tags (gossip.md §12).
+    pub mod serf {
+        pub use crate::serf::*;
     }
     /// Suspicion timers (gossip.md §10.5).
     pub mod suspicion {

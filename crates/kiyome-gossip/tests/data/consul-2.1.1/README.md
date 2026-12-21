@@ -3,11 +3,12 @@
 Copied unchanged from the unsu repository (Apache-2.0), directory
 `fixtures/wire/gossip/consul-2.1.1-wire/`, recorded by unsu's protocol team with hand-built
 probes against private Consul 2.1.1 clusters. Every file but `PROVENANCE` is byte-identical to
-the unsu file of the same name; the sha256 list below identifies the copy. `PROVENANCE` is the
-excerpt of that directory's file for the copied runs (the first capture and M4b task 1): image
+the unsu file of the same name (the `serf-` files to their `serf-run1/` file, see below); the
+sha256 list below identifies the copy. `PROVENANCE` is the excerpt of that directory's file for
+the copied runs (the first capture, M4b task 1 and M4b task 2): image
 digest, capture dates, what each file holds and what varies per run. The decoding is in unsu `docs/protocol/gossip.md` §8.1–§8.6,
-§10.3, §10.10 and §15.3; the field values the tests assert are those of the capture's
-`gossip-summary.txt` and `*-cases.txt`.
+§10.3, §10.10, §12 and §15.3; the field values the tests assert are those of the capture's
+`gossip-summary.txt`, `serf-summary.txt` and `*-cases.txt`.
 
 - First capture (gossip not encrypted): `ping-ack.hex`, `udp-frames.txt`, `pushpull-request.hex`,
   `pushpull-response.hex`, `pushpull-response.plain.hex`.
@@ -29,7 +30,7 @@ addresses and random node ids only, nothing secret.
 In `sha256sum` form; `tests/replay.rs` checks it against the files here.
 
 ```text
-621d23eec17f41afe9755cff4ee8ebddab1b1df1dc015ce682666c3a38d11d05  PROVENANCE
+783836f5bc0909efab3b035f5def26b3652c3c914271911eab1e66cf662e506d  PROVENANCE
 27af6daa9704d8ae6ecef8e2c6c5d6530bf1ade1d4d2eed8a9de9033ac5ecdec  enc-target-cases.txt
 e4afc77d8ca5ff41189526477f8adf63fd18156e645758b3028d783468d3864e  encrypted-ping-ack.hex
 a4c06ee1cf777c20567fad9e06fbf9e56cf59d662f25ee2041d6d7811446c326  encrypted-ping-ack.plain.hex
@@ -46,5 +47,7 @@ ad4a2c3e5f7b721d48a0c6dab582d811679ae820b927ed7473cded7e886e5b00  pushpull-join-
 4770e48b8d721850155f226f12d6ab763d0cd9a029ffc7c8d80841f1ad175f76  pushpull-request.hex
 6b0a294187a94613b63b63291acc62cca5256af232dc3b8cc6a7916e251dcc10  pushpull-response.hex
 c9dbe8d246782a2517bf6cd866781480508246d14e3848f7adbfb4088fa70e9d  pushpull-response.plain.hex
+c70467e288f2c5de6b5b21bfd2c09b2f5cd8982a04c4fbb952ad94d5a9ba74cc  serf-datagrams.jsonl
+c6ce9d85ccdf3772ae3407d124d543fa1f8cb5dcc52a3dff55417db4958ba6ce  serf-encrypted-pushpull-join-response.plain.hex
 e02d2009fc8762467684cb0b6dfb76fe0605e54d09e37218b3f5f490bae42662  udp-frames.txt
 ```

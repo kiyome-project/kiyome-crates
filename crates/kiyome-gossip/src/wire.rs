@@ -67,7 +67,7 @@ impl<'de> Deserialize<'de> for Vsn {
 }
 
 /// Byte fields: written old-spec raw, read from raw, bin or nil.
-mod raw {
+pub(crate) mod raw {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
