@@ -57,6 +57,13 @@
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.
+//! - **Serf intents** (gossip.md §11.1, §13.3, ruling M4b-Q75). Intents for unknown nodes are
+//!   held up to `SerfLimits::recent_intents` (4096) for the recent intent timeout, and every
+//!   intent accepted as new is rebroadcast. A forged intent at a rising `LTime` is always
+//!   accepted, and the Serf queues are pruned to `max(2 x members,
+//!   SerfLimits::queue_min_depth)` only every queue check interval, so between checks a flood
+//!   grows the intent queue by what it gets accepted. Gossip encryption with
+//!   `verify_incoming` is the defence.
 
 mod awareness;
 mod config;
@@ -120,7 +127,8 @@ pub mod internals {
     pub mod queue {
         pub use crate::queue::*;
     }
-    /// The Serf wire: Lamport clocks, messages, filters and tags (gossip.md §12).
+    /// Serf: the wire (Lamport clocks, messages, filters, tags; gossip.md §12), the
+    /// configuration, the sans-I/O state machine and its memberlist delegate (§13).
     pub mod serf {
         pub use crate::serf::*;
     }
