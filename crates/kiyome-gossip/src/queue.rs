@@ -99,6 +99,7 @@ impl BroadcastQueue {
         }
         // ruling: a limit of 0 (no members) still sends once; the doc's "taken limit times"
         // does not cover it and dropping unsent messages would lose them.
+        // ruling: the leave check also drops untaken entries whose count reaches a lower limit after members shrink; they were already sent that many times.
         self.entries.retain(|e| e.transmits < max.max(1));
         out
     }
