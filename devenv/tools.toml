@@ -7,7 +7,8 @@
 #
 # Every direct download in the Containerfile is verified against a `<tool>_sha256_<arch>` key
 # (arch = `uname -m`: x86_64, aarch64). Bumping a version means bumping its checksums too: a
-# renovate PR that bumps only the version fails the image build, which is the signal.
+# version bump without its checksums breaks the image build on main after merge (PR CI does not
+# build the image; only dev-image.yml does), so bump both in one PR.
 
 # renovate: datasource=docker depName=docker.io/library/debian
 debian_image = "docker.io/library/debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f"
