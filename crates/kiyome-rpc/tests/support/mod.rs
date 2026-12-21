@@ -67,15 +67,9 @@ pub fn table() -> DispatchTable<R> {
         .plain_allowed_when_tls_required(0x07)
 }
 
-/// A config with a 5 s deadline, no TLS and no cap.
+/// The default config: a 5 s deadline, no TLS and no cap.
 pub fn config() -> ListenerConfig {
-    ListenerConfig {
-        handshake_timeout: Duration::from_secs(5),
-        tls: None,
-        require_tls: false,
-        max_conns_per_ip: None,
-        max_conns: None,
-    }
+    ListenerConfig::default()
 }
 
 /// A config with a per-IP cap.

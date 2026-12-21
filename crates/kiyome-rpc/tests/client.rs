@@ -20,8 +20,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use kiyome_rpc::{
-    BoxIo, CallError, ClientTls, Conn, Handler, Pool, PoolConfig, Preamble, Reply, RequestHeader,
-    ResponseHeader, Router, SessionConfig, ValueReader, dial, serve, serve_session,
+    BoxIo, CallError, ClientTls, Conn, Handler, Pool, PoolConfig, Preamble, ReadError, Reply,
+    RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve, serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{
@@ -304,14 +304,37 @@ fn native(pki: &Pki, alpn: &str) -> Preamble {
 
 fn cfg(preamble: Preamble) -> PoolConfig {
     PoolConfig {
-        preamble,
         max_value: 1 << 20,
         max_streams: 16,
         connect_timeout: Duration::from_secs(1),
         call_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(30),
         header_options: kiyome_codec::Options::consul(),
+        ..PoolConfig::new(preamble)
     }
+}
+
+// req: WIRE-004
+#[test]
+fn pool_config_new_has_the_defaults() {
+    let c = PoolConfig::new(plain());
+    assert_eq!(
+        (
+            c.max_value,
+            c.max_streams,
+            c.connect_timeout,
+            c.call_timeout,
+            c.idle_timeout
+        ),
+        (
+            4 << 20,
+            256,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(60)
+        )
+    );
+    assert_eq!(c.header_options, kiyome_codec::Options::default());
 }
 
 /// Runs `client` against a plain server and returns what the server saw.
@@ -584,8 +607,11 @@ fn oversized_reply_is_a_protocol_error() {
         let mut big = vec![0xda, 0, 100];
         big.resize(103, b'x');
         match pool.call(ADDR, "Test.Echo", &big).await {
-            Err(CallError::Protocol(text)) => {
-                assert_eq!(text, "msgpack value larger than 64 bytes");
+            Err(e @ CallError::Read(ReadError::TooLarge { limit: 64 })) => {
+                assert_eq!(
+                    e.to_string(),
+                    "RPC reply: msgpack value larger than 64 bytes"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -606,11 +632,13 @@ fn bad_replies_are_protocol_errors() {
         sleep(START).await;
         let pool = Pool::new(TurmoilNet, cfg(plain()));
         match pool.call(ADDR, "Test.Seq", &BODY).await {
-            Err(CallError::Protocol(text)) => assert_eq!(text, "reply Seq 2 to call Seq 1"),
+            Err(e @ CallError::Seq { sent: 1, got: 2 }) => {
+                assert_eq!(e.to_string(), "reply Seq 2 to call Seq 1");
+            }
             other => panic!("{other:?}"),
         }
         let head = pool.call(ADDR, "Test.Head", &BODY).await;
-        assert!(matches!(head, Err(CallError::Protocol(_))), "{head:?}");
+        assert!(matches!(head, Err(CallError::Header(_))), "{head:?}");
         match pool.call(ADDR, "Test.Close", &BODY).await {
             Err(CallError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("{other:?}"),
