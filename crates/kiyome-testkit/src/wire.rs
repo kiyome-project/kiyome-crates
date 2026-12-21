@@ -56,7 +56,9 @@ fn yamux(
 }
 
 /// RPC bodies of one recorded connection (headers are dropped; each body is
-/// labelled with the method of the header before it).
+/// labelled with the method of the header before it). A response whose header
+/// has a non-empty `Error` is labelled `"{method} error"`; its body is an
+/// empty map, not the reply struct.
 ///
 /// # Errors
 /// Fails on malformed framing or msgpack.
@@ -89,6 +91,7 @@ fn rpc_streams(
             data.as_slice()
         };
         let mut method = String::new();
+        let mut failed = false;
         let mut index = 0;
         while !body.is_empty() {
             let (value, used) = kiyome_codec::from_slice_partial::<Value>(body)?;
@@ -97,9 +100,18 @@ fn rpc_streams(
             index += 1;
             if let Some(m) = value.get("ServiceMethod").and_then(Value::as_str) {
                 m.clone_into(&mut method);
+                failed = !request
+                    && value
+                        .get("Error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| !e.is_empty());
                 continue;
             }
-            let side = if request { "request" } else { "response" };
+            let side = match (request, failed) {
+                (true, _) => "request",
+                (false, false) => "response",
+                (false, true) => "error",
+            };
             out.push(Message {
                 label: format!("{method} {side}"),
                 origin: format!("{origin} stream {id} message {index}"),
@@ -314,6 +326,25 @@ mod tests {
         // The response stream carried no header here, so its method is unknown.
         assert_eq!(labels, [" response", "Status.Ping request"]);
         assert_eq!(bodies[1].origin, "conn stream 1 message 2");
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn error_reply_is_labelled_error() {
+        let labels = |error: &str| {
+            let mut s2c = Vec::new();
+            let mut payload = map(&[
+                ("ServiceMethod", Value::str("X.Y")),
+                ("Error", Value::str(error)),
+            ]);
+            payload.extend(map(&[]));
+            s2c.extend(frame(0, 2, 1, &payload));
+            let c2s = [6u8];
+            let out = rpc_bodies(&c2s, &s2c, "conn").unwrap();
+            out.into_iter().map(|m| m.label).collect::<Vec<_>>()
+        };
+        assert_eq!(labels("boom"), ["X.Y error"]);
+        assert_eq!(labels(""), ["X.Y response"]);
     }
 
     #[test]
