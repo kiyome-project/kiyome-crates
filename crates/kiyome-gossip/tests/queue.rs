@@ -1,0 +1,144 @@
+//! The transmit-limited broadcast queue (unsu `docs/protocol/gossip.md` §11.1).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test-only crate
+
+use std::cmp::Reverse;
+use std::collections::HashSet;
+
+use kiyome_gossip::queue::{BroadcastQueue, retransmit_limit};
+use proptest::prelude::*;
+
+// req: WIRE-002
+#[test]
+fn retransmit_limit_matches_the_documented_examples() {
+    // gossip.md §11.1: with mult 4, n 1-9 gives 4, 10-99 gives 8, 100-999 gives 12.
+    for n in 1..=9 {
+        assert_eq!(retransmit_limit(4, n), 4, "n={n}");
+    }
+    for n in 10..=99 {
+        assert_eq!(retransmit_limit(4, n), 8, "n={n}");
+    }
+    for n in 100..=999 {
+        assert_eq!(retransmit_limit(4, n), 12, "n={n}");
+    }
+    // No overflow at the extremes.
+    let _ = retransmit_limit(u32::MAX, usize::MAX);
+}
+
+/// Messages `[idx; len]` with distinct first bytes, so a returned message identifies itself.
+fn msgs() -> impl Strategy<Value = Vec<usize>> {
+    proptest::collection::vec(1usize..40, 1..30)
+}
+
+fn filled(lens: &[usize], mult: u32) -> BroadcastQueue {
+    let mut q = BroadcastQueue::new(mult);
+    for (i, l) in lens.iter().enumerate() {
+        q.push(None, vec![u8::try_from(i).unwrap(); *l]);
+    }
+    q
+}
+
+proptest! {
+    // req: WIRE-002
+    #[test]
+    fn pick_never_exceeds_the_budget(
+        lens in msgs(), overhead in 0usize..8, limit in 0usize..400, members in 0usize..2000,
+    ) {
+        let mut q = filled(&lens, 4);
+        for _ in 0..5 {
+            let got = q.pick(overhead, limit, members);
+            let used: usize = got.iter().map(|m| m.len() + overhead).sum();
+            prop_assert!(used <= limit);
+        }
+    }
+
+    // req: WIRE-002
+    #[test]
+    fn each_message_is_taken_at_most_once_per_pick(
+        lens in msgs(), limit in 0usize..2000, members in 1usize..2000,
+    ) {
+        let mut q = filled(&lens, 4);
+        for _ in 0..6 {
+            let got = q.pick(2, limit, members);
+            let firsts: HashSet<u8> = got.iter().map(|m| m[0]).collect();
+            prop_assert_eq!(firsts.len(), got.len());
+        }
+    }
+
+    // req: WIRE-002
+    #[test]
+    fn message_leaves_after_exactly_the_limit(
+        lens in msgs(), mult in 1u32..5, members in 1usize..1500,
+    ) {
+        let mut q = filled(&lens, mult);
+        let want = retransmit_limit(mult, members) as usize;
+        let mut taken = vec![0usize; lens.len()];
+        for _ in 0..want {
+            for m in q.pick(0, usize::MAX, members) {
+                taken[m[0] as usize] += 1;
+            }
+        }
+        prop_assert!(taken.iter().all(|&t| t == want));
+        prop_assert_eq!(q.len(), 0);
+        prop_assert!(q.pick(0, usize::MAX, members).is_empty());
+    }
+
+    // req: WIRE-002
+    #[test]
+    fn pick_order_is_lowest_count_then_longest_then_newest(
+        lens in msgs(), warm in proptest::collection::vec(0usize..300, 0..3),
+    ) {
+        let mut q = filled(&lens, 4);
+        let mut count = vec![0u32; lens.len()];
+        for limit in warm {
+            for m in q.pick(2, limit, 1000) {
+                count[m[0] as usize] += 1;
+            }
+        }
+        let mut want: Vec<usize> = (0..lens.len()).collect();
+        want.sort_by_key(|&i| (count[i], Reverse(lens[i]), Reverse(i)));
+        let got: Vec<usize> = q.pick(0, usize::MAX, 1000).iter().map(|m| m[0] as usize).collect();
+        prop_assert_eq!(got, want);
+    }
+}
+
+// req: WIRE-002
+#[test]
+fn named_push_replaces_and_completes_the_old_one() {
+    let mut q = BroadcastQueue::new(4);
+    let a = q.push(Some("n1".into()), b"old".to_vec());
+    let u = q.push(None, b"unnamed".to_vec());
+    let u2 = q.push(None, b"unnamed2".to_vec());
+    assert!(!q.is_done(a));
+    let b = q.push(Some("n1".into()), b"new".to_vec());
+    assert!(q.is_done(a));
+    assert!(!q.is_done(b) && !q.is_done(u) && !q.is_done(u2));
+    assert_eq!(q.len(), 3);
+    let got = q.pick(0, usize::MAX, 5);
+    assert!(got.contains(&b"new".to_vec()) && !got.contains(&b"old".to_vec()));
+}
+
+// req: WIRE-002
+#[test]
+fn prune_keeps_the_least_transmitted() {
+    let mut q = BroadcastQueue::new(4);
+    let old = q.push(None, b"aaaa".to_vec());
+    // Transmit it once; the later pushes stay at count 0.
+    assert_eq!(q.pick(0, usize::MAX, 1000).len(), 1);
+    let short = q.push(None, b"b".to_vec());
+    let long = q.push(None, b"cccc".to_vec());
+    q.prune(2);
+    assert_eq!(q.len(), 2);
+    assert!(q.is_done(old));
+    assert!(!q.is_done(short) && !q.is_done(long));
+    // Equal counts: the shortest goes first.
+    q.prune(1);
+    assert!(q.is_done(short) && !q.is_done(long));
+    q.prune(0);
+    assert_eq!(q.len(), 0);
+}

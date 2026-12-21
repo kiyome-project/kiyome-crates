@@ -9,6 +9,7 @@ pub mod frame;
 pub mod keyring;
 pub mod limits;
 pub mod lzw;
+pub mod queue;
 pub mod wire;
 
 pub use limits::Limits;
