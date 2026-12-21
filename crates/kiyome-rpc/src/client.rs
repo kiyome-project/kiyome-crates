@@ -122,9 +122,20 @@ pub enum CallError {
     /// Dialling, the session or the stream failed.
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// The reply broke the framing: too large, malformed, or another call's `Seq`.
-    #[error("RPC protocol error: {0}")]
-    Protocol(String),
+    /// A reply value was too large or malformed; the stream is dropped.
+    #[error("RPC reply: {0}")]
+    Read(ReadError),
+    /// The request header could not be encoded, or the reply header could not be decoded.
+    #[error("RPC header: {0}")]
+    Header(kiyome_codec::Error),
+    /// The reply carried another call's `Seq`.
+    #[error("reply Seq {got} to call Seq {sent}")]
+    Seq {
+        /// The call's `Seq`.
+        sent: u64,
+        /// The reply's `Seq`.
+        got: u64,
+    },
 }
 
 /// One yamux session per address; each call takes an idle stream or opens one, so concurrent
@@ -144,6 +155,24 @@ pub struct Pool<N: Net> {
 
 /// An address's session; the lock is held while dialling, so concurrent calls dial once.
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
+
+impl PoolConfig {
+    /// A config with `preamble` and the defaults: 4 MiB values, 256 streams, a 5 s connect, a
+    /// 30 s call, a 60 s idle timeout and [`kiyome_codec::Options::default`] headers.
+    // ruling: the defaults are this crate's; a product sets its own (unsu: 64 MiB values, M4-Q4).
+    #[must_use]
+    pub fn new(preamble: Preamble) -> Self {
+        Self {
+            preamble,
+            max_value: 4 << 20,
+            max_streams: MAX_STREAMS as usize,
+            connect_timeout: Duration::from_secs(5),
+            call_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(60),
+            header_options: kiyome_codec::Options::default(),
+        }
+    }
+}
 
 impl<N: Net> Pool<N> {
     /// An empty pool; sessions are dialled on first use.
@@ -194,8 +223,8 @@ impl<N: Net> Pool<N> {
             seq,
             service_method: method.to_owned(),
         };
-        let mut out = kiyome_codec::to_vec_with(&head, self.cfg.header_options)
-            .map_err(|e| CallError::Protocol(e.to_string()))?;
+        let mut out =
+            kiyome_codec::to_vec_with(&head, self.cfg.header_options).map_err(CallError::Header)?;
         out.extend_from_slice(body);
         *sent = Some((Arc::clone(&session), session.received()));
         // rpc.md §3: the header and body values back to back, then flush.
@@ -203,13 +232,12 @@ impl<N: Net> Pool<N> {
         io.write_all(&out).await?;
         io.flush().await?;
         let head = value(&mut stream).await?;
-        let head: ResponseHeader =
-            kiyome_codec::from_slice(&head).map_err(|e| CallError::Protocol(e.to_string()))?;
+        let head: ResponseHeader = kiyome_codec::from_slice(&head).map_err(CallError::Header)?;
         if head.seq != seq {
-            return Err(CallError::Protocol(format!(
-                "reply Seq {} to call Seq {seq}",
-                head.seq
-            )));
+            return Err(CallError::Seq {
+                sent: seq,
+                got: head.seq,
+            });
         }
         let body = value(&mut stream).await?;
         // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too.
@@ -259,7 +287,7 @@ async fn value(stream: &mut Stream) -> Result<Vec<u8>, CallError> {
         )
         .into()),
         Err(ReadError::Io(e)) => Err(e.into()),
-        Err(e) => Err(CallError::Protocol(e.to_string())),
+        Err(e) => Err(CallError::Read(e)),
     }
 }
 

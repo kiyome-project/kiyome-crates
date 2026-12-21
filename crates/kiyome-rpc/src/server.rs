@@ -114,6 +114,7 @@ impl fmt::Debug for SessionConfig {
 
 /// How one stream of a session ended.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct StreamReport {
     /// The session's peer.
     pub peer: SocketAddr,

@@ -40,6 +40,20 @@ pub struct ListenerConfig {
     pub max_conns: Option<NonZeroUsize>,
 }
 
+impl Default for ListenerConfig {
+    /// A 5 s handshake deadline; no TLS, TLS not required, and no caps (set one, see `max_conns`).
+    // ruling: the deadline is this crate's default; a product sets its own.
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(5),
+            tls: None,
+            require_tls: false,
+            max_conns_per_ip: None,
+            max_conns: None,
+        }
+    }
+}
+
 /// A routed connection, handed to the [`Handler`].
 pub struct Conn<R> {
     /// The route of the byte or ALPN name.
@@ -54,6 +68,7 @@ pub struct Conn<R> {
 
 /// What TLS told about the peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TlsInfo {
     /// The negotiated ALPN name.
     pub alpn: Option<Vec<u8>>,
@@ -117,6 +132,7 @@ pub enum Closed {
 
 /// One connection's outcome, passed to the product's callback (M4-Q5).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Report<R> {
     /// The dialling peer; `None` for an accept error.
     pub peer: Option<SocketAddr>,
