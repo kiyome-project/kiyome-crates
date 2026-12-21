@@ -25,15 +25,21 @@ fn floor_ms(d: Duration) -> Duration {
 /// `(min, max, k)` of gossip.md §10.5. Total: saturates instead of overflowing.
 #[must_use]
 pub fn bounds(p: &SuspicionParams) -> (Duration, Duration, u32) {
-    // ruling: §10.5 does not say whether log10 is fractional; protocol team asked
-    // scale = max(1, log10 n); n = 0 gives -inf, which max() lifts to 1.
+    // gossip.md §10.5 "Minimum timeout": scale is log10 n floored at 1, truncated to whole
+    // thousandths; min = mult x scale_milli x interval / 1000 in integer nanoseconds.
+    // log10 is non-negative here (n = 0 gives -inf, floored to 1000), so the cast truncates toward zero.
     #[allow(clippy::cast_precision_loss)] // log10 of a member count; 52 bits is ample
-    let scale = (p.n as f64).log10().max(1.0);
-    let mult = f64::from(p.suspicion_mult) * scale;
+    let log = (p.n as f64).log10() * 1000.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scale_milli = (log as u128).max(1000);
+    let nanos = u128::from(p.suspicion_mult)
+        .saturating_mul(scale_milli)
+        .saturating_mul(p.probe_interval.as_nanos())
+        / 1000;
     // ruling: a product too large for Duration saturates to Duration::MAX; no protocol fact involved
-    let min =
-        Duration::try_from_secs_f64(mult * p.probe_interval.as_secs_f64()).unwrap_or(Duration::MAX);
-    // ruling: a max multiplier of 0 would put max below min; treat it as 1; no protocol fact involved
+    let min = u64::try_from(nanos / 1_000_000_000).map_or(Duration::MAX, |s| {
+        Duration::new(s, (nanos % 1_000_000_000) as u32)
+    });
     let max = min
         .checked_mul(p.suspicion_max_mult.max(1))
         .unwrap_or(Duration::MAX);
