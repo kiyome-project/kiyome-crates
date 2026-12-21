@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-bexpr"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "regex",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-codec"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "proptest",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "getrandom 0.4.4",
  "jiff",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-gotypes"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "indexmap",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-raft"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fjall",
  "openraft",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-rpc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kiyome-codec",
  "kiyome-testkit",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-snapshot"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-state"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
  "imbl",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-testkit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "jiff",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "kiyome-xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_cmd",
  "kiyome-xtask",
