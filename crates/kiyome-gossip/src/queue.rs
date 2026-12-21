@@ -51,6 +51,8 @@ pub struct BroadcastQueue {
     entries: BTreeMap<Key, Entry>,
     names: HashMap<String, Key>,
     ids: HashSet<u64>,
+    /// Entries examined or moved, for [`BroadcastQueue::work`].
+    work: u64,
 }
 
 impl BroadcastQueue {
@@ -63,6 +65,7 @@ impl BroadcastQueue {
             entries: BTreeMap::new(),
             names: HashMap::new(),
             ids: HashSet::new(),
+            work: 0,
         }
     }
 
@@ -89,7 +92,9 @@ impl BroadcastQueue {
             && let Some(replaced) = self.entries.remove(&old)
         {
             self.ids.remove(&replaced.id);
+            self.work = self.work.saturating_add(1);
         }
+        self.work = self.work.saturating_add(1);
         self.ids.insert(entry.id);
         self.entries.insert(key, entry);
     }
@@ -97,6 +102,7 @@ impl BroadcastQueue {
     /// Drops every entry from `key` on in queue order, with its name.
     fn drop_from(&mut self, key: Key) {
         for e in self.entries.split_off(&key).into_values() {
+            self.work = self.work.saturating_add(1);
             self.ids.remove(&e.id);
             if let Some(name) = e.name {
                 self.names.remove(&name);
@@ -130,6 +136,7 @@ impl BroadcastQueue {
             let Some((key, e)) = self.entries.range((from, Bound::Unbounded)).next() else {
                 break;
             };
+            self.work = self.work.saturating_add(1);
             if key.0 != count {
                 count = key.0;
                 continue;
@@ -156,6 +163,14 @@ impl BroadcastQueue {
     #[must_use]
     pub fn is_done(&self, id: BroadcastId) -> bool {
         !self.ids.contains(&id.0)
+    }
+
+    /// The entries `pick` examined and push, replacement and `pick` moved, for linearity
+    /// tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn work(&self) -> u64 {
+        self.work
     }
 
     /// Messages still queued.

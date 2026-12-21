@@ -231,3 +231,26 @@ fn is_done_tracks_replacement_and_limits() {
     assert!(q.is_done(b) && q.is_done(c));
     assert!(q.is_empty());
 }
+
+/// The queue's work for `n` named and `n` unnamed pushes, then picks of 1400 bytes for 10
+/// members (gossip.md §11.1, §11.2) until it is empty.
+fn queue_work(n: usize) -> u64 {
+    let mut q = BroadcastQueue::new(4);
+    for i in 0..n {
+        q.push(Some(format!("m{i}")), vec![1; 1 + i % 32]);
+        q.push(None, vec![2; 1 + i % 32]);
+    }
+    while !q.is_empty() {
+        q.pick(2, 1400, 10);
+    }
+    q.work()
+}
+
+// req: ARC-6
+#[test]
+fn queue_work_is_linear() {
+    // Doubling the input may cost at most 2.5 times the work, so a queue scan per push or per
+    // pick fails here instead of only running slowly.
+    let (one, two) = (queue_work(50_000), queue_work(100_000));
+    assert!(two * 2 <= one * 5, "work = {one}, then {two}");
+}

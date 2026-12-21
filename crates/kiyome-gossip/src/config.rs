@@ -1,11 +1,11 @@
 //! The settings of one memberlist pool (unsu `docs/protocol/gossip.md` §9.1). Every value is
 //! the product's; there are no defaults (ruling M4b-Q4).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::frame::Framing;
-use crate::wire::Vsn;
+use crate::wire::{Alive, Msg, Ping, Vsn, encode};
 
 /// The memberlist timings of one pool; the gossip.md §9.1 rows give their meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,10 @@ pub enum ConfigError {
         /// `udp_budget`.
         budget: usize,
     },
+    /// A node name of this many bytes whose `alive` or ping cannot fit one datagram (gossip.md
+    /// §11.2, ruling M4b-Q62).
+    #[error("node name of {0} bytes does not fit one datagram")]
+    NameTooLong(usize),
 }
 
 impl MemberlistConfig {
@@ -128,7 +132,9 @@ impl MemberlistConfig {
     /// [`ConfigError::ZeroLimit`] for a zero `stream_decodes`, `max_inbound_streams`,
     /// `push_pulls`, `max_replies_per_packet`, `max_nesting`, `handoff_queue_depth` or
     /// `tcp_timeout`, or a zero `stream_body_grace` while `stream_body_rate` is above 0, and
-    /// [`ConfigError::ReceiveBufferBelowBudget`] for `udp_receive_buffer` below `udp_budget`.
+    /// [`ConfigError::ReceiveBufferBelowBudget`] for `udp_receive_buffer` below `udp_budget`,
+    /// and [`ConfigError::NameTooLong`] for a name whose `alive` or ping cannot fit one
+    /// datagram.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let max = self.framing.limits.meta;
         if self.meta.len() > max {
@@ -170,6 +176,41 @@ impl MemberlistConfig {
         if l.stream_body_rate > 0 && l.stream_body_grace.is_zero() {
             return Err(ConfigError::ZeroLimit("stream_body_grace"));
         }
+        if !self.name_fits() {
+            return Err(ConfigError::NameTooLong(self.name.len()));
+        }
         Ok(())
+    }
+
+    /// ruling: M4b-Q62 — whether the local `alive` at the highest incarnation fits one datagram
+    /// as a compound part (gossip.md §11.2 gossip tick: 2-byte header and part length), and a
+    /// ping naming a peer of the same name length, with a 16-byte `SourceAddr` and the highest
+    /// `SeqNo`, fits alone.
+    fn name_fits(&self) -> bool {
+        let addr = match self.advertise.ip() {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        let alive = encode(&Msg::Alive(Alive {
+            incarnation: u32::MAX,
+            node: self.name.clone(),
+            addr,
+            port: self.advertise.port(),
+            meta: self.meta.clone(),
+            vsn: self.vsn,
+        }));
+        let ping = encode(&Msg::Ping(Ping {
+            seq_no: u32::MAX,
+            node: self.name.clone(),
+            source_addr: Some(vec![0; 16]),
+            source_port: Some(self.advertise.port()),
+            source_node: Some(self.name.clone()),
+        }));
+        let room = self
+            .framing
+            .limits
+            .udp_budget
+            .saturating_sub(self.framing.packet_overhead());
+        alive.len().saturating_add(2 + 2) <= room && ping.len() <= room
     }
 }

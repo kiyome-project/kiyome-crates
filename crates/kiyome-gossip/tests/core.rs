@@ -20,9 +20,11 @@ use kiyome_gossip::Limits;
 use kiyome_gossip::frame::compound;
 use kiyome_gossip::frame::{Framing, Label};
 use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, Transmit};
+use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, PushPull, Transmit};
 use kiyome_gossip::members::MemberState;
-use kiyome_gossip::wire::{Ack, Dead, IndirectPing, Msg, Ping, Suspect, Vsn, encode};
+use kiyome_gossip::wire::{
+    Ack, Dead, IndirectPing, Msg, Ping, PushNodeState, Suspect, Vsn, encode,
+};
 use kiyome_testkit::SeededRng;
 use support::{MS, Pool, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
 
@@ -1136,14 +1138,19 @@ fn packet_sizes(p: &Pool) -> Vec<usize> {
 #[test]
 fn a_datagram_over_the_budget_is_not_sent() {
     // ruling M4b-Q62: a sealed datagram over the 1400-byte budget (§8.7, §11.2) is dropped. A
-    // local name this long makes every ping (its SourceNode) too large; without compression
-    // nothing shrinks it.
+    // target whose alive just fits, pinged by a node with a long name, gets pings (Node plus
+    // SourceNode) too large; without compression nothing shrinks them.
     let f = kiyome_gossip::frame::Framing {
         compression: false,
         ..plain()
     };
-    let mut p = Pool::with(1, 31, &f, |c| c.name = "n".repeat(1500));
-    p.introduce(0, "t", addr(5), VSN, true);
+    let target = (1..1400)
+        .map(|n| "t".repeat(n))
+        .take_while(|n| encode(&alive_msg(n, addr(5), VSN, b"")).len() <= 1396)
+        .last()
+        .unwrap();
+    let mut p = Pool::with(1, 31, &f, |c| c.name = "n".repeat(200));
+    p.introduce(0, &target, addr(5), VSN, true);
     p.run_for(3 * S);
     let sizes = packet_sizes(&p);
     assert!(sizes.iter().all(|n| *n <= 1400), "{sizes:?}");
@@ -1152,26 +1159,10 @@ fn a_datagram_over_the_budget_is_not_sent() {
 
 // req: WIRE-002, ARC-6
 #[test]
-fn an_alive_or_relay_that_cannot_fit_one_datagram_is_ignored() {
-    // ruling M4b-Q62: an alive whose encoded body does not fit one datagram is ignored, and an
-    // indirectPing whose relay ping would not fit is dropped. Compression lets both arrive in
-    // one datagram, so without these checks a long Node turns a small datagram into large
-    // pings and gossip.
-    let alive = |name: &str| alive_msg(name, addr(5), VSN, b"");
-    // The longest name whose alive fits the budget (no label, no key: no overhead).
-    let fits = (1..1400)
-        .map(|n| "a".repeat(n))
-        .take_while(|n| encode(&alive(n)).len() <= 1400)
-        .last()
-        .unwrap();
-    let long = format!("{fits}a");
-    let mut p = Pool::new(1, 32);
-    p.send(0, addr(5), &alive(&long));
-    p.send(0, addr(6), &alive(&fits));
-    p.run_for(S);
-    assert_eq!(p.state(0, &long), None);
-    assert_eq!(p.state(0, &fits), Some(MemberState::Alive));
-
+fn a_relay_that_cannot_fit_one_datagram_is_dropped() {
+    // ruling: M4b-Q62 — an indirectPing whose relay ping would not fit is dropped. Compression
+    // lets it arrive in one datagram, so without this check a long Node turns a small datagram
+    // into a large ping.
     let mut p = Pool::new(1, 33);
     p.send(
         0,
@@ -1424,4 +1415,112 @@ fn delegate_sends_are_flushed_after_each_callback() {
         .merge_push_pull(&d, remote, false, now)
         .unwrap();
     assert_eq!(users_to(&mut p, peer).len(), 1);
+}
+
+// req: ARC-6
+#[test]
+fn oversized_ping_suspect_compound_falls_back_to_the_ping_alone() {
+    // ruling: M4b-Q89, M4b-Q62 — the ping plus suspect compound (gossip.md §10.3 step 2) is
+    // judged uncompressed (§11.2 packs before compressing); over the 1400-byte budget, the
+    // probe sends the ping alone. A random name keeps compression from hiding the size.
+    let rng = SeededRng::new(14);
+    let name: String = (0..700)
+        .map(|_| char::from(b'a' + u8::try_from(rng.next_u64() % 26).unwrap()))
+        .collect();
+    let mut p = Pool::new(1, 10);
+    p.introduce(0, &name, addr(5), VSN, false);
+    p.send(
+        0,
+        addr(9),
+        &Msg::Suspect(Suspect {
+            incarnation: 1,
+            node: name.clone(),
+            from: "x".into(),
+        }),
+    );
+    p.run_for(2 * S);
+    let to_target: Vec<_> = p
+        .packets()
+        .into_iter()
+        .filter(|(_, _, to, _)| *to == addr(5))
+        .collect();
+    let (at, .., ms) = to_target
+        .iter()
+        .find(|(.., ms)| ms.iter().any(|m| matches!(m, Msg::Ping(_))))
+        .expect("a probe");
+    assert!(
+        matches!(ms.as_slice(), [Msg::Ping(p)] if p.node == name),
+        "{ms:?}"
+    );
+    let probe: Vec<_> = to_target.iter().filter(|(t, ..)| t == at).collect();
+    assert_eq!(probe.len(), 1, "one datagram");
+}
+
+// req: ARC-6
+#[test]
+fn alive_fits_charges_the_compound_header() {
+    // ruling: M4b-Q62 — an alive is gossiped inside a compound, so it must fit with the 2-byte
+    // compound header and its 2-byte part length (gossip.md §11.2 gossip tick): with no label
+    // and no key, 1396 encoded bytes at most.
+    let alive = |n: usize, a| alive_msg(&"a".repeat(n), a, VSN, b"");
+    let len = |l: usize| {
+        (1..1400)
+            .find(|n| encode(&alive(*n, addr(5))).len() == l)
+            .unwrap()
+    };
+    let (over, fits) = (len(1397), len(1396));
+    let mut p = Pool::new(1, 32);
+    p.send(0, addr(5), &alive(over, addr(5)));
+    p.send(0, addr(6), &alive(fits, addr(6)));
+    p.run_for(S);
+    assert_eq!(p.state(0, &"a".repeat(over)), None);
+    assert_eq!(p.state(0, &"a".repeat(fits)), Some(MemberState::Alive));
+}
+
+// req: ARC-6
+#[test]
+fn local_name_too_long_for_a_ping_is_refused() {
+    // ruling: M4b-Q62 — a name whose ping (Node and SourceNode, gossip.md §10.3 step 2) or
+    // alive cannot fit one 1400-byte datagram (§11.2) would never be sent.
+    let new = |n: usize| {
+        MemberlistConfig::new("a".repeat(n), addr(1), test_lan(), plain(), VSN, Vec::new())
+    };
+    assert_eq!(new(700).unwrap_err(), ConfigError::NameTooLong(700));
+    assert!(new(64).is_ok());
+}
+
+/// The core's work to merge `n` new alive entries (gossip.md §10.10).
+fn merge_work(n: u32) -> u64 {
+    let cfg = support::config("n0", addr(1), plain());
+    let mut c = Core::new(cfg, Arc::new(SeededRng::new(1)), Duration::ZERO).unwrap();
+    let nodes = (0..n)
+        .map(|i| {
+            let [_, ip @ ..] = i.to_be_bytes();
+            PushNodeState {
+                addr: [&[11][..], &ip].concat(),
+                incarnation: 1,
+                meta: Vec::new(),
+                name: format!("m{i}"),
+                port: support::PORT,
+                state: MemberState::Alive as i64,
+                vsn: VSN,
+            }
+        })
+        .collect();
+    let pp = PushPull {
+        join: false,
+        nodes,
+        user_state: Vec::new(),
+    };
+    c.merge_push_pull(&support::Recorder::default(), pp, false, S)
+        .unwrap();
+    c.work()
+}
+
+// req: ARC-6
+#[test]
+fn merge_work_is_linear() {
+    // Doubling the entries may cost at most 2.5 times the work, so a scan per entry fails here.
+    let (one, two) = (merge_work(50_000), merge_work(100_000));
+    assert!(two * 2 <= one * 5, "work = {one}, then {two}");
 }
