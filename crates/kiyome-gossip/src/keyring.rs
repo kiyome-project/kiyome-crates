@@ -375,11 +375,18 @@ pub fn read_keyring_file(path: &Path) -> Result<Keyring, KeyringFileError> {
 
 /// Writes a keyring file: a JSON array of standard-base64 keys, primary first, two-space indent,
 /// mode 0600 (gossip.md §8.5), no trailing newline (config.md §9.6). Writes `<path>.tmp`, syncs
-/// it and renames it over `path`.
+/// it, renames it over `path` and syncs the directory.
 ///
 /// # Errors
-/// Any I/O error; `path` is then unchanged.
+/// [`io::ErrorKind::InvalidInput`] for an empty ring, which [`read_keyring_file`] would refuse;
+/// any I/O error. `path` is then unchanged and `<path>.tmp` removed.
 pub fn write_keyring_file(path: &Path, ring: &Keyring) -> io::Result<()> {
+    if ring.keys().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "keyring holds no key",
+        ));
+    }
     let entries: Zeroizing<Vec<String>> = Zeroizing::new(
         ring.keys()
             .iter()
@@ -399,10 +406,23 @@ pub fn write_keyring_file(path: &Path, ring: &Keyring) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(&json)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    let written = file
+        .write_all(&json)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename is durable only once the directory is synced.
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]

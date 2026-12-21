@@ -280,6 +280,25 @@ fn keyring_file_round_trips_and_is_owner_only() {
 
 // req: SEC-004
 #[test]
+fn keyring_file_write_failures_leave_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.keyring");
+    let tmp = dir.path().join("local.keyring.tmp");
+
+    // An empty ring is refused: read_keyring_file would refuse `[]` (gossip.md §8.5).
+    let err = write_keyring_file(&path, &Keyring::default()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!path.exists() && !tmp.exists());
+
+    // The rename fails onto a non-empty directory; the temporary file is removed.
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), "").unwrap();
+    assert!(write_keyring_file(&path, &ring(&[&random_key(16)])).is_err());
+    assert!(!tmp.exists(), "<path>.tmp is removed after a failed rename");
+}
+
+// req: SEC-004
+#[test]
 fn keyring_file_with_bad_base64_is_an_error_without_the_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("k");

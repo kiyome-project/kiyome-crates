@@ -8,8 +8,9 @@
 //! than the input holds.
 //!
 //! Decoding is lenient where that costs no safety (rulings M4b-Q18 to M4b-Q21): bytes after
-//! the body are ignored, a missing field is zero, a `Vsn` of any length is cut or padded to
-//! six bytes, and a nil byte field is empty.
+//! the body are ignored, a missing field is zero and a nil byte field is empty. An `alive` is
+//! held to what Consul checks (§8.8): a `Vsn` of at least six bytes (M4b-Q20) and an `Addr` of
+//! 4 or 16 (M4b-Q22).
 
 use kiyome_codec::Options;
 use serde::{Deserialize, Serialize};
@@ -58,10 +59,9 @@ impl Serialize for Vsn {
 
 impl<'de> Deserialize<'de> for Vsn {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // ruling: M4b-Q20 — any length decodes: bytes past six are ignored, missing ones are 0,
-        // so a short Vsn has protocol min 0 and `valid` drops it — interop risk: §10.6 applies
-        // its check only from 3 bytes, so a peer sending 1 or 2 bytes would be accepted there
-        // and dropped here; every observed member sends 6 (§8.1 obs).
+        // ruling: M4b-Q20 (revised, gossip.md §8.8) — bytes past six are ignored. A short
+        // `Vsn` drops an `alive` in `decode`; in a push/pull node entry it is padded with
+        // zeros here, which `valid` then drops when the memberlist min is missing.
         let bytes = raw::deserialize(d)?;
         let mut vsn = [0; 6];
         for (to, from) in vsn.iter_mut().zip(bytes) {
@@ -321,6 +321,12 @@ pub enum WireError {
     /// The body did not decode, or exceeded the decode budget.
     #[error("message body: {0}")]
     Decode(#[from] kiyome_codec::Error),
+    /// An `alive` whose `Vsn` has fewer than six bytes (gossip.md §8.8).
+    #[error("alive Vsn has {0} bytes, at least 6 are needed")]
+    ShortVsn(usize),
+    /// An `alive` whose `Addr` is not 4 or 16 bytes (gossip.md §8.8).
+    #[error("alive Addr has {0} bytes, not 4 or 16")]
+    AddrLength(usize),
 }
 
 /// Encodes `[type][msgpack body]`.
@@ -348,7 +354,8 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
 ///
 /// # Errors
 /// [`WireError::Empty`] for no bytes, [`WireError::UnknownType`] for a type that is not a
-/// [`Msg`], and [`WireError::Decode`] for a body that does not decode or exceeds the budget.
+/// [`Msg`], [`WireError::Decode`] for a body that does not decode or exceeds the budget, and
+/// [`WireError::ShortVsn`] or [`WireError::AddrLength`] for an `alive` that §8.8 drops.
 pub fn decode(buf: &[u8]) -> Result<Msg, WireError> {
     let (&kind, body) = buf.split_first().ok_or(WireError::Empty)?;
     Ok(match kind {
@@ -357,12 +364,33 @@ pub fn decode(buf: &[u8]) -> Result<Msg, WireError> {
         ACK_RESP => Msg::Ack(body_of(body)?),
         NACK_RESP => Msg::Nack(body_of(body)?),
         SUSPECT => Msg::Suspect(body_of(body)?),
-        ALIVE => Msg::Alive(body_of(body)?),
+        ALIVE => {
+            // ruling: M4b-Q20 (revised), M4b-Q22 — gossip.md §8.8: Consul ignores an alive
+            // whose Vsn is under six bytes or whose Addr is not 4 or 16 bytes, nil included.
+            let check: AliveLengths = body_of(body)?;
+            if check.vsn.len() < 6 {
+                return Err(WireError::ShortVsn(check.vsn.len()));
+            }
+            if !matches!(check.addr.len(), 4 | 16) {
+                return Err(WireError::AddrLength(check.addr.len()));
+            }
+            Msg::Alive(body_of(body)?)
+        }
         DEAD => Msg::Dead(body_of(body)?),
         USER => Msg::User(body.to_vec()),
         ERR => Msg::Err(body_of(body)?),
         other => return Err(WireError::UnknownType(other)),
     })
+}
+
+/// The raw `Addr` and `Vsn` of an `alive`, whose lengths [`Alive`] does not keep.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct AliveLengths {
+    #[serde(with = "raw")]
+    addr: Vec<u8>,
+    #[serde(with = "raw")]
+    vsn: Vec<u8>,
 }
 
 // ruling: M4b-Q19 — every body struct is `#[serde(default)]`: a missing field is zero, empty

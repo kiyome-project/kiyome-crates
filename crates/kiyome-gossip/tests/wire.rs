@@ -267,41 +267,24 @@ fn decode_is_lenient_where_it_costs_no_safety() {
     assert_eq!(decode(&bytes).unwrap(), Msg::Nack(wire::Nack { seq_no: 7 }));
 
     // ruling M4b-Q19: a missing field is zero.
-    let Msg::Alive(alive) = decode(&msg(wire::ALIVE, &[("Node", b"\xa1a")])).unwrap() else {
-        panic!("not alive")
+    let Msg::Dead(dead) = decode(&msg(wire::DEAD, &[("Node", b"\xa1a")])).unwrap() else {
+        panic!("not dead")
     };
-    assert_eq!(
-        (alive.node.as_str(), alive.incarnation, alive.port),
-        ("a", 0, 0)
-    );
-    assert!(alive.addr.is_empty() && alive.meta.is_empty());
-    assert!(!alive.vsn.valid()); // gossip.md §10.6: dropped by the alive handler
+    assert_eq!((dead.node.as_str(), dead.incarnation), ("a", 0));
+    assert_eq!(dead.from, "");
 
-    // ruling M4b-Q20: Vsn is cut or padded to six bytes (gossip.md §10.6).
-    let vsn = |raw: &[u8]| {
-        let mut value = vec![0xa0 | u8::try_from(raw.len()).unwrap()];
-        value.extend_from_slice(raw);
-        let Msg::Alive(a) = decode(&msg(wire::ALIVE, &[("Vsn", &value)])).unwrap() else {
-            panic!("not alive")
-        };
-        a.vsn
-    };
-    assert_eq!(vsn(&[1, 5, 2]), Vsn([1, 5, 2, 0, 0, 0]));
-    assert!(vsn(&[1, 5, 2]).valid());
-    assert_eq!(vsn(&[1, 5, 2, 2, 5, 4, 9, 9]), Vsn([1, 5, 2, 2, 5, 4]));
-    assert_eq!(vsn(&[]), Vsn::default());
-
-    // ruling M4b-Q21: nil byte fields are empty.
+    // ruling M4b-Q21: nil byte fields are empty (here `Meta`, which §8.8 saw accepted).
     let nil: &[u8] = &[0xc0];
+    let raw = |b: &[u8]| [&[0xa0 | u8::try_from(b.len()).unwrap()][..], b].concat();
+    let (addr, vsn) = (raw(&[10, 0, 0, 1]), raw(&[1, 5, 2, 2, 5, 4]));
     let Msg::Alive(alive) = decode(&msg(
         wire::ALIVE,
-        &[("Addr", nil), ("Meta", nil), ("Vsn", nil)],
+        &[("Addr", &addr), ("Meta", nil), ("Vsn", &vsn)],
     ))
     .unwrap() else {
         panic!("not alive")
     };
-    assert!(alive.addr.is_empty() && alive.meta.is_empty());
-    assert_eq!(alive.vsn, Vsn::default());
+    assert_eq!(alive.meta, b"");
     assert_eq!(
         decode(&msg(
             wire::ACK_RESP,
@@ -313,6 +296,44 @@ fn decode_is_lenient_where_it_costs_no_safety() {
             payload: vec![]
         })
     );
+}
+
+// req: WIRE-002
+#[test]
+fn alive_with_a_short_vsn_or_a_bad_addr_is_a_typed_error() {
+    let raw = |b: &[u8]| [&[0xa0 | u8::try_from(b.len()).unwrap()][..], b].concat();
+    let nil: &[u8] = &[0xc0];
+    let ip4 = raw(&[10, 0, 0, 1]);
+    let alive =
+        |addr: &[u8], vsn: &[u8]| decode(&msg(wire::ALIVE, &[("Addr", addr), ("Vsn", vsn)]));
+
+    // gossip.md §8.8, ruling M4b-Q20 (revised): a Vsn under six bytes drops the alive.
+    for short in [&[1u8, 5, 2, 2, 5][..], &[1, 5, 2], &[]] {
+        assert_eq!(
+            alive(&ip4, &raw(short)),
+            Err(WireError::ShortVsn(short.len()))
+        );
+    }
+    assert_eq!(alive(&ip4, nil), Err(WireError::ShortVsn(0)));
+    // A missing Vsn is empty (M4b-Q19), so it is short too.
+    assert_eq!(
+        decode(&msg(wire::ALIVE, &[("Addr", &ip4)])),
+        Err(WireError::ShortVsn(0))
+    );
+    // gossip.md §8.8: seven bytes are accepted; bytes past six are ignored.
+    let Msg::Alive(a) = alive(&ip4, &raw(&[1, 5, 2, 2, 5, 4, 9])).unwrap() else {
+        panic!("not alive")
+    };
+    assert_eq!(a.vsn, Vsn([1, 5, 2, 2, 5, 4]));
+
+    // gossip.md §8.8, ruling M4b-Q22: Addr is 4 or 16 bytes; nil (empty) and 5 drop it.
+    let vsn = raw(&[1, 5, 2, 2, 5, 4]);
+    assert_eq!(alive(nil, &vsn), Err(WireError::AddrLength(0)));
+    assert_eq!(
+        alive(&raw(&[1, 2, 3, 4, 5]), &vsn),
+        Err(WireError::AddrLength(5))
+    );
+    assert!(alive(&raw(&[0; 16]), &vsn).is_ok());
 }
 
 /// A virtual memory figure of this process from `/proc/self/status` (Linux), in kB.
