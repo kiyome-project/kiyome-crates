@@ -10,13 +10,17 @@
 pub mod clock;
 pub mod ids;
 pub mod rng;
+#[cfg(feature = "tokio")]
 pub mod supervisor;
 
 use std::sync::Arc;
 
-pub use clock::{Clock, Sleep, SystemClock};
+#[cfg(feature = "tokio")]
+pub use clock::SystemClock;
+pub use clock::{Clock, Sleep};
 pub use ids::{IdGen, RandomIdGen};
 pub use rng::{Rng, SystemRng, Xoshiro256PlusPlus};
+#[cfg(feature = "tokio")]
 pub use supervisor::{ShutdownError, Supervisor};
 
 /// The injected environment handed to every subsystem.
@@ -34,6 +38,7 @@ impl Env {
         Self { clock, rng, ids }
     }
 
+    #[cfg(feature = "tokio")]
     /// The production environment: wall clock, OS-seeded RNG and random UUIDs.
     ///
     /// # Errors
@@ -69,6 +74,7 @@ impl Env {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn system_env_works() {
         let env = Env::system().unwrap();
