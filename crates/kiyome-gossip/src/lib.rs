@@ -63,10 +63,12 @@
 //!   accepted, and the Serf queues are pruned to `max(2 x members,
 //!   SerfLimits::queue_min_depth)` only every queue check interval, so between checks a flood
 //!   grows the intent queue by what it gets accepted, up to `SerfLimits::intent_size` (1024)
-//!   bytes per intent (ruling M4b-Q101). A received time that is `u64::MAX` or more than 2^32
-//!   ahead of the member clock is dropped (ruling M4b-Q102), so a forged time cannot wrap the
-//!   clock (M4b-Q12); repeated forgeries can still advance it by up to 2^32 each, which only
-//!   makes later legitimate intents look old until the forger stops. A forged leave naming
+//!   bytes per intent (ruling M4b-Q101). A received time above `u64::MAX - 2^32`, or more than
+//!   2^32 ahead of the member clock, is dropped (ruling M4b-Q102), so a single forged time
+//!   cannot wrap the clock (M4b-Q12). Repeated forgeries can still advance it by up to 2^32
+//!   each, and about 2^32 of them would reach the top, where every received intent is
+//!   dropped; until the forger stops, a forged status time also makes later legitimate
+//!   intents look old. A forged leave naming
 //!   the local node is refuted while it has not begun to leave, and never prunes it (ruling
 //!   M4b-Q103). Gossip encryption with `verify_incoming` is the defence.
 
