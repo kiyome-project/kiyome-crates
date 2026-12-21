@@ -128,8 +128,8 @@ pub enum OpenError {
     /// Not encryption version 0 or 1 (gossip.md §8.5).
     #[error("unsupported encryption version {0}")]
     UnknownVersion(u8),
-    /// No key of the keyring opened it, or the keyring is empty.
-    #[error("no installed key could decrypt the message")]
+    /// No key of the keyring opened it, or the keyring is empty. The text is gossip.md §8.5's.
+    #[error("no installed keys could decrypt the message")]
     NoKeyOpened,
     /// Version 0 without valid PKCS#7 padding (gossip.md §8.5).
     #[error("bad PKCS#7 padding")]
@@ -383,7 +383,8 @@ pub fn read_keyring_file(path: &Path) -> Result<Keyring, KeyringFileError> {
 ///
 /// # Errors
 /// [`io::ErrorKind::InvalidInput`] for an empty ring, which [`read_keyring_file`] would refuse;
-/// any I/O error. `path` is then unchanged and `<path>.tmp` removed.
+/// any I/O error. Before the rename, `path` is then unchanged and `<path>.tmp` removed; when
+/// only the final directory sync fails, `path` is already replaced but may not be durable.
 pub fn write_keyring_file(path: &Path, ring: &Keyring) -> io::Result<()> {
     if ring.keys().is_empty() {
         return Err(io::Error::new(
@@ -400,16 +401,22 @@ pub fn write_keyring_file(path: &Path, ring: &Keyring) -> io::Result<()> {
     let json = Zeroizing::new(serde_json::to_vec_pretty(&*entries).map_err(io::Error::other)?);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    // A stale temporary file may have another mode, and `mode` applies only on creation.
-    match std::fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let create = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+    };
+    // A stale temporary file from a crash is removed once: `mode` applies only on creation, so
+    // reusing it could keep another mode.
+    let mut file = match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp)?;
+            create()?
+        }
+        other => other?,
+    };
     let written = file
         .write_all(&json)
         .and_then(|()| file.sync_all())

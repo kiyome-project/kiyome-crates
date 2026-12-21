@@ -199,6 +199,8 @@ impl Framing {
                     msg = &opened;
                 }
                 Err(_) if !self.verify_incoming => {}
+                // ruling: bytes too short to be sealed or with a version byte other than 0 or 1
+                // are `Plaintext`, a failed open is `Decrypt`; §8.2 step 2 drops both alike.
                 Err(OpenError::TooShort | OpenError::UnknownVersion(_)) => {
                     return Err(Drop::Plaintext);
                 }
@@ -453,6 +455,9 @@ fn split_compound(msg: &[u8]) -> Result<Vec<&[u8]>, Drop> {
 /// callers pack parts to the UDP budget (§11.2).
 #[must_use]
 pub fn compound(parts: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    // ruling: a part over 65 535 bytes is left out, as the u16 length of §8.2 cannot frame it.
+    // shortcut: it is dropped without an error, since the signature has none; return a Result
+    // if a caller ever builds parts that are not bounded by the UDP budget.
     let framed: Vec<(u16, &[u8])> = parts
         .iter()
         .filter_map(|p| Some((u16::try_from(p.len()).ok()?, p.as_slice())))

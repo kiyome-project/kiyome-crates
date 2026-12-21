@@ -46,6 +46,32 @@ fn udp_request(case: &str) -> Vec<u8> {
     unhex(&line[prefix.len()..])
 }
 
+/// The `SeqNo`s of the `<case> resp` lines of `udp-frames.txt`: each summary ends with the ack's
+/// `SeqNo` key and its value.
+fn ack_seq_nos(case: &str) -> Vec<u32> {
+    let path = format!(
+        "{}/tests/data/consul-2.1.1/udp-frames.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let prefix = format!("{case} resp ");
+    let key = "a55365714e6f"; // fixstr 5, "SeqNo"
+    text.lines()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .map(|l| {
+            let tail = l.split_whitespace().last().unwrap();
+            let value = unhex(&tail[tail.rfind(key).unwrap() + key.len()..]);
+            // msgpack positive fixint, uint8 or uint16.
+            match value[..] {
+                [v] if v < 0x80 => u32::from(v),
+                [0xcc, v] => u32::from(v),
+                [0xcd, a, b] => u32::from(u16::from_be_bytes([a, b])),
+                _ => panic!("SeqNo {value:?}"),
+            }
+        })
+        .collect()
+}
+
 fn key(len: usize) -> SecretKey {
     let mut bytes = vec![0u8; len];
     getrandom::fill(&mut bytes).unwrap();
@@ -122,16 +148,18 @@ fn read_reply(f: &Framing, bytes: &[u8]) -> Result<Vec<u8>, StreamError> {
 #[test]
 fn opens_each_captured_framing_case() {
     // gossip.md §8.2 (obs): the udp-frames.txt requests and the SeqNos their acks carried.
-    for (case, seqs) in [
-        ("bare", &[1][..]),
-        ("crc_ok", &[2]),
-        ("compound2", &[4, 5]),
-        ("compressed", &[6]),
-        ("compound_in_crc_compressed", &[7, 8]),
+    for (case, replies) in [
+        ("bare", 1),
+        ("crc_ok", 1),
+        ("compound2", 2),
+        ("compressed", 1),
+        ("compound_in_crc_compressed", 2),
     ] {
         let leaves = plain().open_packet(&udp_request(case)).unwrap();
         let got: Vec<u32> = leaves.iter().map(|l| seq_no(l)).collect();
-        assert_eq!(got, seqs, "{case}");
+        let acked = ack_seq_nos(case);
+        assert_eq!(acked.len(), replies, "{case}");
+        assert_eq!(got, acked, "{case}");
     }
     assert_eq!(
         plain().open_packet(&udp_request("crc_bad")),
@@ -597,4 +625,27 @@ fn plaintext_stream_messages_are_read_to_their_end() {
         read(&plain(), &ping(1, "abc")[..5]),
         Err(StreamError::Closed)
     ));
+}
+
+proptest! {
+    // req: ARC-6
+    #[test]
+    fn arbitrary_input_never_panics(
+        bytes in proptest::collection::vec(any::<u8>(), 0..2048),
+        label in any::<bool>(),
+        keyed in any::<bool>(),
+        verify in any::<bool>(),
+    ) {
+        // Every call returns, with a value or a typed error, for any bytes.
+        let k = key(32);
+        let f = framing(label.then_some(&b"lbl"[..]), keyed.then_some(&k), verify, true);
+        let _ = lzw_decompress(&bytes, 65_536);
+        let _ = f.open_packet(&bytes);
+        let _ = read(&f, &bytes);
+        let _ = read_reply(&f, &bytes);
+        // The same bytes behind a matching label header, so they reach the later steps.
+        let labelled = [&[244, 3][..], b"lbl", &bytes].concat();
+        let _ = f.open_packet(&labelled);
+        let _ = read(&f, &labelled);
+    }
 }
