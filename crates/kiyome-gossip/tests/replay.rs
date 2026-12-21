@@ -576,25 +576,55 @@ fn label_cases_match_the_unlabelled_consul_agent() {
 
 // ---- Fuzzing (ARC-6) ----
 
-/// Every framing configuration: label or not, key or not, each verification flag.
+/// Every framing configuration: label or not, key or not, each verification flag, compression
+/// or not.
 static FRAMINGS: LazyLock<Vec<Framing>> = LazyLock::new(|| {
     let mut out = Vec::new();
     for label in [None, Some(Label::new("x").unwrap())] {
         for key in [false, true] {
             for verify_incoming in [false, true] {
                 for verify_outgoing in [false, true] {
-                    let base = if key { keyed(verify_incoming) } else { plain() };
-                    out.push(Framing {
-                        label: label.clone(),
-                        verify_incoming,
-                        verify_outgoing,
-                        ..base
-                    });
+                    for compression in [false, true] {
+                        let base = if key { keyed(verify_incoming) } else { plain() };
+                        out.push(Framing {
+                            label: label.clone(),
+                            verify_incoming,
+                            verify_outgoing,
+                            compression,
+                            ..base
+                        });
+                    }
                 }
             }
         }
     }
     out
+});
+
+/// An alive and an indirectPing whose `Node` is longer than one datagram (ruling M4b-Q62): a
+/// compressed datagram carries them, and the relay ping and the probe of that member would not
+/// fit the budget.
+static LONG_NODE: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    let node = "x".repeat(2000);
+    let alive = Msg::Alive(Alive {
+        incarnation: 1,
+        node: node.clone(),
+        addr: ip([10, 89, 246, 30]),
+        port: PORT,
+        meta: Vec::new(),
+        vsn: VSN,
+    });
+    let relay = Msg::IndirectPing(IndirectPing {
+        seq_no: 1,
+        target: ip([10, 89, 246, 30]),
+        port: PORT,
+        node,
+        nack: true,
+        source_addr: Some(ip([10, 89, 246, 10])),
+        source_port: Some(PORT),
+        source_node: Some("req".into()),
+    });
+    vec![encode(&alive), encode(&relay)]
 });
 
 fn distinct(seeds: impl Iterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
@@ -647,7 +677,8 @@ static DATAGRAMS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
                     "encrypted-ping-ack.plain.hex",
                 ]
                 .map(fixture),
-            ),
+            )
+            .chain(LONG_NODE.iter().cloned()),
     )
 });
 
@@ -731,6 +762,19 @@ async fn read_all(f: &Framing, bytes: &[u8]) {
     }
 }
 
+// req: ARC-6
+#[test]
+fn a_long_node_sends_nothing_over_the_budget() {
+    // ruling M4b-Q62, under every framing: compression lets the seed arrive in one datagram
+    // and, without the checks, would hide an oversized reply from the budget.
+    for f in FRAMINGS.iter() {
+        for bytes in LONG_NODE.iter() {
+            feed(f, bytes);
+            feed(f, &f.seal_packet(bytes).unwrap());
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -759,5 +803,40 @@ proptest! {
                 }
             }
         });
+    }
+}
+
+// req: ARC-6
+#[test]
+fn readme_lists_the_sha256_of_every_copied_file() {
+    // The README names the unsu source of each file by path and sha256, so it cannot drift
+    // from the files here.
+    let dir = format!("{}/tests/data/consul-2.1.1", env!("CARGO_MANIFEST_DIR"));
+    let listed: Vec<(String, String)> = data("README.md")
+        .lines()
+        .filter_map(|l| {
+            let (hash, file) = l.split_once("  ")?;
+            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (hash.to_owned(), file.to_owned()))
+        })
+        .collect();
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f != "README.md")
+        .collect();
+    files.sort();
+    let mut names: Vec<String> = listed.iter().map(|(_, f)| f.clone()).collect();
+    names.sort();
+    assert_eq!(names, files);
+    for (hash, file) in listed {
+        let bytes = std::fs::read(format!("{dir}/{file}")).unwrap();
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        let hex = sum.as_ref().iter().fold(String::new(), |mut h, b| {
+            use std::fmt::Write;
+            write!(h, "{b:02x}").unwrap();
+            h
+        });
+        assert_eq!(hex, hash, "{file}");
     }
 }

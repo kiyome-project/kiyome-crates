@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kiyome_gossip::Limits;
-use kiyome_gossip::frame::Label;
 use kiyome_gossip::frame::compound;
+use kiyome_gossip::frame::{Framing, Label};
 use kiyome_gossip::keyring::{Keyring, SecretKey};
 use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, Transmit};
 use kiyome_gossip::members::MemberState;
@@ -1117,4 +1117,170 @@ fn core_new_validates_a_mutated_config() {
     cfg.meta = vec![0; 513];
     let err = Core::new(cfg, Arc::new(ConstRng), Duration::ZERO).unwrap_err();
     assert_eq!(err, ConfigError::MetaTooLong { len: 513, max: 512 });
+}
+
+/// Every datagram the pool sent, by size.
+fn packet_sizes(p: &Pool) -> Vec<usize> {
+    p.log
+        .iter()
+        .filter_map(|s| match &s.t {
+            Transmit::Packet { bytes, .. } => Some(bytes.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+// req: WIRE-002, ARC-6
+#[test]
+fn a_datagram_over_the_budget_is_not_sent() {
+    // ruling M4b-Q62: a sealed datagram over the 1400-byte budget (§8.7, §11.2) is dropped. A
+    // local name this long makes every ping (its SourceNode) too large; without compression
+    // nothing shrinks it.
+    let f = kiyome_gossip::frame::Framing {
+        compression: false,
+        ..plain()
+    };
+    let mut p = Pool::with(1, 31, &f, |c| c.name = "n".repeat(1500));
+    p.introduce(0, "t", addr(5), VSN, true);
+    p.run_for(3 * S);
+    let sizes = packet_sizes(&p);
+    assert!(sizes.iter().all(|n| *n <= 1400), "{sizes:?}");
+    assert!(pings(&p, 0).is_empty(), "the oversized pings are dropped");
+}
+
+// req: WIRE-002, ARC-6
+#[test]
+fn an_alive_or_relay_that_cannot_fit_one_datagram_is_ignored() {
+    // ruling M4b-Q62: an alive whose encoded body does not fit one datagram is ignored, and an
+    // indirectPing whose relay ping would not fit is dropped. Compression lets both arrive in
+    // one datagram, so without these checks a long Node turns a small datagram into large
+    // pings and gossip.
+    let alive = |name: &str| alive_msg(name, addr(5), VSN, b"");
+    // The longest name whose alive fits the budget (no label, no key: no overhead).
+    let fits = (1..1400)
+        .map(|n| "a".repeat(n))
+        .take_while(|n| encode(&alive(n)).len() <= 1400)
+        .last()
+        .unwrap();
+    let long = format!("{fits}a");
+    let mut p = Pool::new(1, 32);
+    p.send(0, addr(5), &alive(&long));
+    p.send(0, addr(6), &alive(&fits));
+    p.run_for(S);
+    assert_eq!(p.state(0, &long), None);
+    assert_eq!(p.state(0, &fits), Some(MemberState::Alive));
+
+    let mut p = Pool::new(1, 33);
+    p.send(
+        0,
+        addr(8),
+        &Msg::IndirectPing(IndirectPing {
+            seq_no: 1,
+            target: ip_bytes(addr(5)),
+            port: addr(5).port(),
+            node: "t".repeat(1400),
+            nack: true,
+            source_addr: Some(ip_bytes(addr(9))),
+            source_port: Some(addr(9).port()),
+            source_node: Some("req".into()),
+        }),
+    );
+    p.run_for(2 * S);
+    let to: Vec<SocketAddr> = p.packets().into_iter().map(|(_, _, to, _)| to).collect();
+    assert!(!to.contains(&addr(5)), "no relay ping");
+    assert!(!to.contains(&addr(9)), "no relay, so no nack");
+}
+
+// req: WIRE-002
+#[test]
+fn only_a_direct_ack_within_the_probe_timeout_reports_an_rtt() {
+    // ruling M4b-Q70: an ack after the probe timeout (here, while the indirect stage runs) is
+    // no direct RTT sample, so `notify_ping_complete` is not called (§15.3).
+    let mut p = Pool::new(1, 34);
+    p.introduce(0, "t", addr(5), VSN, false);
+    step_until(&mut p, 5 * S, |p| !pings(p, 0).is_empty());
+    let (sent, _, ping) = pings(&p, 0)[0].clone();
+    p.run_until(sent + 600 * MS); // past the 500 ms probe timeout, before the 1 s deadline
+    let late = Msg::Ack(Ack {
+        seq_no: ping.seq_no,
+        payload: b"coord".to_vec(),
+    });
+    p.send(0, addr(5), &late);
+    assert!(p.nodes[0].d.pings.lock().unwrap().is_empty());
+}
+
+// req: WIRE-002
+#[test]
+fn an_ipv4_mapped_source_is_the_ipv4_address() {
+    // A dual-stack socket reports an IPv4 peer as IPv4-mapped IPv6; the core canonicalises the
+    // source as it does every stored address (ruling M4b-Q47), so the reply goes to the IPv4
+    // address and, as SourceAddr names the source itself, with its piggyback (ruling M4b-Q36).
+    let v4 = addr(9);
+    let IpAddr::V4(ip) = v4.ip() else {
+        unreachable!()
+    };
+    let mapped = SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), v4.port());
+    for source in [None, Some(ip_bytes(v4))] {
+        let mut p = Pool::new(1, 35);
+        let ping = Msg::Ping(Ping {
+            seq_no: 3,
+            node: "n0".into(),
+            source_port: source.as_ref().map(|_| v4.port()),
+            source_addr: source,
+            source_node: Some("x".into()),
+        });
+        p.send(0, mapped, &ping);
+        p.flush();
+        let sent = p.packets();
+        let (_, _, to, ms) = &sent[0];
+        assert_eq!(*to, v4);
+        assert!(
+            ms.iter().any(|m| matches!(m, Msg::Alive(_))),
+            "piggybacked: {ms:?}"
+        );
+    }
+}
+
+// req: WIRE-002
+#[test]
+fn config_refuses_limits_that_stop_the_node() {
+    // A zero reply cap, hand-off queue, nesting or TCP timeout would refuse every ping, every
+    // gossip message, every datagram or every stream; a receive buffer below the send budget
+    // would drop the node's own largest datagrams.
+    let check = |f: Framing, t: kiyome_gossip::memberlist::Timings| {
+        MemberlistConfig::new("a".into(), addr(1), t, f, VSN, Vec::new()).map(|_| ())
+    };
+    let limit = |set: fn(&mut Limits)| {
+        let mut f = plain();
+        set(&mut f.limits);
+        check(f, test_lan())
+    };
+    assert_eq!(
+        limit(|l| l.max_replies_per_packet = 0),
+        Err(ConfigError::ZeroLimit("max_replies_per_packet"))
+    );
+    assert_eq!(
+        limit(|l| l.max_nesting = 0),
+        Err(ConfigError::ZeroLimit("max_nesting"))
+    );
+    assert_eq!(
+        limit(|l| l.udp_receive_buffer = 1399),
+        Err(ConfigError::ReceiveBufferBelowBudget {
+            buffer: 1399,
+            budget: 1400
+        })
+    );
+    assert_eq!(limit(|l| l.udp_receive_buffer = 1400), Ok(()));
+    let mut t = test_lan();
+    t.handoff_queue_depth = 0;
+    assert_eq!(
+        check(plain(), t),
+        Err(ConfigError::ZeroLimit("handoff_queue_depth"))
+    );
+    let mut t = test_lan();
+    t.tcp_timeout = Duration::ZERO;
+    assert_eq!(
+        check(plain(), t),
+        Err(ConfigError::ZeroLimit("tcp_timeout"))
+    );
 }

@@ -76,7 +76,7 @@ pub struct MembersConfig {
     pub probe_interval: Duration,
     /// Dead node reclaim time.
     pub dead_node_reclaim: Duration,
-    /// Largest local `Meta` in bytes ([`crate::Limits::meta`], gossip.md §8.7).
+    /// Largest `Meta` in bytes, local or remote ([`crate::Limits::meta`], gossip.md §8.7).
     pub max_meta: usize,
 }
 
@@ -184,6 +184,11 @@ impl Members {
             return Effects::default();
         }
         if !m.vsn.valid() {
+            return Effects::default();
+        }
+        // ruling: M4b-Q63 — a Meta over the limit (§8.7) is ignored; compliant senders stay
+        // within it.
+        if m.meta.len() > self.cfg.max_meta {
             return Effects::default();
         }
         let Some(addr) = self.addr_of(&m.addr, m.port) else {

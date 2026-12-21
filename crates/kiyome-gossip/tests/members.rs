@@ -766,3 +766,26 @@ fn mapped_local_address_is_canonical() {
     assert_eq!(fx.conflict, None);
     assert_eq!(m.local().incarnation, 2);
 }
+
+// req: WIRE-002, ARC-6
+#[test]
+fn remote_meta_over_the_limit_is_ignored() {
+    // ruling M4b-Q63: an alive (or push/pull entry, which arrives here as one) whose Meta is
+    // over `Limits::meta` (512, §8.7) is ignored; compliant senders stay within it.
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    let now = clock.monotonic();
+    assert_eq!(
+        m.on_alive(&alive("a", 1, 2, &[b'm'; 513]), now, false),
+        ignored()
+    );
+    assert!(m.get("a").is_none());
+    m.on_alive(&alive("a", 1, 2, &[b'm'; 512]), now, false);
+    assert_eq!(m.get("a").unwrap().meta.len(), 512);
+    // An update over the limit leaves the known member as it was.
+    assert_eq!(
+        m.on_alive(&alive("a", 2, 2, &[b'n'; 513]), now, false),
+        ignored()
+    );
+    assert_eq!(m.get("a").unwrap().incarnation, 1);
+}

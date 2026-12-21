@@ -23,7 +23,7 @@ use crate::members::{
     ip_from,
 };
 use crate::queue::{BroadcastId, BroadcastQueue};
-use crate::wire::{self, Ack, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
+use crate::wire::{self, Ack, Alive, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
 
 /// Per-message cost when packing: the 2-byte compound part length (gossip.md §11.2).
 const OVERHEAD: usize = 2;
@@ -191,6 +191,9 @@ impl Core {
     /// dropped; a part that does not decode is ignored.
     pub fn handle_packet(&mut self, d: &dyn Delegate, from: SocketAddr, buf: &[u8], now: Duration) {
         self.now = now;
+        // ruling: M4b-Q47 — canonical, as the stored addresses and `SourceAddr` are, so a reply
+        // to the source itself is recognised as one.
+        let from = canonical(from);
         self.deliver_events(d);
         let Ok(parts) = self.cfg.framing.open_packet(buf) else {
             return;
@@ -217,6 +220,8 @@ impl Core {
                 Msg::IndirectPing(p) => self.on_indirect_ping(from, p, now),
                 Msg::Ack(a) => self.on_ack(d, &a, now),
                 Msg::Nack(n) => self.on_nack(&n),
+                // ruling: M4b-Q62 — an alive that cannot fit one datagram could not be gossiped.
+                Msg::Alive(ref a) if !self.alive_fits(a) => {}
                 Msg::Alive(_) => hand_off(&mut self.high, depth, msg),
                 Msg::Suspect(_) | Msg::Dead(_) | Msg::User(_) => {
                     hand_off(&mut self.low, depth, msg);
@@ -386,8 +391,7 @@ impl Core {
         };
         let mut bytes = encode(&Msg::Ack(ack.clone()));
         // ruling: M4b-Q48 — a payload that would push the ack over the budget is dropped.
-        let framing = &self.cfg.framing;
-        if bytes.len().saturating_add(framing.packet_overhead()) > framing.limits.udp_budget {
+        if !self.fits(&bytes) {
             ack.payload.clear();
             bytes = encode(&Msg::Ack(ack));
         }
@@ -432,9 +436,13 @@ impl Core {
             p.port
         };
         let seq = self.next_seq();
-        let ping = self.ping(seq, p.node);
+        let ping = encode(&self.ping(seq, p.node));
+        // ruling: M4b-Q62 — a relay ping that cannot fit one datagram is not relayed at all.
+        if !self.fits(&ping) {
+            return;
+        }
         // ruling: M4b-Q36 — the ping to a requested Target goes bare.
-        self.push_packet(SocketAddr::new(ip, port), &encode(&ping));
+        self.push_packet(SocketAddr::new(ip, port), &ping);
         let reply_to = self.reply_to(p.source_addr.as_deref(), p.source_port, from);
         self.relays.push(Relay {
             seq,
@@ -460,7 +468,9 @@ impl Core {
             return;
         };
         self.awareness.apply(-1); // gossip.md §10.4: completed by an ack
-        if !a.payload.is_empty()
+        // ruling: M4b-Q70 — only a direct ack within the probe timeout is an RTT sample.
+        if p.direct_until.is_some_and(|t| now <= t)
+            && !a.payload.is_empty()
             && let Some(m) = self.members.get(&p.target)
         {
             d.notify_ping_complete(m, now.saturating_sub(p.sent), &a.payload);
@@ -827,9 +837,25 @@ impl Core {
 
     fn push_packet(&mut self, to: SocketAddr, msg: &[u8]) {
         // A seal failure (encryption) drops the datagram, as a lost packet would be.
-        if let Ok(bytes) = self.cfg.framing.seal_packet(msg) {
+        // ruling: M4b-Q62 — so does a sealed datagram over the budget, as from a local name
+        // too long for a ping.
+        if let Ok(bytes) = self.cfg.framing.seal_packet(msg)
+            && bytes.len() <= self.cfg.framing.limits.udp_budget
+        {
             self.out.push_back(Transmit::Packet { to, bytes });
         }
+    }
+
+    /// Whether `msg` fits one datagram alone: within the budget with the label and encryption
+    /// cost (gossip.md §11.2).
+    fn fits(&self, msg: &[u8]) -> bool {
+        let f = &self.cfg.framing;
+        msg.len().saturating_add(f.packet_overhead()) <= f.limits.udp_budget
+    }
+
+    /// ruling: M4b-Q62 — whether `a` could be gossiped: its encoded body fits one datagram.
+    pub(super) fn alive_fits(&self, a: &Alive) -> bool {
+        self.fits(&encode(&Msg::Alive(a.clone())))
     }
 }
 
