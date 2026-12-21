@@ -703,7 +703,8 @@ fn cli_type<'a>(samples: &'a Samples, key: &str) -> Option<&'a String> {
 }
 
 /// Checks the JSON response bodies of a CLI recording, mapped by
-/// `"<METHOD> <path>"` in `[cli]`; a 200 body that is not JSON goes to `bad`.
+/// `"<METHOD> <path>"` in `[cli]`; an empty 200 body is skipped, a non-empty one that is not
+/// JSON goes to `bad`.
 ///
 fn check_cli(
     file: &str,
@@ -735,7 +736,12 @@ fn check_cli(
                 continue;
             }
             let key = format!("{} {}", text(exchange, "/method"), text(exchange, "/path"));
-            let body = match serde_json::from_str::<serde_json::Value>(&text(exchange, "/body")) {
+            let raw = text(exchange, "/body");
+            // An empty 200 body (e.g. a successful DELETE) has nothing to type-check.
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let body = match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(body) => body,
                 Err(e) => {
                     bad.push(format!(
@@ -1260,6 +1266,15 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
         )
         .unwrap();
         ok.validate().unwrap();
+    }
+
+    #[test]
+    fn empty_cli_body_is_skipped() {
+        // req: WIRE-007
+        for body in ["", "  \n"] {
+            let (_, bad, _) = cli_run("[cli]\n", &["/v1/operator/raft/peer"], body);
+            assert!(bad.is_empty(), "{body:?}: {bad:?}");
+        }
     }
 
     #[test]
