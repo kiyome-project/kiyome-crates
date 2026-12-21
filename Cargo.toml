@@ -20,6 +20,7 @@ kiyome-gotypes = { path = "crates/kiyome-gotypes" }
 kiyome-bexpr = { path = "crates/kiyome-bexpr" }
 kiyome-xtask = { path = "crates/kiyome-xtask" }
 kiyome-state = { path = "crates/kiyome-state" }
+kiyome-snapshot = { path = "crates/kiyome-snapshot" }
 
 # runtime
 anyhow = "1.0.104"
