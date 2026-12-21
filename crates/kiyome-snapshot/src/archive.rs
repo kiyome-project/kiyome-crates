@@ -170,6 +170,14 @@ pub enum ArchiveError {
     /// `meta.json` has a format version other than [`META_VERSION`].
     #[error("snapshot meta.json version {0} is not supported")]
     Version(u32),
+    /// A member is larger than its [`Limits`] entry.
+    #[error("snapshot {member} is larger than the limit of {limit} bytes")]
+    TooLarge {
+        /// The member.
+        member: &'static str,
+        /// The limit it exceeded.
+        limit: u64,
+    },
     /// `Size` in `meta.json` is not the length of `state.bin`.
     #[error("snapshot meta.json size {meta} but state.bin has {actual} bytes")]
     Size {
@@ -207,9 +215,9 @@ fn set_checksum(header: &mut tar::Header) {
     }
 }
 
-/// Writes a snapshot archive of `state` to `out` and returns `out`.
+/// Writes a snapshot archive of `state_bin` to `out` and returns `out`.
 ///
-/// `meta.size` is replaced by the length of `state`. `mtime` (unix seconds)
+/// `meta.size` is replaced by the length of `state_bin`. `mtime` (unix seconds)
 /// is the modification time of the tar entries.
 ///
 /// # Errors
@@ -218,11 +226,11 @@ fn set_checksum(header: &mut tar::Header) {
 pub fn write_archive<W: Write>(
     out: W,
     meta: &SnapshotMeta,
-    state: &[u8],
+    state_bin: &[u8],
     mtime: u64,
 ) -> Result<W, ArchiveError> {
     let meta = SnapshotMeta {
-        size: len(state),
+        size: len(state_bin),
         ..meta.clone()
     };
     let mut meta_json = serde_json::to_vec(&meta)?;
@@ -230,14 +238,14 @@ pub fn write_archive<W: Write>(
     let sums = format!(
         "{}  {META}\n{}  {STATE}\n",
         sha256_hex(&meta_json),
-        sha256_hex(state)
+        sha256_hex(state_bin)
     );
 
     let gz = flate2::GzBuilder::new().write(out, Compression::default());
     let mut tar = tar::Builder::new(gz);
     for (name, data) in [
         (META, meta_json.as_slice()),
-        (STATE, state),
+        (STATE, state_bin),
         (SUMS, sums.as_bytes()),
     ] {
         let mut header = tar::Header::new_ustar();
@@ -256,12 +264,49 @@ pub fn write_archive<W: Write>(
     Ok(tar.into_inner()?.finish()?)
 }
 
-/// Reads and verifies a snapshot archive.
+/// Size limits for [`read_archive_with_limits`]. Restoring a snapshot is a
+/// trust boundary, so a member larger than its limit is refused unread.
+///
+/// A product passes its own limits when it knows better than
+/// [`Limits::DEFAULT`] (for example, the free memory of the server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest `state.bin`, in bytes.
+    pub state_bin: u64,
+    /// Largest `meta.json` or `SHA256SUMS`, in bytes.
+    pub small_member: u64,
+}
+
+impl Limits {
+    /// 4 GiB for `state.bin`, 1 MiB for each of the other two members.
+    pub const DEFAULT: Self = Self {
+        state_bin: 4 << 30,
+        small_member: 1 << 20,
+    };
+}
+
+/// Reads and verifies a snapshot archive with [`Limits::DEFAULT`].
+///
+/// # Errors
+/// See [`read_archive_with_limits`].
+pub fn read_archive<R: Read>(input: R) -> Result<Archive, ArchiveError> {
+    read_archive_with_limits(input, Limits::DEFAULT)
+}
+
+/// Reads and verifies a snapshot archive, refusing members over `limits`.
+///
+/// A member is refused when its tar header size exceeds the limit, before
+/// any of it is read. The body is also read through `take(limit + 1)`, so a
+/// header that understates it cannot make the reader allocate more. The
+/// first entry that is not one of the three members fails the read unread.
 ///
 /// # Errors
 /// An [`ArchiveError`] for input that is not gzip/tar, misses or duplicates
 /// a file, has extra files, fails a checksum, or has invalid metadata.
-pub fn read_archive<R: Read>(input: R) -> Result<Archive, ArchiveError> {
+pub fn read_archive_with_limits<R: Read>(
+    input: R,
+    limits: Limits,
+) -> Result<Archive, ArchiveError> {
     let mut files: [Option<Vec<u8>>; 3] = [None, None, None];
     let gzip_failed = Rc::new(Cell::new(false));
     let mut tar = tar::Archive::new(Watched {
@@ -290,8 +335,26 @@ pub fn read_archive<R: Read>(input: R) -> Result<Archive, ArchiveError> {
         if slot.is_some() {
             return Err(ArchiveError::Duplicate(name));
         }
+        let limit = if name == STATE {
+            limits.state_bin
+        } else {
+            limits.small_member
+        };
+        let too_large = || ArchiveError::TooLarge {
+            member: name,
+            limit,
+        };
+        if entry.size() > limit {
+            return Err(too_large());
+        }
         let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(fail)?;
+        (&mut entry)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(fail)?;
+        if len(&data) > limit {
+            return Err(too_large());
+        }
         *slot = Some(data);
     }
     if entries == 0 {

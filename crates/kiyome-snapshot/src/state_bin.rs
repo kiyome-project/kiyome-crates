@@ -78,7 +78,8 @@ pub struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
-    /// Records of `bytes` starting at offset `start` (after the header).
+    /// Records of `bytes` starting at offset `start` (after the header). A
+    /// `start` past the end yields an empty iterator.
     #[must_use]
     pub fn new(bytes: &'a [u8], start: usize) -> Self {
         Self { bytes, pos: start }
@@ -94,15 +95,22 @@ impl<'a> Iterator for Records<'a> {
         // The value is skipped as an unspecified msgpack value, so any shape splits.
         match from_slice_partial::<serde::de::IgnoredAny>(value) {
             Ok((_, used)) => {
-                let raw = value.get(..used)?;
+                let Some(raw) = value.get(..used) else {
+                    return Some(Err(self.fail(CodecError::Truncated)));
+                };
                 self.pos += 1 + used;
                 Some(Ok(Record { kind, raw }))
             }
-            Err(source) => {
-                let offset = self.pos;
-                self.pos = self.bytes.len();
-                Some(Err(StateBinError::Record { offset, source }))
-            }
+            Err(source) => Some(Err(self.fail(source))),
         }
+    }
+}
+
+impl Records<'_> {
+    /// The error for the record at the current offset; ends the iteration.
+    fn fail(&mut self, source: CodecError) -> StateBinError {
+        let offset = self.pos;
+        self.pos = self.bytes.len();
+        StateBinError::Record { offset, source }
     }
 }
