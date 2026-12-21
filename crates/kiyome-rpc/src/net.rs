@@ -14,7 +14,11 @@ pub trait Net: Clone + Send + Sync + 'static {
     /// The bound listener.
     type Listener: Send + Sync + 'static;
 
-    /// Accepts the next connection on `l`.
+    /// Accepts the next connection on `l`. Return `Err` only when the listener fails: [`serve`]
+    /// backs off on it, for every peer. A failure of the accepted connection alone, such as
+    /// setting a socket option, must not be an `Err`: return the stream, which fails on its own.
+    ///
+    /// [`serve`]: crate::serve
     fn accept(
         &self,
         l: &Self::Listener,
@@ -37,20 +41,23 @@ impl Net for TokioNet {
 
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
         let (s, peer) = l.accept().await?;
-        keepalive(&s)?;
-        Ok((s, peer))
+        Ok((keepalive(s, KEEPALIVE_IDLE), peer))
     }
 
     async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
         let s = tokio::net::TcpStream::connect(addr).await?;
-        keepalive(&s)?;
-        Ok(s)
+        Ok(keepalive(s, KEEPALIVE_IDLE))
     }
 }
 
-fn keepalive(s: &tokio::net::TcpStream) -> io::Result<()> {
-    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
-    socket2::SockRef::from(s).set_tcp_keepalive(&ka)
+/// Idle time before TCP keepalive probes start.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+
+/// Turns keepalive on; a failure is this connection's alone and is ignored (see [`Net::accept`]).
+fn keepalive(s: tokio::net::TcpStream, idle: Duration) -> tokio::net::TcpStream {
+    let ka = socket2::TcpKeepalive::new().with_time(idle);
+    let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&ka);
+    s
 }
 
 /// A connection after dispatch: TCP or, once TLS is in, a TLS stream.
@@ -59,3 +66,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// A boxed connection.
 pub type BoxIo = Box<dyn Io>;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // req: ARC-6
+    #[tokio::test]
+    async fn keepalive_failure_still_returns_the_stream() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        // An idle time of 0 is refused by the OS (Linux: EINVAL), so the option fails.
+        let zero = socket2::TcpKeepalive::new().with_time(Duration::ZERO);
+        assert!(socket2::SockRef::from(&s).set_tcp_keepalive(&zero).is_err());
+        let mut s = super::keepalive(s, Duration::ZERO);
+        c.write_all(b"x").await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), b'x');
+    }
+}
