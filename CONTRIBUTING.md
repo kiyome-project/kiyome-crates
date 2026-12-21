@@ -43,11 +43,11 @@ A PR passes all of these (the `ci` workflow runs them in the pinned image):
 3. `cargo xtask layers`, `cargo xtask exemptions --check`
 4. `cargo deny check` (advisories, bans, licenses, sources), `cargo audit`, `cargo machete`, `typos`
 5. `shellcheck`, `hadolint`, `bats devenv/tests`
-6. Coverage (`./dev cov`): `kiyome-codec` >= 95 % line / 90 % branch, every other crate >= 90 % / 80 %, no drop against `coverage-baseline.json`, patch coverage >= 90 %
+6. Coverage (`./dev cov`): `kiyome-codec` and `kiyome-state` >= 95 % line / 90 % branch, every other crate >= 90 % / 80 %, no drop against `coverage-baseline.json`, patch coverage >= 90 %
 7. `cargo xtask trace`: every touched requirement is referenced by a test (`// req: XXX-nnn`)
 8. `cargo xtask similarity` against the Nomad and Consul corpora
 9. `downstream`: ronin and unsu `main` still build and pass their tests against the change
-10. Nightly: `cargo-mutants` on `kiyome-codec`, score >= 85 %
+10. Nightly: `cargo-mutants` on `kiyome-codec` and `kiyome-state`, score >= 85 %
 
 Coverage exemptions need `#[cfg_attr(coverage_nightly, coverage(off))]` plus a comment with the exemption marker and a reason. Regenerate the register with `./dev cargo xtask exemptions`. When coverage improves, record the new baseline: `UPDATE_BASELINE=1 ./dev cov`.
 
