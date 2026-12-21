@@ -15,14 +15,41 @@ use crate::ser::Options;
 /// Nesting limit, so hostile input cannot exhaust the stack.
 pub const MAX_DEPTH: usize = 256;
 
+/// A decode budget shared across calls of
+/// [`from_slice_partial_budget`](crate::from_slice_partial_budget), in the
+/// units of [`Options::max_elements`]. Each call takes the units it uses;
+/// after [`Error::Budget`] none are left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    left: u64,
+    limit: u64,
+}
+
+impl Budget {
+    /// A budget of `units`.
+    #[must_use]
+    pub const fn new(units: u64) -> Self {
+        Self {
+            left: units,
+            limit: units,
+        }
+    }
+
+    /// Units not used yet.
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.left
+    }
+}
+
 /// Deserializes from a byte slice, borrowing strings and bytes from it.
 #[derive(Debug)]
 pub struct Deserializer<'de> {
     input: &'de [u8],
     pos: usize,
     depth: usize,
-    /// Units left of the decode budget, and the budget (`None`: no limit).
-    budget: Option<(u64, u64)>,
+    /// No limit is a budget of `u64::MAX`, which input cannot reach.
+    budget: Budget,
 }
 
 impl<'de> Deserializer<'de> {
@@ -38,12 +65,22 @@ impl<'de> Deserializer<'de> {
     /// value each.
     #[must_use]
     pub fn with_options(input: &'de [u8], opts: Options) -> Self {
+        Self::with_budget(input, Budget::new(opts.max_elements.unwrap_or(u64::MAX)))
+    }
+
+    /// A deserializer at the start of `input` that counts against `budget`.
+    pub(crate) fn with_budget(input: &'de [u8], budget: Budget) -> Self {
         Deserializer {
             input,
             pos: 0,
             depth: 0,
-            budget: opts.max_elements.map(|limit| (limit, limit)),
+            budget,
         }
+    }
+
+    /// The budget left after decoding.
+    pub(crate) fn into_budget(self) -> Budget {
+        self.budget
     }
 
     /// Bytes consumed so far.
@@ -114,16 +151,16 @@ impl<'de> Deserializer<'de> {
 
     /// Units left of the budget, as a pre-allocation cap.
     fn budget_left(&self) -> usize {
-        self.budget.map_or(usize::MAX, |(left, _)| {
-            usize::try_from(left).unwrap_or(usize::MAX)
-        })
+        usize::try_from(self.budget.left).unwrap_or(usize::MAX)
     }
 
     /// Counts one unit against the budget.
     fn charge(&mut self) -> Result<()> {
-        if let Some((left, limit)) = &mut self.budget {
-            *left = left.checked_sub(1).ok_or(Error::Budget { limit: *limit })?;
-        }
+        let b = &mut self.budget;
+        b.left = b
+            .left
+            .checked_sub(1)
+            .ok_or(Error::Budget { limit: b.limit })?;
         Ok(())
     }
 

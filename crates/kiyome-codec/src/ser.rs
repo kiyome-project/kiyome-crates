@@ -48,10 +48,12 @@ pub struct Options {
     /// `transparent` or `from`/`try_from`; hand-written impls, and those
     /// attributes, may build values the deserializer does not see.
     ///
-    /// Every well-formed input costs at most two units per byte, so derive
-    /// the budget from the input: `Some(bytes.len() as u64 * 2)` rejects
-    /// nothing well-formed and bounds every decode linearly in its input; a
-    /// smaller factor or an absolute cap bounds it tighter.
+    /// The budget bounds decoded elements, not memory. Well-formed input
+    /// costs at most 2 units per byte, so `Some(2 · len)` never fires: use
+    /// `Some(len)` or an absolute cap. Pre-allocation is capped by the input
+    /// and the budget either way, but a one-byte `{}` still builds a
+    /// defaulted struct, so the memory one input byte produces depends on
+    /// the target type: products cap memory themselves.
     pub max_elements: Option<u64>,
 }
 

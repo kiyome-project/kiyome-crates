@@ -16,6 +16,14 @@
 //! [`Options`] switches the encoder to Consul's rule: non-negative signed
 //! integers take the unsigned forms (`to_vec_with`), and sets a decode
 //! budget for untrusted input ([`Options::max_elements`], `from_slice_with`).
+//! A [`Budget`] shares one budget across several `from_slice_partial_budget`
+//! calls.
+//!
+//! The budget bounds decoded elements, not memory. Well-formed input costs
+//! at most 2 units per byte, so a budget of `2 · len` never fires: use `len`
+//! or an absolute cap. A one-byte `{}` still builds a defaulted struct, so
+//! products cap memory themselves (by the input size and the types they
+//! decode).
 //!
 //! [`Value`] is a generic value that keeps all of this, for framing layers,
 //! unknown snapshot records and tooling.
@@ -37,7 +45,7 @@ mod ser;
 mod value;
 mod write;
 
-pub use de::{Deserializer, MAX_DEPTH};
+pub use de::{Budget, Deserializer, MAX_DEPTH};
 pub use error::{Error, Result};
 pub use ser::{Options, Serializer};
 pub use value::Value;
@@ -73,7 +81,8 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 }
 
 /// [`from_slice`] with the decode budget of `opts`
-/// ([`Options::max_elements`]).
+/// ([`Options::max_elements`]). The budget bounds decoded elements, not
+/// memory; `2 · len` never fires, so use `len` or an absolute cap.
 ///
 /// # Errors
 /// As [`from_slice`], and [`Error::Budget`] over the budget.
@@ -95,7 +104,9 @@ pub fn from_slice_partial<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<
 }
 
 /// [`from_slice_partial`] with the decode budget of `opts`
-/// ([`Options::max_elements`]). The budget is per call.
+/// ([`Options::max_elements`]). The budget is per call; to share one across
+/// calls, use [`from_slice_partial_budget`]. It bounds decoded elements, not
+/// memory; `2 · len` never fires, so use `len` or an absolute cap.
 ///
 /// # Errors
 /// As [`from_slice_partial`], and [`Error::Budget`] over the budget.
@@ -106,4 +117,21 @@ pub fn from_slice_partial_with<'de, T: Deserialize<'de>>(
     let mut d = Deserializer::with_options(input, opts);
     let value = T::deserialize(&mut d)?;
     Ok((value, d.position()))
+}
+
+/// [`from_slice_partial`] charging the units it uses to `budget`, so one
+/// budget bounds several calls (the values of one frame or stream). After
+/// [`Error::Budget`] the budget is 0.
+///
+/// # Errors
+/// As [`from_slice_partial`], and [`Error::Budget`] over the budget.
+pub fn from_slice_partial_budget<'de, T: Deserialize<'de>>(
+    input: &'de [u8],
+    budget: &mut Budget,
+) -> Result<(T, usize)> {
+    let mut d = Deserializer::with_budget(input, budget.clone());
+    let value = T::deserialize(&mut d);
+    let used = d.position();
+    *budget = d.into_budget();
+    Ok((value?, used))
 }

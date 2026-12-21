@@ -26,7 +26,8 @@ pub enum Error {
     #[error("{0} does not fit in msgpack")]
     OutOfRange(&'static str),
     /// The decode counted more units than
-    /// [`Options::max_elements`](crate::Options::max_elements) allows.
+    /// [`Options::max_elements`](crate::Options::max_elements) or a
+    /// [`Budget`](crate::Budget) allows.
     #[error("input exceeds the decode budget of {limit} units")]
     Budget {
         /// The budget.
