@@ -1,3 +1,3 @@
 # Pinned dev image (DEV-003). Managed by './dev image build' and the dev-image workflow.
 image = "ghcr.io/kiyome-project/kiyome-dev"
-digest = "sha256:d2da16552f10151efc6a8905cdc4d5c03a46aeaa99055229733d2a21afb441dc"
+digest = "sha256:c8287067b82283c761851d4fcf9e859c8ed1d6e76fd74b93e78429c95b639492"
