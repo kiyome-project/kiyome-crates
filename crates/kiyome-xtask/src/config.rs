@@ -43,6 +43,9 @@ pub struct Schema {
     pub title: String,
     /// The recorded wire corpus (`kiyome_testkit::wire` layout).
     pub wire_corpus: PathBuf,
+    /// Encoder for the generated re-encode helper: `"consul"` for Consul's
+    /// rules; absent for the default (Nomad's) rules. Any other value fails.
+    pub codec: Option<String>,
 }
 
 /// The `[fixtures]` table.
@@ -94,5 +97,6 @@ pub(crate) fn tree_schema() -> Schema {
         output: "crates/ronin-structs/src/generated.rs".into(),
         title: "Nomad wire types".into(),
         wire_corpus: "fixtures/wire/rpc".into(),
+        codec: None,
     }
 }
