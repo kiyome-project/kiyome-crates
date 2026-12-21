@@ -27,7 +27,7 @@ pub enum Error {
     OutOfRange(&'static str),
     /// The decode counted more units than
     /// [`Options::max_elements`](crate::Options::max_elements) allows.
-    #[error("input exceeds the decode budget of {limit} elements")]
+    #[error("input exceeds the decode budget of {limit} units")]
     Budget {
         /// The budget.
         limit: u64,

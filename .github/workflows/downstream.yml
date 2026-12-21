@@ -85,7 +85,12 @@ jobs:
           # The product's lockfile pins its tag's versions, and cargo ignores a
           # patch whose version differs ("patch was not used"): move them here.
           cd "${{ matrix.product }}"
-          cargo update $(grep -o '^kiyome-[a-z]*' Cargo.toml | sort -u | sed 's/^/-p /')
+          crates=$(grep -o '^kiyome-[a-z]*' Cargo.toml | sort -u | sed 's/^/-p /')
+          if [ -z "$crates" ]; then
+            echo "::error::${{ matrix.product }} declares no kiyome-* dependency in Cargo.toml"
+            exit 1
+          fi
+          cargo update $crates
       - name: Test the product
         if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
