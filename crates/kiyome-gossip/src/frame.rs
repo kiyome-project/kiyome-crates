@@ -367,6 +367,20 @@ impl Framing {
         &self,
         r: &mut R,
     ) -> Result<Vec<u8>, StreamError> {
+        let kind = self.read_stream_label(r).await?;
+        self.read_stream_body(r, kind).await
+    }
+
+    /// The first half of [`Framing::read_stream`]: reads and checks the label header (gossip.md
+    /// §8.6) and returns the message's type byte. The shell takes its decode permit between the
+    /// halves (ruling M4b-Q59).
+    ///
+    /// # Errors
+    /// [`StreamError::Closed`], [`StreamError::BadLabel`] or [`StreamError::Io`].
+    pub async fn read_stream_label<R: AsyncRead + Unpin>(
+        &self,
+        r: &mut R,
+    ) -> Result<u8, StreamError> {
         let mut kind = r.read_u8().await.map_err(io_error)?;
         // gossip.md §8.6: the label is checked before everything else; an empty stream (end of
         // stream before any byte) is no label and nothing to do.
@@ -387,6 +401,19 @@ impl Framing {
         if kind == HAS_LABEL {
             kind = r.read_u8().await.map_err(io_error)?;
         }
+        Ok(kind)
+    }
+
+    /// The second half of [`Framing::read_stream`]: the message whose type byte `kind`
+    /// [`Framing::read_stream_label`] returned, decrypted and decompressed.
+    ///
+    /// # Errors
+    /// As [`Framing::read_stream`].
+    pub async fn read_stream_body<R: AsyncRead + Unpin>(
+        &self,
+        r: &mut R,
+        kind: u8,
+    ) -> Result<Vec<u8>, StreamError> {
         self.read_message(r, kind).await
     }
 

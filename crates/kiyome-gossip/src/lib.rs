@@ -24,6 +24,11 @@
 //!   linear and applied in batches of 4096 (ruling M4b-Q52), and a queue pick seeks rather than
 //!   walks, but memory and every later probe pass and gossip tick grow with the table. Gossip
 //!   encryption with `verify_incoming` is the defence.
+//! - **Stream memory** (ruling M4b-Q59). At most `Limits::stream_decodes` (4) inbound streams
+//!   read, decompress and decode a body at once, so transient memory from inbound streams is
+//!   bounded by 4 x the 40 MiB decompressed limit (§8.4, §8.7). In a plaintext pool any host
+//!   that reaches the port can hold that much; gossip encryption with `verify_incoming` is the
+//!   defence.
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.

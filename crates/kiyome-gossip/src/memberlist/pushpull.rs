@@ -5,10 +5,13 @@
 //!
 //! **Listener**, for each accepted stream, under a deadline of `tcp_timeout` from accept and
 //! within the stream caps (§8.6, ruling M4b-Q11):
-//! 1. `msg = framing.read_stream(r)`. On an error `e`, write
-//!    `framing.seal_stream_reply(&stream_reply_for_error(&e.to_string()))` when `e.answered()`
-//!    (ruling M4b-Q51), then close.
-//! 2. `req = decode_stream_request(&msg, &framing.limits)`; an error as in step 1.
+//! 1. `kind = framing.read_stream_label(r)`, then, holding one of `Limits::stream_decodes`
+//!    permits (ruling M4b-Q59), `msg = framing.read_stream_body(r, kind)`. On an error `e`,
+//!    write `framing.seal_stream_reply(&stream_reply_for_error(&e.to_string()))` when
+//!    `e.answered()` (ruling M4b-Q51), then close.
+//! 2. `req = decode_stream_request(&msg, &framing.limits)`, still under the permit; an error as
+//!    in step 1. A push/pull then takes one of the 128 push/pull slots (§8.6), held through the
+//!    merge, or is dropped.
 //! 3. Under the core's lock, `reply = core.stream_reply(d, &req)`; release the lock and write
 //!    `framing.seal_stream_reply(&reply)` when there is one. No reply closes the stream.
 //! 4. For a [`StreamRequest::PushPull`] `pp`, after the reply is written (§10.10: the listener

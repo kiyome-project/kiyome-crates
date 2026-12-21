@@ -401,6 +401,10 @@ pub struct TurmoilTransport {
     pub drop_udp: Arc<AtomicBool>,
     /// Holds every write on accepted streams while set.
     pub stall_accepted: Arc<AtomicBool>,
+    /// Holds every datagram send while set.
+    pub stall_udp: Arc<AtomicBool>,
+    /// Datagrams received so far.
+    pub received: Arc<AtomicUsize>,
 }
 
 /// A turmoil stream whose writes wait while its switch is set.
@@ -460,11 +464,16 @@ impl Transport for TurmoilTransport {
         if self.drop_udp.load(Ordering::SeqCst) {
             return Ok(buf.len());
         }
+        while self.stall_udp.load(Ordering::SeqCst) {
+            tokio::time::sleep(TICK).await;
+        }
         s.send_to(buf, to).await
     }
 
     async fn recv_from(&self, s: &Self::Udp, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        s.recv_from(buf).await
+        let got = s.recv_from(buf).await;
+        self.received.fetch_add(1, Ordering::SeqCst);
+        got
     }
 
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
@@ -533,6 +542,8 @@ pub struct Peer {
     /// Live tasks on the host before `start` and after `shutdown`.
     pub tasks_before: Arc<AtomicUsize>,
     pub tasks_after: Arc<AtomicUsize>,
+    /// The token the member was started with.
+    pub stop: CancellationToken,
     /// `None` shuts the member down.
     jobs: mpsc::UnboundedSender<Option<Job>>,
     rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Option<Job>>>>>,
@@ -606,6 +617,8 @@ pub struct Spec {
     pub timings: Timings,
     pub meta: Vec<u8>,
     pub seed: u64,
+    /// The delegate's push/pull state.
+    pub local_state: Vec<u8>,
 }
 
 impl Spec {
@@ -618,6 +631,7 @@ impl Spec {
             timings: test_lan(),
             meta: Vec::new(),
             seed: 0,
+            local_state: Vec::new(),
         }
     }
 }
@@ -666,11 +680,15 @@ impl Cluster<'_> {
             name: spec.name.clone(),
             host: spec.host.clone(),
             transport: TurmoilTransport::default(),
-            delegate: Arc::new(Recorder::default()),
+            delegate: Arc::new(Recorder {
+                local_state: spec.local_state.clone(),
+                ..Recorder::default()
+            }),
             view: Arc::default(),
             history: Arc::default(),
             tasks_before: Arc::default(),
             tasks_after: Arc::default(),
+            stop: CancellationToken::new(),
             jobs,
             rx: Arc::new(Mutex::new(Some(rx))),
         };
@@ -703,7 +721,7 @@ impl Cluster<'_> {
                     cfg,
                     env,
                     p.delegate.clone(),
-                    CancellationToken::new(),
+                    p.stop.clone(),
                 )
                 .await?;
                 let ml = Arc::new(ml);
