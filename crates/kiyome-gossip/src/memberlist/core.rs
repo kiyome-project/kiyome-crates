@@ -18,7 +18,9 @@ use super::Delegate;
 use crate::awareness::Awareness;
 use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::compound;
-use crate::members::{Effects, Member, MemberEvent, MemberState, Members, MembersConfig, ip_from};
+use crate::members::{
+    Effects, Member, MemberEvent, MemberState, Members, MembersConfig, canonical, ip_from,
+};
 use crate::queue::BroadcastQueue;
 use crate::wire::{self, Ack, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
 
@@ -118,6 +120,10 @@ impl Core {
         now: Duration,
     ) -> Result<Self, ConfigError> {
         cfg.validate()?;
+        // ruling: M4b-Q47 — the advertise address is canonical, as every address `on_alive`
+        // stores, so our own echoed alive is no conflict and `SourceAddr` carries 4 bytes.
+        let mut cfg = cfg;
+        cfg.advertise = canonical(cfg.advertise);
         let t = cfg.timings;
         let local = Member {
             name: cfg.name.clone(),

@@ -20,10 +20,10 @@
 //!   gossip encryption with `verify_incoming` is the defence.
 //! - **Unbounded member table** (§8.7). The table has no cap, so an `alive` storm in a
 //!   plaintext pool also redirects probes and gossip to the announced addresses. One push/pull
-//!   may add up to 1 048 576 members (§8.7, §10.10), each with a queued `alive`; the merge and
-//!   the queue cost stay linear in the entries, but memory and every later probe pass, gossip
-//!   tick and queue pick grow with the table. Gossip encryption with `verify_incoming` is the
-//!   defence.
+//!   may add up to 1 048 576 members (§8.7, §10.10), each with a queued `alive`. The merge is
+//!   linear and applied in batches of 4096 (ruling M4b-Q52), and a queue pick seeks rather than
+//!   walks, but memory and every later probe pass and gossip tick grow with the table. Gossip
+//!   encryption with `verify_incoming` is the defence.
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.

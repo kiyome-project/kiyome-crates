@@ -82,6 +82,12 @@ fn push_pull(join: bool, nodes: Vec<PushNodeState>) -> PushPull {
     }
 }
 
+/// A whole merge as the listener runs it: the request's own `Join` (gossip.md §10.10).
+fn merge(c: &mut Core, d: &Recorder, pp: PushPull) -> Result<(), MergeError> {
+    let join = pp.join;
+    c.merge_push_pull(d, pp, join, S)
+}
+
 fn state(c: &Core, name: &str) -> Option<MemberState> {
     c.members().find(|m| m.name == name).map(|m| m.state)
 }
@@ -129,7 +135,7 @@ fn captured_consul_reply_merges_three_alive_members() {
     let pp = decode_push_pull(&bytes, &Limits::default()).unwrap();
     let mut c = core();
     let d = Recorder::default();
-    c.merge_push_pull(&d, pp, S).unwrap();
+    merge(&mut c, &d, pp).unwrap();
     let others: Vec<_> = c.members().filter(|m| m.name != "n0").collect();
     // gossip.md §10.10 (obs): three node entries, `State` 0, `Incarnation` 1.
     assert_eq!(others.len(), 3);
@@ -201,9 +207,7 @@ fn protocol_out_of_range_fails_naming_the_member() {
     let d = Recorder::default();
     let mut remote = node("r1", addr(2), MemberState::Alive, 1);
     remote.vsn = Vsn([1, 1, 1, 2, 5, 4]);
-    let err = c
-        .merge_push_pull(&d, push_pull(false, vec![remote]), S)
-        .unwrap_err();
+    let err = merge(&mut c, &d, push_pull(false, vec![remote])).unwrap_err();
     assert_eq!(
         err,
         MergeError::Protocol {
@@ -222,9 +226,7 @@ fn protocol_out_of_range_fails_naming_the_member() {
     // The delegate range separately: remote delegate max 3, ours current 4.
     let mut remote = node("r1", addr(2), MemberState::Alive, 1);
     remote.vsn = Vsn([1, 5, 2, 2, 3, 3]);
-    let err = c
-        .merge_push_pull(&d, push_pull(false, vec![remote]), S)
-        .unwrap_err();
+    let err = merge(&mut c, &d, push_pull(false, vec![remote])).unwrap_err();
     assert_eq!(
         err,
         MergeError::Protocol {
@@ -247,7 +249,7 @@ fn merge_delegate_rejects_a_join_and_nothing_is_merged() {
         ..Recorder::default()
     };
     let pp = push_pull(true, vec![node("r1", addr(2), MemberState::Alive, 1)]);
-    let err = c.merge_push_pull(&d, pp, S).unwrap_err();
+    let err = merge(&mut c, &d, pp).unwrap_err();
     assert_eq!(err, MergeError::Rejected("wrong datacenter".into()));
     assert!(err.to_string().contains("wrong datacenter"));
     // gossip.md §10.10 step 2: the delegate saw the remote members, then nothing was merged.
@@ -271,7 +273,7 @@ fn merge_delegate_is_skipped_when_join_is_false() {
         ..Recorder::default()
     };
     let pp = push_pull(false, vec![node("r1", addr(2), MemberState::Alive, 1)]);
-    c.merge_push_pull(&d, pp, S).unwrap();
+    merge(&mut c, &d, pp).unwrap();
     // gossip.md §10.10: a node with `Join` false skips step 2.
     assert!(d.merge_checks.lock().unwrap().is_empty());
     assert_eq!(state(&c, "r1"), Some(MemberState::Alive));
@@ -284,16 +286,16 @@ fn remote_dead_is_only_a_suspicion() {
     let mut c = core();
     let d = Recorder::default();
     let alive = push_pull(false, vec![node("r1", addr(2), MemberState::Alive, 1)]);
-    c.merge_push_pull(&d, alive, S).unwrap();
+    merge(&mut c, &d, alive).unwrap();
     // gossip.md §10.6: dead and suspect entries are a suspect from the local node.
     for st in [MemberState::Dead, MemberState::Suspect] {
         let pp = push_pull(false, vec![node("r1", addr(2), st, 1)]);
-        c.merge_push_pull(&d, pp, S).unwrap();
+        merge(&mut c, &d, pp).unwrap();
         assert_eq!(state(&c, "r1"), Some(MemberState::Suspect));
     }
     // An unknown member is not created by a dead entry.
     let pp = push_pull(false, vec![node("r2", addr(3), MemberState::Dead, 1)]);
-    c.merge_push_pull(&d, pp, S).unwrap();
+    merge(&mut c, &d, pp).unwrap();
     assert_eq!(state(&c, "r2"), None);
 }
 
@@ -303,10 +305,10 @@ fn remote_left_is_applied_as_left() {
     let mut c = core();
     let d = Recorder::default();
     let alive = push_pull(false, vec![node("r1", addr(2), MemberState::Alive, 1)]);
-    c.merge_push_pull(&d, alive, S).unwrap();
+    merge(&mut c, &d, alive).unwrap();
     // gossip.md §10.6: left is a dead with `From` = the node, at an equal incarnation too.
     let left = push_pull(false, vec![node("r1", addr(2), MemberState::Left, 1)]);
-    c.merge_push_pull(&d, left, S).unwrap();
+    merge(&mut c, &d, left).unwrap();
     assert_eq!(state(&c, "r1"), Some(MemberState::Left));
 }
 
@@ -360,7 +362,7 @@ fn push_pull_node_with_short_vsn_is_dropped() {
     assert_eq!(names, ["a", "f"]);
 
     let mut c = core();
-    c.merge_push_pull(&Recorder::default(), pp, S).unwrap();
+    merge(&mut c, &Recorder::default(), pp).unwrap();
     assert_eq!(state(&c, "a"), Some(MemberState::Alive));
     assert_eq!(state(&c, "b"), None);
 }
@@ -374,8 +376,7 @@ fn push_pull_ipv4_mapped_addr_is_canonical() {
         .octets()
         .to_vec();
     let mut c = core();
-    c.merge_push_pull(&Recorder::default(), push_pull(false, vec![n]), S)
-        .unwrap();
+    merge(&mut c, &Recorder::default(), push_pull(false, vec![n])).unwrap();
     let m = c.members().find(|m| m.name == "a").unwrap();
     assert_eq!(m.addr, addr(2));
     assert!(matches!(m.addr.ip(), IpAddr::V4(_)));
@@ -394,6 +395,9 @@ fn join_addr_forms_parse() {
     assert_eq!(p("n1/[::1]"), owned(Some("n1"), "::1", PORT));
     assert_eq!(p("db.example"), owned(None, "db.example", PORT));
     for bad in [
+        "n1/a/b",
+        "10.0.0.1:0",
+        "[::1]:0",
         "",
         "n1/",
         "/10.0.0.1",
@@ -607,8 +611,116 @@ fn large_push_pull_merges_in_linear_time() {
         .collect();
     let mut c = core();
     let started = std::time::Instant::now();
-    c.merge_push_pull(&Recorder::default(), push_pull(false, nodes), S)
-        .unwrap();
+    merge(&mut c, &Recorder::default(), push_pull(false, nodes)).unwrap();
     assert_eq!(c.members().count(), 100_001);
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+// req: ARC-6
+#[test]
+fn merge_applies_entries_in_batches() {
+    // ruling: M4b-Q52 — verified atomically, then applied at most 4096 entries per step, so
+    // the shell can release the core lock between steps.
+    let nodes: Vec<_> = (0..10_000u32)
+        .map(|i| {
+            let [_, a, b, c] = i.to_be_bytes();
+            node(
+                &format!("m{i}"),
+                SocketAddr::from(([10, a, b, c], PORT)),
+                MemberState::Alive,
+                1,
+            )
+        })
+        .collect();
+    let mut c = core();
+    let d = Recorder::default();
+    let mut m = c.begin_merge(&d, push_pull(false, nodes), false).unwrap();
+    assert!(!c.merge_step(&d, &mut m, S));
+    assert_eq!(c.members().count(), 1 + 4096);
+    assert!(d.merges.lock().unwrap().is_empty(), "user state comes last");
+    assert!(!c.merge_step(&d, &mut m, S));
+    assert!(c.merge_step(&d, &mut m, S));
+    assert_eq!(c.members().count(), 10_001);
+    assert_eq!(*d.merges.lock().unwrap(), vec![(b"serf".to_vec(), false)]);
+}
+
+// req: WIRE-002
+#[test]
+fn initiator_merges_with_its_own_join_flag() {
+    // ruling: M4b-Q54 — a reply that echoes `Join` false cannot skip the initiator's check.
+    let mut c = core();
+    let d = Recorder {
+        reject: Some("no".into()),
+        ..Recorder::default()
+    };
+    let reply = push_pull(false, vec![node("r1", addr(2), MemberState::Alive, 1)]);
+    let err = c.merge_push_pull(&d, reply, true, S).unwrap_err();
+    assert_eq!(err, MergeError::Rejected("no".into()));
+    assert_eq!(d.merge_checks.lock().unwrap().len(), 1);
+    // The user state goes to the delegate with the initiator's flag too.
+    let d = Recorder::default();
+    c.merge_push_pull(&d, push_pull(false, vec![]), true, S)
+        .unwrap();
+    assert_eq!(*d.merges.lock().unwrap(), vec![(b"serf".to_vec(), true)]);
+}
+
+// req: WIRE-002
+#[test]
+fn one_merge_reports_one_conflict_per_name() {
+    let mut c = core();
+    let d = Recorder::default();
+    merge(
+        &mut c,
+        &d,
+        push_pull(false, vec![node("x", addr(2), MemberState::Alive, 1)]),
+    )
+    .unwrap();
+    // ruling: M4b-Q53 — two entries claim `x` from other addresses: one conflict (§10.11).
+    let claims = vec![
+        node("x", addr(3), MemberState::Alive, 2),
+        node("x", addr(4), MemberState::Alive, 3),
+    ];
+    merge(&mut c, &d, push_pull(false, claims)).unwrap();
+    assert_eq!(d.conflicts.lock().unwrap().len(), 1);
+    // The next merge reports again.
+    merge(
+        &mut c,
+        &d,
+        push_pull(false, vec![node("x", addr(3), MemberState::Alive, 4)]),
+    )
+    .unwrap();
+    assert_eq!(d.conflicts.lock().unwrap().len(), 2);
+}
+
+// req: ARC-6
+#[test]
+fn mapped_advertise_address_is_not_a_conflict_with_itself() {
+    let mapped = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+        PORT,
+    );
+    let mut c = Core::new(
+        config("n0", mapped, plain()),
+        Arc::new(SeededRng::new(7)),
+        S,
+    )
+    .unwrap();
+    assert_eq!(c.local().addr, addr(1), "canonicalised once in Core::new");
+    let d = Recorder::default();
+    // Our own alive echoed back, in the 16-byte and the 4-byte form: no conflict, no refute.
+    for bytes in [mapped_bytes(), vec![10, 0, 0, 1]] {
+        let mut me = node("n0", addr(1), MemberState::Alive, 1);
+        me.addr = bytes;
+        me.meta = Vec::new();
+        merge(&mut c, &d, push_pull(false, vec![me])).unwrap();
+    }
+    assert!(d.conflicts.lock().unwrap().is_empty());
+    assert_eq!(c.local().incarnation, 1);
+}
+
+fn mapped_bytes() -> Vec<u8> {
+    Ipv4Addr::new(10, 0, 0, 1)
+        .to_ipv6_mapped()
+        .octets()
+        .to_vec()
 }
