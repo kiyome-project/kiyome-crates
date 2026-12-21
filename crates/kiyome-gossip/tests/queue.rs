@@ -75,7 +75,12 @@ proptest! {
     fn message_leaves_after_exactly_the_limit(
         lens in msgs(), mult in 1u32..5, members in 1usize..1500,
     ) {
-        let mut q = filled(&lens, mult);
+        let mut q = BroadcastQueue::new(mult);
+        let ids: Vec<_> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, l)| q.push(None, vec![u8::try_from(i).unwrap(); *l]))
+            .collect();
         let want = retransmit_limit(mult, members) as usize;
         let mut taken = vec![0usize; lens.len()];
         for _ in 0..want {
@@ -84,10 +89,59 @@ proptest! {
             }
         }
         prop_assert!(taken.iter().all(|&t| t == want));
-        prop_assert_eq!(q.len(), 0);
+        prop_assert!(ids.iter().all(|&id| q.is_done(id)));
         prop_assert!(q.pick(0, usize::MAX, members).is_empty());
     }
 
+    // req: WIRE-002
+    #[test]
+    fn budgeted_pick_matches_the_repeat_until_none_fits_model(
+        lens in msgs(), overhead in 0usize..8, limit in 0usize..300,
+        warm in proptest::collection::vec(0usize..300, 0..3),
+    ) {
+        let mut q = filled(&lens, 4);
+        let mut count = vec![0u32; lens.len()];
+        for l in warm {
+            for m in q.pick(2, l, 1000) {
+                count[m[0] as usize] += 1;
+            }
+        }
+        // Model of gossip.md §11.1: per count level ascending, repeatedly take the first
+        // (longest, newest) message that fits; stop when free space is 0.
+        let mut used = 0usize;
+        let mut want: Vec<usize> = Vec::new();
+        let mut levels: Vec<u32> = count.clone();
+        levels.sort_unstable();
+        levels.dedup();
+        'outer: for lvl in levels {
+            let mut at: Vec<usize> = (0..lens.len()).filter(|&i| count[i] == lvl).collect();
+            at.sort_by_key(|&i| (Reverse(lens[i]), Reverse(i)));
+            loop {
+                let free = limit.saturating_sub(used).saturating_sub(overhead);
+                if free == 0 {
+                    break 'outer;
+                }
+                let Some(pos) = at.iter().position(|&i| lens[i] <= free) else { break };
+                let i = at.remove(pos);
+                used += lens[i] + overhead;
+                want.push(i);
+            }
+        }
+        let got: Vec<usize> = q.pick(overhead, limit, 1000).iter().map(|m| m[0] as usize).collect();
+        prop_assert_eq!(got, want);
+    }
+}
+
+// req: WIRE-002
+#[test]
+fn limit_zero_sends_once_then_is_done() {
+    let mut q = BroadcastQueue::new(4);
+    let id = q.push(None, b"m".to_vec());
+    assert_eq!(q.pick(0, usize::MAX, 0), vec![b"m".to_vec()]);
+    assert!(q.is_done(id));
+}
+
+proptest! {
     // req: WIRE-002
     #[test]
     fn pick_order_is_lowest_count_then_longest_then_newest(
