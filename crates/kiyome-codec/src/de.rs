@@ -10,6 +10,7 @@
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 
 use crate::error::{Error, Result};
+use crate::ser::Options;
 
 /// Nesting limit, so hostile input cannot exhaust the stack.
 pub const MAX_DEPTH: usize = 256;
@@ -20,16 +21,26 @@ pub struct Deserializer<'de> {
     input: &'de [u8],
     pos: usize,
     depth: usize,
+    /// Units left of the decode budget, and the budget (`None`: no limit).
+    budget: Option<(u64, u64)>,
 }
 
 impl<'de> Deserializer<'de> {
     /// A deserializer at the start of `input`.
     #[must_use]
     pub fn from_slice(input: &'de [u8]) -> Self {
+        Self::with_options(input, Options::default())
+    }
+
+    /// A deserializer at the start of `input` with the decode budget of
+    /// `opts` ([`Options::max_elements`]).
+    #[must_use]
+    pub fn with_options(input: &'de [u8], opts: Options) -> Self {
         Deserializer {
             input,
             pos: 0,
             depth: 0,
+            budget: opts.max_elements.map(|limit| (limit, limit)),
         }
     }
 
@@ -99,7 +110,17 @@ impl<'de> Deserializer<'de> {
         self.take(n).map(Some)
     }
 
+    /// Counts one unit against the budget.
+    fn charge(&mut self) -> Result<()> {
+        if let Some((left, limit)) = &mut self.budget {
+            *left = left.checked_sub(1).ok_or(Error::Budget { limit: *limit })?;
+        }
+        Ok(())
+    }
+
+    /// Enters a map, array or enum map: one unit and one level.
     fn enter(&mut self) -> Result<()> {
+        self.charge()?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(Error::TooDeep(MAX_DEPTH));
@@ -151,6 +172,7 @@ impl<'de> de::SeqAccess<'de> for Access<'_, 'de> {
             return Ok(None);
         }
         self.remaining -= 1;
+        self.de.charge()?;
         seed.deserialize(&mut *self.de).map(Some)
     }
 
@@ -171,6 +193,7 @@ impl<'de> de::MapAccess<'de> for Access<'_, 'de> {
             return Ok(None);
         }
         self.remaining -= 1;
+        self.de.charge()?;
         seed.deserialize(&mut *self.de).map(Some)
     }
 

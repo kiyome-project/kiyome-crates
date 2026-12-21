@@ -16,13 +16,40 @@ use serde::ser::{self, Serialize};
 use crate::error::{Error, Result};
 use crate::write;
 
-/// Encoder options. The default is Nomad's (ronin's) rules.
+/// Codec options. The default is Nomad's (ronin's) rules and no decode
+/// budget.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
     /// Write non-negative values of signed integers in the smallest
     /// *unsigned* form, as Consul does (`docs/protocol/rpc.md` §4).
     pub positive_signed_as_unsigned: bool,
+    /// Decode budget: the most units one decode call may count, or `None`
+    /// for no limit. Read by [`from_slice_with`](crate::from_slice_with) and
+    /// [`from_slice_partial_with`](crate::from_slice_partial_with); the
+    /// encoder ignores it.
+    ///
+    /// A unit is counted for each map, array and enum map (`{variant:
+    /// value}`) entered, and for each map entry and array element read,
+    /// including those of ignored fields. Scalars, strings and byte slices
+    /// cost nothing: their size is bounded by the input. Over the limit, the
+    /// decode stops with [`Error::Budget`](crate::Error::Budget) before it
+    /// reads the next value.
+    ///
+    /// The deserializer cannot see the struct fields serde fills from
+    /// defaults when their keys are absent. It bounds them instead: such a
+    /// struct is built only from a map or array it entered, so a decode
+    /// that counts `u` units builds at most `u` structs, and at most
+    /// `u * (1 + F)` values, where `F` is the largest number of values a
+    /// type's defaults fill in one struct (a constant per type, if its
+    /// `Default` impls are). A one-byte `{}` that expands into a large
+    /// default-filled struct costs two units (the element and the map).
+    ///
+    /// Every well-formed input costs at most two units per byte, so derive
+    /// the budget from the input: `Some(bytes.len() as u64 * 2)` rejects
+    /// nothing well-formed and bounds every decode linearly in its input; a
+    /// smaller factor or an absolute cap bounds it tighter.
+    pub max_elements: Option<u64>,
 }
 
 impl Options {
@@ -31,6 +58,7 @@ impl Options {
     pub const fn consul() -> Self {
         Self {
             positive_signed_as_unsigned: true,
+            max_elements: None,
         }
     }
 }
