@@ -80,7 +80,8 @@ where
         .accept_with(stream, |c| {
             // Replays the consumed byte. One byte into a fresh connection's buffer cannot fail; if
             // it did, the record would be short and the handshake fails with a reason anyway.
-            let _ = c.read_tls(&mut &[b][..]);
+            let replayed = c.read_tls(&mut &[b][..]);
+            debug_assert!(matches!(replayed, Ok(1)), "{replayed:?}");
         })
         .await
         .map_err(handshake)?;

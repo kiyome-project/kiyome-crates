@@ -347,6 +347,28 @@ impl Pki {
         (Arc::new(cfg), cert)
     }
 
+    /// Client TLS trusting this CA, offering `alpn`, with no client certificate.
+    pub fn client_without_cert(&self, alpn: &[&str]) -> Arc<ClientConfig> {
+        let mut cfg = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(self.roots())
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        Arc::new(cfg)
+    }
+
+    /// The first flight of a handshake with `client`: the record carrying its `ClientHello`.
+    pub fn client_hello(client: Arc<ClientConfig>) -> Vec<u8> {
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        let mut c = rustls::ClientConnection::new(client, name).unwrap();
+        let mut out = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut out).unwrap();
+        }
+        out
+    }
+
     /// [`Pki::client_with_cert`] without the certificate.
     pub fn client(&self, signer: &Pki, alpn: &[&str]) -> Arc<ClientConfig> {
         self.client_with_cert(signer, alpn).0
@@ -380,6 +402,8 @@ pub async fn echo_through(
     byte: u8,
 ) {
     io.write_all(&[byte]).await.unwrap();
+    // A TLS stream may hold part of the record until flushed.
+    io.flush().await.unwrap();
     let mut b = [0u8];
     io.read_exact(&mut b).await.unwrap();
     assert_eq!(b, [byte], "echoed through the route");
@@ -392,4 +416,71 @@ pub async fn until_closed(mut io: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> 
     let mut out = Vec::new();
     let _ = io.read_to_end(&mut out).await;
     out
+}
+
+/// Writes at most 1, 2, 3, 1, 2, 3, ... bytes per call, so the peer reads them in pieces. The
+/// first write is one byte, followed by `pause` before the next.
+pub struct Trickle<S> {
+    inner: S,
+    writes: usize,
+    pause: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    pause_for: Duration,
+}
+
+impl<S> Trickle<S> {
+    /// Wraps `inner`.
+    pub fn new(inner: S, pause: Duration) -> Self {
+        Self {
+            inner,
+            writes: 0,
+            pause: None,
+            pause_for: pause,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Trickle<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Trickle<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(p) = self.pause.as_mut() {
+            std::task::ready!(p.as_mut().poll(cx));
+            self.pause = None;
+        }
+        let n = buf.len().min(self.writes % 3 + 1);
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf.get(..n).unwrap_or(buf));
+        if matches!(r, std::task::Poll::Ready(Ok(_))) {
+            if self.writes == 0 {
+                self.pause = Some(Box::pin(tokio::time::sleep(self.pause_for)));
+            }
+            self.writes += 1;
+        }
+        r
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }

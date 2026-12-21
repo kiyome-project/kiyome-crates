@@ -27,6 +27,8 @@ pub struct ListenerConfig {
     /// Server TLS; `None` closes TLS bytes with [`Closed::NoTls`]. The upgrade byte uses it as
     /// given. Native TLS uses a copy whose ALPN names are the table's (see [`DispatchTable::alpn`]).
     /// Client certificates are verified as this config's verifier says (`verify_incoming`).
+    /// Both TLS forms share that verifier: a product that wants mutual TLS on native TLS must
+    /// require client certificates in it.
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Refuse plain bytes the table does not allow when TLS is required.
     pub require_tls: bool,
