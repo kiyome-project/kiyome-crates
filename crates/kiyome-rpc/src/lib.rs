@@ -3,7 +3,9 @@
 //!
 //! The product passes the [`DispatchTable`]; this crate holds no Consul or Nomad byte (M4-Q2).
 //! Every connection that ends ends in a [`Report`] to the product's callback (M4-Q5).
+//! The client side is [`dial`] for raw streams and [`Pool`] for msgpack-RPC calls.
 
+pub mod client;
 pub mod codec;
 pub mod dispatch;
 pub mod listener;
@@ -11,6 +13,7 @@ pub mod net;
 pub mod server;
 mod tls;
 
+pub use client::{CallError, ClientTls, Pool, PoolConfig, Preamble, dial};
 pub use codec::{EMPTY_MAP, ReadError, RequestHeader, ResponseHeader, ValueReader};
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};

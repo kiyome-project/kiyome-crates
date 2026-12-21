@@ -1,0 +1,491 @@
+//! The client side: a raw dial that writes a connection's preamble, and a pool of msgpack-RPC
+//! yamux sessions, one per address (unsu `docs/protocol/rpc.md` §1 to §3 and §8.4, ADR-0015).
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+
+use crate::codec::{ReadError, RequestHeader, ResponseHeader, ValueReader};
+use crate::listener::lock;
+use crate::net::{BoxIo, Net};
+
+/// What a dialled connection starts with (`rpc.md` §1, §8.4).
+#[derive(Debug, Clone)]
+pub struct Preamble {
+    /// TLS before the type byte; `None` for a plain connection.
+    pub tls: Option<ClientTls>,
+    /// The type byte: the first byte of a plain connection, or the inner byte after a TLS
+    /// upgrade. Not written on native TLS, where the negotiated ALPN name stands for it.
+    pub byte: u8,
+}
+
+/// Client TLS for a [`Preamble`].
+#[derive(Debug, Clone)]
+pub struct ClientTls {
+    /// The upgrade byte written before the handshake. `None` is native TLS: the handshake
+    /// starts the connection, and the ALPN name in `config` picks the route.
+    pub byte: Option<u8>,
+    /// Roots, the client certificate and, for native TLS, the ALPN name.
+    pub config: Arc<rustls::ClientConfig>,
+    /// The name the server's certificate must carry; also sent as SNI.
+    pub server_name: ServerName<'static>,
+}
+
+/// Connects to `addr` and writes the preamble, all within `timeout`: the plain byte; or the
+/// upgrade byte, the TLS handshake and the inner byte; or, for native TLS, the handshake only.
+/// Nothing else is written, so the stream is the product's: a raw stream such as Raft or a
+/// snapshot, or a session for [`Pool`].
+///
+/// # Errors
+/// The connect, write or handshake error, or [`io::ErrorKind::TimedOut`] after `timeout`.
+pub async fn dial<N: Net>(
+    net: &N,
+    addr: &str,
+    p: &Preamble,
+    timeout: Duration,
+) -> io::Result<BoxIo> {
+    let preamble = async {
+        let mut s = net.connect(addr).await?;
+        let Some(tls) = &p.tls else {
+            s.write_all(&[p.byte]).await?;
+            s.flush().await?;
+            return Ok(Box::new(s) as BoxIo);
+        };
+        if let Some(b) = tls.byte {
+            s.write_all(&[b]).await?;
+        }
+        let mut s = TlsConnector::from(Arc::clone(&tls.config))
+            .connect(tls.server_name.clone(), s)
+            .await?;
+        if tls.byte.is_some() {
+            s.write_all(&[p.byte]).await?;
+        }
+        s.flush().await?;
+        Ok(Box::new(s) as BoxIo)
+    };
+    tokio::time::timeout(timeout, preamble)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "dial timed out")))
+}
+
+/// The most streams a [`Pool`] session holds. yamux 0.14.1's client keeps at most 512 streams
+/// (more ends the session), and a dropped stream counts until its reset is sent; 256 leaves
+/// room for those.
+const MAX_STREAMS: u32 = 256;
+
+/// Pool settings, from the product (M4-Q2, M4-Q4).
+#[derive(Debug, Clone)]
+pub struct PoolConfig {
+    /// How each session's connection starts; its type byte selects the yamux route.
+    pub preamble: Preamble,
+    /// The largest reply value (header or body) read. unsu: 64 MiB (M4-Q4).
+    pub max_value: usize,
+    /// The most streams a session holds, busy or idle, clamped to 1..=256. Calls beyond it wait
+    /// for a stream within their timeout. Keep it at or below the server's limit: a server
+    /// may end the whole session when a client opens more.
+    pub max_streams: usize,
+    /// Bounds the dial of a session (connect, preamble and TLS handshake).
+    pub connect_timeout: Duration,
+    /// Bounds a whole call: waiting for a stream, dialling, sending and the reply.
+    pub call_timeout: Duration,
+    /// A session that no call used for this long is closed; the next call dials again.
+    pub idle_timeout: Duration,
+    /// Encoder options for request headers.
+    pub header_options: kiyome_codec::Options,
+}
+
+/// Why a call failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CallError {
+    /// The reply's `Error` text, unchanged (`rpc.md` §3.1). Prefixes such as
+    /// `rpc error making call: ` are the product's.
+    #[error("{0}")]
+    Remote(String),
+    /// No reply within `call_timeout`.
+    #[error("RPC call timed out")]
+    Timeout,
+    /// Dialling, the session or the stream failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The reply broke the framing: too large, malformed, or another call's `Seq`.
+    #[error("RPC protocol error: {0}")]
+    Protocol(String),
+}
+
+/// One yamux session per address; each call takes an idle stream or opens one, so concurrent
+/// calls run on separate streams and sequential calls share one (M4-Q3, `rpc.md` §2).
+///
+/// A stream whose call failed or timed out is reset and never reused. A session is dialled
+/// again when its connection has ended, when it was idle for `idle_timeout`, or when a call
+/// timed out without a single byte arriving on the session since its request was sent (a dead
+/// peer or a broken path, which TCP may not report for minutes).
+pub struct Pool<N: Net> {
+    net: N,
+    cfg: PoolConfig,
+    // shortcut: an address's slot stays after its session ends; fine for a product's fixed set
+    // of servers, prune if addresses churn.
+    slots: Mutex<HashMap<String, Slot>>,
+}
+
+/// An address's session; the lock is held while dialling, so concurrent calls dial once.
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
+
+impl<N: Net> Pool<N> {
+    /// An empty pool; sessions are dialled on first use.
+    pub fn new(net: N, cfg: PoolConfig) -> Self {
+        Self {
+            net,
+            cfg,
+            slots: Mutex::default(),
+        }
+    }
+
+    /// Calls `method` on `addr` with the msgpack `body` and returns the reply body.
+    ///
+    /// # Errors
+    /// See [`CallError`].
+    pub async fn call(&self, addr: &str, method: &str, body: &[u8]) -> Result<Vec<u8>, CallError> {
+        let mut sent = None;
+        let call = tokio::time::timeout(
+            self.cfg.call_timeout,
+            self.attempt(addr, method, body, &mut sent),
+        );
+        let Ok(reply) = call.await else {
+            if let Some((session, received)) = sent {
+                session.kill_if_silent(received);
+            }
+            return Err(CallError::Timeout);
+        };
+        reply
+    }
+
+    /// One call; `sent` records the session and its byte count once the request goes out.
+    async fn attempt(
+        &self,
+        addr: &str,
+        method: &str,
+        body: &[u8],
+        sent: &mut Option<(Arc<Session>, u64)>,
+    ) -> Result<Vec<u8>, CallError> {
+        let (session, permit) = self.checkout(addr).await?;
+        let idle = lock(&session.idle).pop();
+        let mut stream = match idle {
+            Some(stream) => stream,
+            None => session.open(self.cfg.max_value).await?,
+        };
+        // rpc.md §2: one Seq counter for the whole session.
+        let seq = session.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let head = RequestHeader {
+            seq,
+            service_method: method.to_owned(),
+        };
+        let mut out = kiyome_codec::to_vec_with(&head, self.cfg.header_options)
+            .map_err(|e| CallError::Protocol(e.to_string()))?;
+        out.extend_from_slice(body);
+        *sent = Some((Arc::clone(&session), session.received()));
+        // rpc.md §3: the header and body values back to back, then flush.
+        let io = stream.get_mut();
+        io.write_all(&out).await?;
+        io.flush().await?;
+        let head = value(&mut stream).await?;
+        let head: ResponseHeader =
+            kiyome_codec::from_slice(&head).map_err(|e| CallError::Protocol(e.to_string()))?;
+        if head.seq != seq {
+            return Err(CallError::Protocol(format!(
+                "reply Seq {} to call Seq {seq}",
+                head.seq
+            )));
+        }
+        let body = value(&mut stream).await?;
+        // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too.
+        session.put_back(stream, permit);
+        if head.error.is_empty() {
+            Ok(body)
+        } else {
+            Err(CallError::Remote(head.error))
+        }
+    }
+
+    /// A live session for `addr`, dialled if needed, and a permit for one of its streams.
+    async fn checkout(
+        &self,
+        addr: &str,
+    ) -> Result<(Arc<Session>, OwnedSemaphorePermit), CallError> {
+        let slot = Arc::clone(lock(&self.slots).entry(addr.to_owned()).or_default());
+        let mut slot = slot.lock().await;
+        loop {
+            if let Some(s) = slot.as_ref().filter(|s| s.live()) {
+                // Fails only when the session ends while this call waits: dial again.
+                if let Ok(permit) = Arc::clone(&s.shared.permits).acquire_owned().await {
+                    s.shared.touch();
+                    return Ok((Arc::clone(s), permit));
+                }
+                continue;
+            }
+            let io = dial(
+                &self.net,
+                addr,
+                &self.cfg.preamble,
+                self.cfg.connect_timeout,
+            )
+            .await?;
+            *slot = Some(Arc::new(Session::start(io, &self.cfg)));
+        }
+    }
+}
+
+/// Reads one reply value.
+async fn value(stream: &mut Stream) -> Result<Vec<u8>, CallError> {
+    match stream.next().await {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "stream closed before the reply",
+        )
+        .into()),
+        Err(ReadError::Io(e)) => Err(e.into()),
+        Err(e) => Err(CallError::Protocol(e.to_string())),
+    }
+}
+
+type Stream = ValueReader<Compat<yamux::Stream>>;
+type Conn = yamux::Connection<Compat<Counted>>;
+type Opener = oneshot::Sender<yamux::Stream>;
+
+/// One client session: its connection runs on a driver task.
+struct Session {
+    opens: mpsc::UnboundedSender<Opener>,
+    idle: Mutex<Vec<Stream>>,
+    seq: AtomicU64,
+    shared: Arc<Shared>,
+    driver: JoinHandle<()>,
+}
+
+/// What the session shares with its driver and its connection.
+struct Shared {
+    /// One permit per stream, busy or idle; closed once the session ends.
+    permits: Arc<Semaphore>,
+    streams: u32,
+    /// When a call last took or returned a stream.
+    last: Mutex<Instant>,
+    /// Bytes read from the connection.
+    received: AtomicU64,
+}
+
+impl Shared {
+    fn touch(&self) {
+        *lock(&self.last) = Instant::now();
+    }
+
+    /// Ends the session if no call used it for `idle`; a busy session counts as used now.
+    fn close_if_idle(&self, idle: Duration) -> bool {
+        let last = *lock(&self.last);
+        if last.checked_add(idle).is_some_and(|t| t > Instant::now()) {
+            return false;
+        }
+        // Holding every permit means no call is running, and none can start.
+        if let Ok(all) = self.permits.try_acquire_many(self.streams) {
+            self.permits.close();
+            drop(all);
+            return true;
+        }
+        self.touch();
+        false
+    }
+}
+
+impl Session {
+    fn start(io: BoxIo, cfg: &PoolConfig) -> Self {
+        let streams = u32::try_from(cfg.max_streams)
+            .unwrap_or(MAX_STREAMS)
+            .clamp(1, MAX_STREAMS);
+        let shared = Arc::new(Shared {
+            permits: Arc::new(Semaphore::new(streams as usize)),
+            streams,
+            last: Mutex::new(Instant::now()),
+            received: AtomicU64::new(0),
+        });
+        let io = Counted {
+            io,
+            shared: Arc::clone(&shared),
+        };
+        let conn =
+            yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
+        let (opens, rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(drive(
+            conn,
+            rx,
+            Arc::clone(&shared),
+            cfg.idle_timeout,
+            cfg.connect_timeout,
+        ));
+        Self {
+            opens,
+            idle: Mutex::default(),
+            seq: AtomicU64::new(0),
+            shared,
+            driver,
+        }
+    }
+
+    fn live(&self) -> bool {
+        !self.shared.permits.is_closed()
+    }
+
+    fn received(&self) -> u64 {
+        self.shared.received.load(Ordering::Relaxed)
+    }
+
+    /// Opens a stream. yamux sends its SYN with the first data, so an unused one costs nothing
+    /// on the wire.
+    async fn open(&self, max_value: usize) -> Result<Stream, CallError> {
+        let (tx, rx) = oneshot::channel();
+        let closed = || io::Error::new(io::ErrorKind::ConnectionAborted, "RPC session closed");
+        self.opens.send(tx).map_err(|_| closed())?;
+        let stream = rx.await.map_err(|_| closed())?;
+        Ok(ValueReader::new(stream.compat(), max_value))
+    }
+
+    /// Returns a stream after a complete call; the stream is idle before its permit is free.
+    fn put_back(&self, stream: Stream, permit: OwnedSemaphorePermit) {
+        lock(&self.idle).push(stream);
+        self.shared.touch();
+        drop(permit);
+    }
+
+    /// Ends the session if nothing arrived on it since the byte count was `received`.
+    fn kill_if_silent(&self, received: u64) {
+        if self.received() == received {
+            self.shared.permits.close();
+            self.driver.abort();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Runs the session's connection until it ends or is idle for `idle`, opening streams on
+/// request. The session is closed (its permits too) when this returns.
+async fn drive(
+    mut conn: Conn,
+    mut opens: mpsc::UnboundedReceiver<Opener>,
+    shared: Arc<Shared>,
+    idle: Duration,
+    close_within: Duration,
+) {
+    let mut waiting = VecDeque::new();
+    loop {
+        let quiet = lock(&shared.last).checked_add(idle);
+        let idle_check = async {
+            match quiet {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        let ended = tokio::select! {
+            () = poll_fn(|cx| step(&mut conn, &mut opens, &mut waiting, cx)) => true,
+            () = idle_check => false,
+        };
+        if ended {
+            break;
+        }
+        if shared.close_if_idle(idle) {
+            // A go-away, so the server sees a clean end; bounded in case the peer is gone.
+            let _ = tokio::time::timeout(close_within, poll_fn(|cx| conn.poll_close(cx))).await;
+            break;
+        }
+    }
+    shared.permits.close();
+}
+
+/// Moves the connection; ready once it has ended (or its session was dropped).
+fn step(
+    conn: &mut Conn,
+    opens: &mut mpsc::UnboundedReceiver<Opener>,
+    waiting: &mut VecDeque<Opener>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    while let Poll::Ready(open) = opens.poll_recv(cx) {
+        match open {
+            Some(open) => waiting.push_back(open),
+            None => return Poll::Ready(()),
+        }
+    }
+    while !waiting.is_empty() {
+        match conn.poll_new_outbound(cx) {
+            Poll::Ready(Ok(stream)) => {
+                if let Some(open) = waiting.pop_front() {
+                    // A caller that gave up drops the stream unused.
+                    let _ = open.send(stream);
+                }
+            }
+            Poll::Ready(Err(_)) => return Poll::Ready(()),
+            Poll::Pending => break,
+        }
+    }
+    loop {
+        match conn.poll_next_inbound(cx) {
+            // Server-opened streams are not served (M4-Q2): dropping one resets it.
+            Poll::Ready(Some(Ok(_))) => {}
+            Poll::Ready(_) => return Poll::Ready(()),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+}
+
+/// The connection, counting the bytes read for [`Session::kill_if_silent`].
+struct Counted {
+    io: BoxIo,
+    shared: Arc<Shared>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        let n = buf.filled().len().saturating_sub(before);
+        self.shared.received.fetch_add(n as u64, Ordering::Relaxed);
+        read
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
