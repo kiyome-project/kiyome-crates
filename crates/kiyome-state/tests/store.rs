@@ -8,13 +8,17 @@
 )] // test-only
 
 use imbl::OrdMap;
-use kiyome_state::{Error, Store, WatchSet};
+use kiyome_state::{Error, Store, Tables, WatchSet};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum T {
     A,
     B,
+}
+
+impl Tables for T {
+    type Key = str;
 }
 
 type D = OrdMap<String, u64>;
@@ -154,6 +158,45 @@ fn touches_set_table_indexes_and_the_snapshot_lists_them() {
     assert_eq!(snap.table_index(T::A), 7);
     assert_eq!(snap.table_index(T::B), 0);
     assert_eq!(snap.table_indexes().collect::<Vec<_>>(), vec![(T::A, 7)]);
+}
+
+// req: STS-1
+#[test]
+fn max_index_is_the_highest_of_the_tables() {
+    let mut store = S::new();
+    assert_eq!(store.snapshot().max_index([T::A, T::B]), 0);
+    let mut txn = store.txn(3).unwrap();
+    txn.touch(T::A);
+    let _ = txn.commit();
+    let mut txn = store.txn(5).unwrap();
+    txn.touch(T::B);
+    let snap = txn.commit();
+    assert_eq!(snap.max_index([T::A, T::B]), 5);
+    assert_eq!(snap.max_index([T::A]), 3);
+    let slice: &[T] = &[T::A, T::B];
+    assert_eq!(snap.max_index(slice), 5);
+    assert_eq!(snap.max_index(std::iter::empty::<T>()), 0);
+}
+
+// req: STS-3
+#[test]
+fn key_index_is_the_last_change_of_the_keys_bucket() {
+    let mut store = S::new();
+    assert_eq!(store.snapshot().key_index("k"), 0);
+    let mut txn = store.txn(4).unwrap();
+    txn.touch_key("k");
+    let _ = txn.commit();
+    let mut txn = store.txn(6).unwrap();
+    txn.touch(T::A);
+    let snap = txn.commit();
+    assert_eq!(snap.key_index("k"), 4);
+    assert_eq!(snap.key_index(&String::from("k")), 4);
+    // After an install every key may have changed at the install's index.
+    let snap = store.install(10, D::new(), []).unwrap();
+    assert_eq!(snap.key_index("k"), 10);
+    let mut txn = store.txn(11).unwrap();
+    txn.touch_key("k");
+    assert_eq!(txn.commit().key_index("k"), 11);
 }
 
 // req: SNAP-001

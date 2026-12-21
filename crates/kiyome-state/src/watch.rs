@@ -36,6 +36,46 @@ pub fn bucket<K: Hash + ?Sized>(key: &K) -> u16 {
     u16::try_from(b).unwrap_or_default()
 }
 
+/// The product's table enum, naming the type of the keys its reads watch.
+///
+/// [`WatchSet::key`], [`Txn::touch_key`](crate::Txn::touch_key) and
+/// [`State::key_index`] take only `&T::Key`:
+///
+/// ```
+/// use kiyome_state::{Tables, WatchSet};
+///
+/// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// enum Table { Kvs }
+/// #[derive(Hash)]
+/// enum WatchKey { Kv(String) }
+/// impl Tables for Table {
+///     type Key = WatchKey;
+/// }
+///
+/// let mut ws = WatchSet::<Table>::new();
+/// ws.key(&WatchKey::Kv("a".into())).table(Table::Kvs);
+/// ```
+///
+/// so a key of another type does not compile instead of silently never
+/// waking:
+///
+/// ```compile_fail
+/// # use kiyome_state::{Tables, WatchSet};
+/// # #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// # enum Table { Kvs }
+/// # #[derive(Hash)]
+/// # enum WatchKey { Kv(String) }
+/// # impl Tables for Table {
+/// #     type Key = WatchKey;
+/// # }
+/// let mut ws = WatchSet::<Table>::new();
+/// ws.key("a");
+/// ```
+pub trait Tables {
+    /// What a read watches below a whole table.
+    type Key: Hash + ?Sized;
+}
+
 /// A unit of change notification: a whole table or one key bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Slot<T> {
@@ -45,7 +85,7 @@ pub(crate) enum Slot<T> {
 
 impl<T: Copy + Ord> Slot<T> {
     /// The Raft index of the slot's last change in `state`.
-    fn index<D>(self, state: &State<D, T>) -> u64 {
+    pub(crate) fn index<D>(self, state: &State<D, T>) -> u64 {
         let changed = match self {
             Self::Table(t) => state.table_index(t),
             Self::Bucket(b) => state.bucket_index(b),
@@ -82,7 +122,10 @@ impl<T: Copy + Ord> WatchSet<T> {
     }
 
     /// Watches changes to `key`.
-    pub fn key<K: Hash + ?Sized>(&mut self, key: &K) -> &mut Self {
+    pub fn key(&mut self, key: &T::Key) -> &mut Self
+    where
+        T: Tables,
+    {
         self.slots.insert(Slot::Bucket(bucket(key)));
         self
     }
