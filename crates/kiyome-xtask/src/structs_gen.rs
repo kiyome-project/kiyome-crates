@@ -155,10 +155,27 @@ impl<'a> Mapper<'a> {
             other if other.starts_with("chan") || other.starts_with("func") => {
                 bail!("cannot map Go type {other}")
             }
-            other if self.schema.types.contains_key(other) => other.into(),
+            other if self.schema.types.contains_key(other) => rust_ident(other),
             // Undocumented external types are kept losslessly.
             _ => "Opaque".into(),
         })
+    }
+}
+
+/// The Rust identifier of a schema type name: a Go `pkg.Name` becomes
+/// `PkgName`; unqualified names are unchanged.
+fn rust_ident(go: &str) -> String {
+    match go.split_once('.') {
+        Some((pkg, name)) => {
+            let mut chars = pkg.chars();
+            let head: String = chars
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .collect();
+            format!("{head}{}{name}", chars.as_str())
+        }
+        None => go.to_owned(),
     }
 }
 
@@ -169,10 +186,11 @@ fn doc(text: &str) -> String {
 fn emit_struct(
     out: &mut String,
     mapper: &Mapper<'_>,
-    name: &str,
+    go_name: &str,
     file: Option<&str>,
     fields: &[&Field],
 ) -> Result<()> {
+    let name = &rust_ident(go_name);
     let mut fields: Vec<&Field> = fields
         .iter()
         .copied()
@@ -191,13 +209,13 @@ fn emit_struct(
         let wire = f.wire.as_deref().unwrap_or_default();
         let ident = snake(f.name.as_deref().unwrap_or(wire));
         if !seen.insert(ident.clone()) {
-            bail!("{name}: two fields map to `{ident}`");
+            bail!("{go_name}: two fields map to `{ident}`");
         }
         rows.push((wire, ident, mapper.rust(&f.ty)?, *f));
     }
 
     let source = file.map_or(String::new(), |f| format!(" (`{f}`)"));
-    w!(out, "/// Go `{name}`{source}.");
+    w!(out, "/// Go `{go_name}`{source}.");
     w!(
         out,
         "#[derive(Debug, Clone, Default, PartialEq, Deserialize)]"
@@ -351,7 +369,12 @@ pub fn render(schema: &Schema, title: &str, codec: Codec) -> Result<String> {
                 .as_deref()
                 .map_or(String::new(), |f| format!(" (`{f}`)"));
             w!(out, "/// Go `{name}`{source}: `{under}`.");
-            w!(out, "pub type {name} = {};\n", mapper.rust(under)?);
+            w!(
+                out,
+                "pub type {} = {};\n",
+                rust_ident(name),
+                mapper.rust(under)?
+            );
             continue;
         }
         let fields = schema.wire_fields(name).unwrap_or_default();
@@ -372,7 +395,7 @@ pub fn render(schema: &Schema, title: &str, codec: Codec) -> Result<String> {
     out.push_str("}\nSome(match type_name {\n");
     for (name, def) in &schema.types {
         if def.fields.is_some() {
-            w!(out, "{name:?} => go::<{name}>(bytes),");
+            w!(out, "{name:?} => go::<{}>(bytes),", rust_ident(name));
         }
     }
     out.push_str("_ => return None,\n})\n}\n");
@@ -515,6 +538,34 @@ mod tests {
         "if json {",
         "if !json {",
     ];
+
+    // req: WIRE-007
+    #[test]
+    fn qualified_type_names_become_rust_idents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("s.toml"),
+            "[types.\"api.KVOp\"]\nunderlying = \"string\"\n\
+             [types.\"types.CheckID\"]\nunderlying = \"string\"\n\
+             [types.Op]\n\
+             [[types.Op.fields]]\nname = \"Verb\"\nwire = \"Verb\"\ntype = \"api.KVOp\"\n\
+             [[types.Op.fields]]\nname = \"Checks\"\nwire = \"Checks\"\ntype = \"[]types.CheckID\"\n",
+        )
+        .unwrap();
+        let schema = Schema::load(&dir.path().join("s.toml"), None).unwrap();
+        let code =
+            rustfmt(&render(&schema, "T", Codec::from_config(None).unwrap()).unwrap()).unwrap();
+        for expected in [
+            "/// Go `api.KVOp`",
+            "pub type ApiKVOp = String;",
+            "pub type TypesCheckID = String;",
+            "pub verb: ApiKVOp,",
+            "pub checks: Option<Vec<TypesCheckID>>,",
+        ] {
+            assert!(code.contains(expected), "missing {expected:?} in {code}");
+        }
+        assert!(!code.contains("pub type api."));
+    }
 
     #[test]
     fn rustfmt_rejects_invalid_source() {
