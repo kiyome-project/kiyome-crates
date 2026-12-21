@@ -13,7 +13,9 @@ use kiyome_core::Rng;
 
 use super::clock::LamportClock;
 use super::config::{META_LIMIT, SerfConfig};
-use super::messages::{JoinIntent, LeaveIntent, PUSH_PULL, SerfMsg, decode_serf, encode_serf};
+use super::messages::{
+    JOIN, JoinIntent, LEAVE, LeaveIntent, PUSH_PULL, SerfMsg, decode_serf, encode_serf,
+};
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
 use crate::members::{Member, MemberEvent};
@@ -90,6 +92,23 @@ pub enum SerfEvent {
     MemberReap(SerfMember),
 }
 
+/// A Serf call that is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SerfError {
+    /// `force_leave` named the local node, which leaves with `begin_leave`.
+    #[error("the local node cannot be forced out; leave it instead")]
+    ForceLeaveSelf,
+}
+
+/// Where the local node is in its own leave (ruling M4b-Q103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Alive,
+    Leaving,
+    Left,
+}
+
 /// An intent for a node that memberlist has not reported yet (gossip.md §13.1).
 #[derive(Debug, Clone, Copy)]
 struct Recent {
@@ -102,6 +121,8 @@ struct Recent {
 #[derive(Debug)]
 pub struct Serf {
     name: String,
+    /// Set only by `begin_leave` and `finish_leave` (ruling M4b-Q103).
+    lifecycle: Lifecycle,
     cfg: SerfConfig,
     #[expect(
         dead_code,
@@ -145,6 +166,7 @@ impl Serf {
         let t = cfg.timings;
         Self {
             name,
+            lifecycle: Lifecycle::Alive,
             rng,
             member_clock: clock,
             event_clock: clock,
@@ -220,12 +242,21 @@ impl Serf {
     pub fn on_message(&mut self, msg: &[u8], now: Duration) {
         // ruling: M4b-Q98 — the push/pull state is never a gossip or stream `user` message
         // (§12.1), so it is dropped before its decode.
-        if msg.first() == Some(&PUSH_PULL) {
-            return;
+        // ruling: M4b-Q101 — an intent over `intent_size` bytes, trailing bytes included,
+        // could never be sent on; it is dropped before its decode too.
+        match msg.first() {
+            Some(&PUSH_PULL) => return,
+            Some(&(JOIN | LEAVE)) if msg.len() > self.cfg.limits.intent_size => return,
+            _ => {}
         }
         let rebroadcast = match decode_serf(msg) {
-            Ok(SerfMsg::Join(j)) => self.on_join_intent(&j, now),
-            Ok(SerfMsg::Leave(l)) => self.on_leave_intent(&l, now),
+            // ruling: M4b-Q102 — an implausible time is dropped before it is witnessed.
+            Ok(SerfMsg::Join(j)) if self.member_clock.plausible(j.ltime) => {
+                self.on_join_intent(&j, now)
+            }
+            Ok(SerfMsg::Leave(l)) if self.member_clock.plausible(l.ltime) => {
+                self.on_leave_intent(&l, now)
+            }
             _ => false,
         };
         if rebroadcast {
@@ -236,6 +267,9 @@ impl Serf {
     /// gossip.md §13.3 join intent; true when it is rebroadcast.
     fn on_join_intent(&mut self, j: &JoinIntent, now: Duration) -> bool {
         self.member_clock.witness(j.ltime);
+        if j.node == self.name {
+            return self.on_own_intent(j.ltime, false, now);
+        }
         let Some(member) = self.members.get_mut(&j.node) else {
             return self.remember(&j.node, j.ltime, false, now);
         };
@@ -252,14 +286,13 @@ impl Serf {
     /// gossip.md §13.3 leave intent; true when it is rebroadcast.
     fn on_leave_intent(&mut self, l: &LeaveIntent, now: Duration) -> bool {
         self.member_clock.witness(l.ltime);
+        if l.node == self.name {
+            return self.on_own_intent(l.ltime, true, now);
+        }
         let Some(member) = self.members.get_mut(&l.node) else {
             return self.remember(&l.node, l.ltime, true, now);
         };
         if l.ltime <= member.status_ltime {
-            return false;
-        }
-        if l.node == self.name && member.status == MemberStatus::Alive {
-            self.join_intent(now);
             return false;
         }
         member.status_ltime = l.ltime;
@@ -288,6 +321,25 @@ impl Serf {
                 self.prunes.insert(l.node.clone(), at);
             }
         }
+        true
+    }
+
+    /// An intent naming the local node (ruling M4b-Q103): a newer one only moves the status
+    /// time, a leave while the node is alive is refuted with a join intent (gossip.md §13.3),
+    /// and none is held, pruned or erased. True when it is rebroadcast.
+    fn on_own_intent(&mut self, ltime: u64, leave: bool, now: Duration) -> bool {
+        let known = self.members.get(&self.name).map(|m| m.status_ltime);
+        if known.is_some_and(|t| ltime <= t) {
+            return false;
+        }
+        if leave && self.lifecycle == Lifecycle::Alive {
+            self.join_intent(now);
+            return false;
+        }
+        let Some(local) = self.members.get_mut(&self.name) else {
+            return false;
+        };
+        local.status_ltime = ltime;
         true
     }
 
@@ -366,6 +418,7 @@ impl Serf {
     /// `None` when there is nothing to wait for. memberlist's leave and
     /// [`Serf::finish_leave`] follow.
     pub fn begin_leave(&mut self, now: Duration) -> Option<BroadcastId> {
+        self.lifecycle = Lifecycle::Leaving;
         if let Some(local) = self.members.get_mut(&self.name) {
             local.status = MemberStatus::Leaving;
         }
@@ -375,6 +428,7 @@ impl Serf {
 
     /// Ends a graceful leave after the leave propagate delay: the local node is left.
     pub fn finish_leave(&mut self) {
+        self.lifecycle = Lifecycle::Left;
         if let Some(local) = self.members.get_mut(&self.name) {
             local.status = MemberStatus::Left;
         }
@@ -382,8 +436,20 @@ impl Serf {
 
     /// Forces `node` out (gossip.md §13.3 force-leave): a leave intent at the member clock,
     /// with `prune`, applied locally and queued as [`Serf::begin_leave`] does.
-    pub fn force_leave(&mut self, node: &str, prune: bool, now: Duration) -> Option<BroadcastId> {
-        self.send_leave(node.to_owned(), prune, now)
+    ///
+    /// # Errors
+    /// [`SerfError::ForceLeaveSelf`] for the local node, which leaves with
+    /// [`Serf::begin_leave`] (and is never pruned, ruling M4b-Q103).
+    pub fn force_leave(
+        &mut self,
+        node: &str,
+        prune: bool,
+        now: Duration,
+    ) -> Result<Option<BroadcastId>, SerfError> {
+        if node == self.name {
+            return Err(SerfError::ForceLeaveSelf);
+        }
+        Ok(self.send_leave(node.to_owned(), prune, now))
     }
 
     fn send_leave(&mut self, node: String, prune: bool, now: Duration) -> Option<BroadcastId> {
@@ -393,11 +459,12 @@ impl Serf {
             prune,
         };
         self.member_clock.increment();
-        self.on_leave_intent(&l, now);
+        // ruling: M4b-Q99 — another member alive before the intent is applied.
         let others = self
             .members
             .values()
             .any(|m| m.name != self.name && m.status == MemberStatus::Alive);
+        self.on_leave_intent(&l, now);
         others.then(|| self.intents.push(None, encode_serf(&SerfMsg::Leave(l))))
     }
 
@@ -450,7 +517,12 @@ impl Serf {
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
-            self.erase(&name);
+            // ruling: M4b-Q100 — a member alive again at the deadline keeps its entry.
+            if self.members.get(&name).map(|m| m.status) == Some(MemberStatus::Alive) {
+                self.prunes.remove(&name);
+            } else {
+                self.erase(&name);
+            }
         }
         let t = self.cfg.timings;
         if now >= self.next_queue_check {
