@@ -8,6 +8,7 @@ exempt = ["xtask"]
 kiyome-core = 0
 kiyome-codec = 0
 kiyome-bexpr = 0
+kiyome-state = 0
 
 kiyome-testkit = 1
 kiyome-gotypes = 1
