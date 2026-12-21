@@ -31,7 +31,7 @@ use crate::wire::{self, Msg, Ping, encode};
 /// Push/pulls handled at once; the next is dropped (gossip.md §8.6).
 const MAX_PUSH_PULLS: usize = 128;
 /// First wait after a failed accept or receive, doubling up to [`BACKOFF_MAX`].
-// ruling: as kiyome_rpc's listener; no protocol fact involved.
+// ruling: M4b-Q55.
 const BACKOFF_MIN: Duration = Duration::from_millis(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
 
@@ -74,6 +74,9 @@ pub enum LeaveError {
     /// The leave broadcast was still queued when the timeout passed (gossip.md §10.8).
     #[error("timed out waiting for the leave broadcast")]
     Timeout,
+    /// The member was stopped while waiting; the leave was applied.
+    #[error("the member stopped while waiting for the leave broadcast")]
+    Stopped,
 }
 
 /// Why [`Memberlist::update_meta`] failed.
@@ -86,6 +89,16 @@ pub enum MetaError {
     /// The update was applied, and its broadcast was still queued at the timeout (§10.8).
     #[error("timed out waiting for the meta update broadcast")]
     Timeout,
+    /// The member was stopped while waiting; the update was applied.
+    #[error("the member stopped while waiting for the meta update broadcast")]
+    Stopped,
+}
+
+/// How waiting for a broadcast ended.
+enum Waited {
+    Done,
+    Timeout,
+    Stopped,
 }
 
 /// The live keyring of a running pool: changes apply to the next datagram and stream
@@ -153,6 +166,8 @@ struct Shared<T: Transport> {
     /// Wakes the timer loop after the core changed outside it.
     wake: Notify,
     streams: Arc<Semaphore>,
+    /// Inbound streams reading and decoding their body (ruling M4b-Q59).
+    decodes: Semaphore,
     push_pulls: Arc<Semaphore>,
     tasks: TaskTracker,
     stop: CancellationToken,
@@ -169,6 +184,7 @@ impl<T: Transport> std::fmt::Debug for Shared<T> {
 /// `f`, or `None` once `d` passed on `clock`.
 async fn within<F: Future>(clock: &dyn Clock, d: Duration, f: F) -> Option<F::Output> {
     tokio::select! {
+        biased;
         r = f => Some(r),
         () = clock.sleep(d) => None,
     }
@@ -178,6 +194,10 @@ impl<T: Transport> Memberlist<T> {
     /// Starts a member on `udp` and `listener`, both bound on `cfg.advertise`'s port (ruling
     /// M4b-Q27), and spawns the UDP receive loop, the accept loop and the timer loop. They run
     /// until [`Memberlist::shutdown`], `stop`, or the member is dropped.
+    ///
+    /// Set the UDP socket's receive buffer (`SO_RCVBUF`) to 2 MiB before passing it, as the
+    /// reference requests (gossip.md §8.7): the receive loop sends each datagram's replies
+    /// before it reads the next (ruling M4b-Q58), so a burst waits in that buffer.
     ///
     /// # Errors
     /// [`StartError::Port`] for a socket on another port, [`StartError::Config`] for an invalid
@@ -211,7 +231,10 @@ impl<T: Transport> Memberlist<T> {
         // installed later.
         let keyring = cfg.framing.keyring.get_or_insert_with(Arc::default).clone();
         let framing = cfg.framing.clone();
-        let max_streams = framing.limits.max_inbound_streams;
+        let (max_streams, max_decodes) = (
+            framing.limits.max_inbound_streams,
+            framing.limits.stream_decodes,
+        );
         let (timings, advertise, name) = (cfg.timings, cfg.advertise, cfg.name.clone());
         let core = Core::new(cfg, env.rng().clone(), env.clock().monotonic())?;
         let stop = stop.child_token();
@@ -228,6 +251,7 @@ impl<T: Transport> Memberlist<T> {
             wake: Notify::new(),
             // ruling: M4b-Q11 — all inbound streams together.
             streams: Arc::new(Semaphore::new(max_streams.min(Semaphore::MAX_PERMITS))),
+            decodes: Semaphore::new(max_decodes.min(Semaphore::MAX_PERMITS)),
             push_pulls: Arc::new(Semaphore::new(MAX_PUSH_PULLS)),
             tasks: TaskTracker::new(),
             stop: stop.clone(),
@@ -249,7 +273,10 @@ impl<T: Transport> Memberlist<T> {
     /// gets a push/pull with `Join` true. Returns how many exchanges succeeded.
     ///
     /// With a `name/` prefix the peer's reply must list that name as alive at the address
-    /// dialled, or the exchange fails before anything is merged.
+    /// dialled, or the exchange fails before anything is merged (ruling M4b-Q57).
+    ///
+    /// The peer replies, then merges (§10.10), so when that check or our merge fails, the
+    /// peer has already merged our state: a failed join can still leave this node known there.
     ///
     /// # Errors
     /// [`JoinError::NoneSucceeded`] when no exchange succeeded, a failed merge included.
@@ -275,12 +302,14 @@ impl<T: Transport> Memberlist<T> {
             parse_join_addr(a, self.s.advertise.port()).map_err(|e| vec![e.to_string()])?;
         let mut ips = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => self
-                .s
-                .t
-                .resolve(&host)
-                .await
-                .map_err(|e| vec![format!("resolve {host}: {e}")])?,
+            Err(_) => within(
+                &*self.s.clock,
+                self.s.timings.tcp_timeout,
+                self.s.t.resolve(&host),
+            )
+            .await
+            .ok_or_else(|| vec![format!("resolve {host}: timed out")])?
+            .map_err(|e| vec![format!("resolve {host}: {e}")])?,
         };
         let mut seen = std::collections::HashSet::new();
         ips.retain(|ip| seen.insert(*ip));
@@ -306,13 +335,14 @@ impl<T: Transport> Memberlist<T> {
     /// `timeout` passed. The member keeps running until [`Memberlist::shutdown`].
     ///
     /// # Errors
-    /// [`LeaveError::Timeout`] when the broadcast was still queued at the timeout.
+    /// [`LeaveError::Timeout`] when the broadcast was still queued at the timeout,
+    /// [`LeaveError::Stopped`] when the member stopped first.
     pub async fn leave(&self, timeout: Duration) -> Result<(), LeaveError> {
         let id = self.s.update(|c, d, now| c.leave(d, now));
-        if self.s.wait_broadcast(id, timeout).await {
-            Ok(())
-        } else {
-            Err(LeaveError::Timeout)
+        match self.s.wait_broadcast(id, timeout).await {
+            Waited::Done => Ok(()),
+            Waited::Timeout => Err(LeaveError::Timeout),
+            Waited::Stopped => Err(LeaveError::Stopped),
         }
     }
 
@@ -320,13 +350,14 @@ impl<T: Transport> Memberlist<T> {
     /// [`Memberlist::leave`] does (gossip.md §10.8).
     ///
     /// # Errors
-    /// [`MetaError::Invalid`] for `meta` over the limit, [`MetaError::Timeout`] as for leave.
+    /// [`MetaError::Invalid`] for `meta` over the limit; [`MetaError::Timeout`] and
+    /// [`MetaError::Stopped`] as for leave.
     pub async fn update_meta(&self, meta: Vec<u8>, timeout: Duration) -> Result<(), MetaError> {
         let id = self.s.update(|c, d, now| c.set_meta(d, meta, now))?;
-        if self.s.wait_broadcast(id, timeout).await {
-            Ok(())
-        } else {
-            Err(MetaError::Timeout)
+        match self.s.wait_broadcast(id, timeout).await {
+            Waited::Done => Ok(()),
+            Waited::Timeout => Err(MetaError::Timeout),
+            Waited::Stopped => Err(MetaError::Stopped),
         }
     }
 
@@ -387,6 +418,7 @@ impl<T: Transport> Shared<T> {
     /// Sleeps `d` on the clock; false when stopped first.
     async fn pause(&self, d: Duration) -> bool {
         tokio::select! {
+            biased;
             () = self.stop.cancelled() => false,
             () = self.clock.sleep(d) => true,
         }
@@ -396,19 +428,20 @@ impl<T: Transport> Shared<T> {
     /// or a wake.
     async fn timer_loop(self: Arc<Self>) {
         loop {
-            let (out, wait) = self.core(|c, d, now| {
+            let (out, deadline) = self.core(|c, d, now| {
                 if c.poll_deadline().is_some_and(|t| t <= now) {
                     c.handle_timeout(d, now);
                 }
-                let out: Vec<Transmit> = std::iter::from_fn(|| c.poll_transmit()).collect();
-                let wait = c.poll_deadline().map(|t| t.saturating_sub(now));
-                (out, wait)
+                (drain(c), c.poll_deadline())
             });
             for t in out {
                 self.dispatch(t).await;
             }
-            // The core always has a probe, gossip and push/pull timer, so `wait` is set.
-            let wait = wait.unwrap_or(self.timings.probe_interval);
+            // The sends took time: sleep to the deadline, not for the wait computed before them.
+            // The core always has a probe, gossip and push/pull timer, so `deadline` is set.
+            let wait = deadline.map_or(self.timings.probe_interval, |t| {
+                t.saturating_sub(self.clock.monotonic())
+            });
             tokio::select! {
                 () = self.stop.cancelled() => return,
                 () = self.wake.notified() => {}
@@ -449,13 +482,16 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Receives datagrams into a buffer one byte over the limit, so one that does not fit is
-    /// seen and dropped whole, not cut and parsed (gossip.md §8.7).
+    /// seen and dropped whole, not cut and parsed (gossip.md §8.7). The transmits a datagram
+    /// produced are taken under the same lock and sent before the next datagram is read, so a
+    /// flood backs up in the kernel buffer, not in the core (ruling M4b-Q58).
     async fn udp_loop(self: Arc<Self>) {
         let max = self.framing.limits.udp_receive_buffer;
         let mut buf = vec![0u8; max.saturating_add(1)];
         let mut backoff = BACKOFF_MIN;
         loop {
             let got = tokio::select! {
+                biased;
                 () = self.stop.cancelled() => return,
                 r = self.t.recv_from(&self.udp, &mut buf) => r,
             };
@@ -467,8 +503,15 @@ impl<T: Transport> Shared<T> {
                 continue;
             };
             backoff = BACKOFF_MIN;
-            if let Some(packet) = buf.get(..n).filter(|_| n <= max) {
-                self.update(|c, d, now| c.handle_packet(d, from, packet, now));
+            let Some(packet) = buf.get(..n).filter(|_| n <= max) else {
+                continue;
+            };
+            let out = self.update(|c, d, now| {
+                c.handle_packet(d, from, packet, now);
+                drain(c)
+            });
+            for t in out {
+                self.dispatch(t).await;
             }
         }
     }
@@ -478,6 +521,7 @@ impl<T: Transport> Shared<T> {
         let mut backoff = BACKOFF_MIN;
         loop {
             let accepted = tokio::select! {
+                biased;
                 () = self.stop.cancelled() => return,
                 a = self.t.accept(&listener) => a,
             };
@@ -520,13 +564,26 @@ impl<T: Transport> Shared<T> {
 
     /// Reads a request and writes its reply. Returns a push/pull to merge, with its slot of
     /// the push/pull cap.
+    ///
+    /// After the label, the body is read, decompressed and decoded under one of
+    /// `Limits::stream_decodes` permits; a stream waits for one within its deadline (ruling
+    /// M4b-Q59).
     async fn answer(
         &self,
         r: &mut BufReader<T::Stream>,
     ) -> Option<(PushPull, OwnedSemaphorePermit)> {
         let limits = &self.framing.limits;
-        let read = self.framing.read_stream(r).await;
-        let req = match read.and_then(|m| decode_stream_request(&m, limits)) {
+        let read = match self.framing.read_stream_label(r).await {
+            Ok(kind) => {
+                let _decode = self.decodes.acquire().await.ok()?;
+                self.framing
+                    .read_stream_body(r, kind)
+                    .await
+                    .and_then(|m| decode_stream_request(&m, limits))
+            }
+            Err(e) => Err(e),
+        };
+        let req = match read {
             Ok(req) => req,
             Err(e) => {
                 // ruling: M4b-Q51 — answered errors get the `err` reply (§8.6).
@@ -536,7 +593,8 @@ impl<T: Transport> Shared<T> {
                 return None;
             }
         };
-        // gossip.md §8.6: at most 128 push/pulls at once; the next is dropped.
+        // gossip.md §8.6: at most 128 push/pulls at once; the next is dropped. Taken before the
+        // reply and held through the merge (ruling M4b-Q59).
         let permit = match req {
             StreamRequest::PushPull(_) => {
                 Some(Arc::clone(&self.push_pulls).try_acquire_owned().ok()?)
@@ -645,28 +703,35 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Waits until broadcast `id` left the queue or `timeout` passed, checking every gossip
-    /// interval, when broadcasts are sent (gossip.md §10.8, §10.9). True for `None`.
-    async fn wait_broadcast(&self, id: Option<BroadcastId>, timeout: Duration) -> bool {
+    /// interval, when broadcasts are sent (gossip.md §10.8, §10.9). `Done` for `None`.
+    async fn wait_broadcast(&self, id: Option<BroadcastId>, timeout: Duration) -> Waited {
         let Some(id) = id else {
-            return true;
+            return Waited::Done;
         };
         let end = self.clock.monotonic().saturating_add(timeout);
         loop {
             if self.core(|c, _, _| c.broadcast_done(id)) {
-                return true;
+                return Waited::Done;
             }
             let left = end.saturating_sub(self.clock.monotonic());
-            if left.is_zero() || !self.pause(self.timings.gossip_interval.min(left)).await {
-                return false;
+            if left.is_zero() {
+                return Waited::Timeout;
+            }
+            if !self.pause(self.timings.gossip_interval.min(left)).await {
+                return Waited::Stopped;
             }
         }
     }
 }
 
+/// Every transmit the core holds, oldest first.
+fn drain(c: &mut Core) -> Vec<Transmit> {
+    std::iter::from_fn(|| c.poll_transmit()).collect()
+}
+
 /// Whether a push/pull lists `name` as alive at `to` (the `name/` prefix of a join address,
 /// gossip.md §10.10).
-// ruling: the expected name is checked against the reply before anything is merged; §10.10
-// names the prefix but not the check; no protocol fact involved.
+// ruling: M4b-Q57 — checked against the reply before anything is merged.
 fn lists_alive(pp: &PushPull, name: &str, to: SocketAddr) -> bool {
     pp.nodes.iter().any(|n| {
         n.name == name

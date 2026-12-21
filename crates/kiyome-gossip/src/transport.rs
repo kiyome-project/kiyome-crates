@@ -61,12 +61,15 @@ pub trait Transport: Clone + Send + Sync + 'static {
 }
 
 /// UDP and TCP via tokio, with TCP keepalive on every stream as in `kiyome_rpc::TokioNet`:
-/// probes start after 30 s idle, then follow the OS settings.
+/// probes start after 30 s idle, then follow the OS settings (ruling M4b-Q56).
+///
+/// Bind the UDP socket with a 2 MiB receive buffer (`SO_RCVBUF`), as the reference requests
+/// (gossip.md §8.7); this type takes the socket as bound and does not set it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioTransport;
 
 /// Idle time before TCP keepalive probes start.
-// ruling: as kiyome_rpc::TokioNet; no protocol fact involved.
+// ruling: M4b-Q56.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 
 /// Turns keepalive on; a failure is this stream's alone and is ignored.
@@ -74,6 +77,16 @@ fn keepalive(s: tokio::net::TcpStream) -> tokio::net::TcpStream {
     let ka = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
     let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&ka);
     s
+}
+
+/// An accept error that concerns one connection only. Resource errors have no stable
+/// `ErrorKind`, so everything else counts as one.
+fn per_connection(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    matches!(
+        kind,
+        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
+    )
 }
 
 impl Transport for TokioTransport {
@@ -89,9 +102,17 @@ impl Transport for TokioTransport {
         s.recv_from(buf).await
     }
 
+    /// Retries at once when one connection failed before it was accepted; returns other
+    /// errors (out of descriptors or memory: `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), on which
+    /// the shell backs off (ruling M4b-Q55).
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
-        let (s, peer) = l.accept().await?;
-        Ok((keepalive(s), peer))
+        loop {
+            match l.accept().await {
+                Ok((s, peer)) => return Ok((keepalive(s), peer)),
+                Err(e) if per_connection(e.kind()) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn connect(&self, to: SocketAddr) -> io::Result<Self::Stream> {
@@ -111,5 +132,38 @@ impl Transport for TokioTransport {
 
     fn listener_local_addr(&self, l: &Self::Listener) -> io::Result<SocketAddr> {
         l.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    // req: ARC-6
+    #[test]
+    fn only_per_connection_accept_errors_are_retried_at_once() {
+        for k in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(super::per_connection(k), "{k:?}");
+        }
+        // EMFILE and ENFILE have no stable kind; ENOMEM maps to OutOfMemory.
+        for k in [ErrorKind::OutOfMemory, ErrorKind::Other] {
+            assert!(!super::per_connection(k), "{k:?}");
+        }
+    }
+
+    // req: ARC-6
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resource_errors_from_the_os_back_off() {
+        // Linux EMFILE, ENFILE, ENOBUFS, ENOMEM.
+        for errno in [24, 23, 105, 12] {
+            let kind = std::io::Error::from_raw_os_error(errno).kind();
+            assert!(!super::per_connection(kind), "errno {errno}: {kind:?}");
+        }
     }
 }

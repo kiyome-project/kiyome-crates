@@ -35,6 +35,8 @@ pub struct Limits {
     pub max_relays: usize,
     /// Pings plus indirect pings handled per received datagram; the rest are ignored.
     pub max_replies_per_packet: usize,
+    /// Inbound streams reading, decompressing and decoding their body at once; the next waits.
+    pub stream_decodes: usize,
 }
 
 impl Default for Limits {
@@ -62,6 +64,9 @@ impl Default for Limits {
             // ruling: M4b-Q46; a legitimate datagram carries one (§8.2 obs: a compound of two
             // pings got two acks), so 8 bounds the replies one datagram can trigger.
             max_replies_per_packet: 8,
+            // ruling: M4b-Q59; bounds transient memory from inbound streams to 4 x the 40 MiB
+            // decompressed limit (gossip.md §8.7).
+            stream_decodes: 4,
         }
     }
 }
@@ -93,5 +98,6 @@ mod tests {
         );
         assert_eq!(l.max_relays, 1024); // ruling M4b-Q34
         assert_eq!(l.max_replies_per_packet, 8); // ruling M4b-Q46
+        assert_eq!(l.stream_decodes, 4); // ruling M4b-Q59
     }
 }

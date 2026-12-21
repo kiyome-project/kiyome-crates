@@ -70,12 +70,15 @@ fn encrypted(k: &SecretKey) -> Framing {
 #[test]
 fn five_members_converge_through_one_seed() {
     let mut c = Cluster::plain(5, TICK);
-    c.join_all_to_first();
     let t = test_lan();
     let bound = t.push_pull_interval + 5 * t.gossip_interval;
+    // The bound counts from before the joins, so it covers them too.
+    let start = c.now();
+    c.join_all_to_first();
     let (who, names) = (all(5), c.names(&all(5)));
+    let done = c.run_until(bound, |c| c.all_alive(&who, &names));
     assert!(
-        c.run_until(bound, |c| c.all_alive(&who, &names)).is_some(),
+        done.is_some_and(|d| d <= start + bound),
         "every member lists 5 alive within {bound:?}"
     );
 }
@@ -85,12 +88,15 @@ fn five_members_converge_through_one_seed() {
 fn fifty_members_converge() {
     // The member count is fixed; the tick grows to keep the wall time down.
     let mut c = Cluster::plain(50, 10 * TICK);
-    c.join_all_to_first();
     let t = test_lan();
     let bound = t.push_pull_interval + 5 * t.gossip_interval;
+    // The bound counts from before the joins, so it covers them too.
+    let start = c.now();
+    c.join_all_to_first();
     let (who, names) = (all(50), c.names(&all(50)));
+    let done = c.run_until(bound, |c| c.all_alive(&who, &names));
     assert!(
-        c.run_until(bound, |c| c.all_alive(&who, &names)).is_some(),
+        done.is_some_and(|d| d <= start + bound),
         "every member lists 50 alive within {bound:?}"
     );
 }
@@ -448,7 +454,8 @@ fn labelled_pool_ignores_unlabelled_member() {
     c.join(2, &["n0"]).unwrap();
     // gossip.md §8.6: a label mismatch closes the stream with no reply.
     let errs = join_error(c.join(3, &["n0"]));
-    assert_eq!(errs.len(), 1);
+    // The initiator sees the stream end without a reply.
+    assert_eq!(errs, [("n0".to_owned(), "stream ended".to_owned())]);
     c.run_for(10 * S);
     for i in 0..3 {
         assert!(c.peers[i].member("n3").is_none());
@@ -609,17 +616,28 @@ fn shutdown_leaves_no_tasks() {
     }
 }
 
+/// A UDP socket and a TCP listener on one free loopback port; retried when another process
+/// holds the TCP port.
+async fn bind_pair(t: TokioTransport) -> (tokio::net::UdpSocket, tokio::net::TcpListener, u16) {
+    for _ in 0..100 {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = t.udp_local_addr(&udp).unwrap().port();
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => return (udp, l, port),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("bind: {e}"),
+        }
+    }
+    panic!("no free port pair");
+}
+
 // req: ARC-7
 #[tokio::test]
 async fn tokio_transport_joins_two_members() {
     let t = TokioTransport;
     let mut started = Vec::new();
     for name in ["a", "b"] {
-        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = t.udp_local_addr(&udp).unwrap().port();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+        let (udp, listener, port) = bind_pair(t).await;
         let advertise = SocketAddr::from(([127, 0, 0, 1], port));
         let cfg =
             MemberlistConfig::new(name.into(), advertise, test_lan(), plain(), VSN, Vec::new())
@@ -637,11 +655,16 @@ async fn tokio_transport_joins_two_members() {
         .unwrap();
         started.push((ml, advertise));
     }
-    let to = format!("localhost:{}", started[0].1.port());
+    let to = format!("127.0.0.1:{}", started[0].1.port());
     assert_eq!(started[1].0.join(&[to]).await.unwrap(), 1);
-    for (ml, _) in &started {
-        assert_eq!(ml.members().len(), 2);
-    }
+    // The listener merges after it replies, so the seed may list the joiner a moment later.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while started.iter().any(|(ml, _)| ml.members().len() != 2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both members list each other");
     for (ml, _) in started {
         ml.shutdown().await;
     }
@@ -674,4 +697,216 @@ async fn start_refuses_a_port_other_than_the_advertised_one() {
     )
     .await;
     assert!(r.is_err());
+}
+
+// req: ARC-6
+#[test]
+fn udp_flood_waits_in_the_socket_not_the_core() {
+    let mut c = Cluster::plain(1, TICK);
+    let transport = c.peers[0].transport.clone();
+    transport.stall_udp.store(true, Ordering::SeqCst);
+    let acks: Arc<Mutex<usize>> = Arc::default();
+    let out = acks.clone();
+    c.sim.client("x", async move {
+        let s = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+        let to = SocketAddr::new(turmoil::lookup("n0"), PORT);
+        tokio::time::sleep(10 * TICK).await;
+        for seq_no in 0..100 {
+            let ping = wire::Msg::Ping(wire::Ping {
+                seq_no,
+                node: String::new(),
+                source_addr: None,
+                source_port: None,
+                source_node: None,
+            });
+            s.send_to(&plain().seal_packet(&wire::encode(&ping)).unwrap(), to)
+                .await?;
+        }
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let (n, _) = s.recv_from(&mut buf).await?;
+            let leaves = support::leaves(&plain(), &buf[..n]);
+            *out.lock().unwrap() += leaves
+                .iter()
+                .filter(|m| matches!(m, wire::Msg::Ack(_)))
+                .count();
+        }
+    });
+    // ruling M4b-Q58: with the first ack's send held, no further datagram is read.
+    c.run_for(S);
+    assert_eq!(transport.received.load(Ordering::SeqCst), 1);
+    transport.stall_udp.store(false, Ordering::SeqCst);
+    c.run_until(S, |_| *acks.lock().unwrap() == 100)
+        .expect("every ping is acked once the sends go out");
+}
+
+// req: ARC-6
+#[test]
+fn fifth_stream_decode_waits_for_a_permit() {
+    let mut c = Cluster::plain(1, TICK);
+    // (when the slow streams were dropped, when the fifth got its reply, its length)
+    let seen: Arc<Mutex<Option<(Duration, Duration, usize)>>> = Arc::default();
+    let out = seen.clone();
+    c.sim.client("x", async move {
+        tokio::time::sleep(10 * TICK).await;
+        let to = SocketAddr::new(turmoil::lookup("n0"), PORT);
+        let mut slow = Vec::new();
+        for _ in 0..4 {
+            // A push/pull whose body never comes: it holds a decode permit.
+            let mut s = turmoil::net::TcpStream::connect(to).await?;
+            s.write_all(&[wire::PUSH_PULL]).await?;
+            slow.push(s);
+        }
+        tokio::time::sleep(10 * TICK).await;
+        let mut fifth = turmoil::net::TcpStream::connect(to).await?;
+        let ping = wire::Msg::Ping(wire::Ping {
+            seq_no: 7,
+            node: String::new(),
+            source_addr: None,
+            source_port: None,
+            source_node: None,
+        });
+        fifth
+            .write_all(&plain().seal_stream(&wire::encode(&ping)).unwrap())
+            .await?;
+        let reader = tokio::spawn(async move {
+            let mut reply = Vec::new();
+            let _ = fifth.read_to_end(&mut reply).await;
+            (turmoil::sim_elapsed().unwrap(), reply.len())
+        });
+        tokio::time::sleep(S).await;
+        let dropped = turmoil::sim_elapsed().unwrap();
+        drop(slow);
+        let (at, len) = reader.await?;
+        *out.lock().unwrap() = Some((dropped, at, len));
+        Ok(())
+    });
+    c.run_until(5 * S, |_| seen.lock().unwrap().is_some())
+        .expect("the fifth stream is answered");
+    let (dropped, at, len) = seen.lock().unwrap().unwrap();
+    // ruling M4b-Q59: four bodies are read at once; the fifth waits, within its deadline, until
+    // a permit is free.
+    assert!(
+        at >= dropped,
+        "answered at {at:?}, before the permits were freed at {dropped:?}"
+    );
+    assert!(len > 0, "the fifth stream got its ack");
+}
+
+// req: ARC-6
+#[test]
+fn join_to_a_silent_peer_fails_at_the_tcp_timeout() {
+    let mut c = Cluster::plain(1, TICK);
+    c.sim.client("silent", async {
+        let l = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+        let mut held = Vec::new();
+        loop {
+            held.push(l.accept().await?);
+        }
+    });
+    c.run_for(10 * TICK);
+    let t = test_lan();
+    let start = c.now();
+    let errs = join_error(c.join(0, &["silent"]));
+    let took = c.now().saturating_sub(start);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].1.contains("timed out"), "{errs:?}");
+    assert!(
+        took >= t.tcp_timeout && took <= t.tcp_timeout + 10 * TICK,
+        "{took:?}"
+    );
+}
+
+// req: ARC-6
+#[test]
+fn unread_reply_closes_at_the_tcp_timeout() {
+    let mut c = Cluster::new(TICK);
+    // A large reply that the peer never takes: writes on accepted streams are held.
+    c.add(Spec {
+        local_state: vec![0xab; 1 << 20],
+        ..Spec::new("n0")
+    });
+    c.peers[0]
+        .transport
+        .stall_accepted
+        .store(true, Ordering::SeqCst);
+    let t = test_lan();
+    let closed: Arc<Mutex<Option<Duration>>> = Arc::default();
+    let out = closed.clone();
+    c.sim.client("x", async move {
+        tokio::time::sleep(10 * TICK).await;
+        let to = SocketAddr::new(turmoil::lookup("n0"), PORT);
+        let mut s = turmoil::net::TcpStream::connect(to).await?;
+        let opened = turmoil::sim_elapsed().unwrap();
+        s.write_all(&push_pull_request()).await?;
+        let _ = s.read_to_end(&mut Vec::new()).await;
+        *out.lock().unwrap() = Some(turmoil::sim_elapsed().unwrap().saturating_sub(opened));
+        Ok(())
+    });
+    let after = |_: &Cluster| *closed.lock().unwrap();
+    c.run_until(t.tcp_timeout + 5 * S, |c| after(c).is_some())
+        .expect("the stream is closed");
+    let d = after(&c).unwrap();
+    // gossip.md §8.6: the deadline is the TCP timeout from accept.
+    assert!(
+        d + 5 * TICK >= t.tcp_timeout && d <= t.tcp_timeout + 5 * TICK,
+        "{d:?}"
+    );
+}
+
+// req: ARC-7
+#[test]
+fn dropping_a_member_stops_its_tasks() {
+    let mut c = Cluster::new(TICK);
+    let counts: Arc<Mutex<Option<(usize, usize)>>> = Arc::default();
+    let out = counts.clone();
+    c.sim.client("x", async move {
+        let advertise = SocketAddr::new(turmoil::lookup("x"), PORT);
+        let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+        let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+        let cfg =
+            MemberlistConfig::new("x".into(), advertise, test_lan(), plain(), VSN, Vec::new())?;
+        let env = Env::new(
+            Arc::new(kiyome_core::SystemClock::new()),
+            Arc::new(kiyome_testkit::SeededRng::new(1)),
+            Arc::new(kiyome_testkit::SeqIdGen::default()),
+        );
+        let before = support::alive_tasks();
+        let ml = Memberlist::start(
+            support::TurmoilTransport::default(),
+            udp,
+            listener,
+            cfg,
+            env,
+            Arc::new(Recorder::default()),
+            CancellationToken::new(),
+        )
+        .await?;
+        tokio::time::sleep(10 * TICK).await;
+        assert!(support::alive_tasks() > before);
+        drop(ml);
+        tokio::time::sleep(10 * TICK).await;
+        *out.lock().unwrap() = Some((before, support::alive_tasks()));
+        Ok(())
+    });
+    c.run_until(S, |_| counts.lock().unwrap().is_some())
+        .expect("the client finishes");
+    let (before, after) = counts.lock().unwrap().unwrap();
+    assert_eq!(after, before);
+}
+
+// req: ARC-7
+#[test]
+fn leave_reports_a_stop_while_waiting() {
+    let mut c = converged(2);
+    // A stop while the leave waits for its broadcast is not a timeout.
+    let stop = c.peers[1].stop.clone();
+    let r = c.call(1, |ml| async move {
+        let cancel = async {
+            tokio::time::sleep(TICK).await;
+            stop.cancel();
+        };
+        tokio::join!(ml.leave(3600 * S), cancel).0
+    });
+    assert_eq!(r, Err(kiyome_gossip::memberlist::LeaveError::Stopped));
 }
