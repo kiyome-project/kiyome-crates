@@ -26,6 +26,15 @@ impl LamportClock {
         self.0
     }
 
+    /// Whether a received time `v` may be witnessed: not `u64::MAX` and at most 2^32 ahead.
+    ///
+    /// ruling: M4b-Q102 — a forged time must not wrap the clock (M4b-Q12) or jump it so far
+    /// that it freezes statuses; legitimate clocks advance by one per intent, event or query.
+    #[must_use]
+    pub fn plausible(&self, v: u64) -> bool {
+        v != u64::MAX && v.saturating_sub(self.0) <= 1 << 32
+    }
+
     /// Unchanged when `v` is below the counter, otherwise `v + 1`.
     pub fn witness(&mut self, v: u64) {
         if v >= self.0 {

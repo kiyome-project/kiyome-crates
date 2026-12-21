@@ -19,8 +19,8 @@ use kiyome_gossip::MemberEvent;
 use kiyome_gossip::internals::members::{Member, MemberState};
 use kiyome_gossip::internals::serf::{
     JoinIntent, LeaveIntent, MemberStatus, Serf, SerfConfig, SerfConfigError, SerfDelegate,
-    SerfEvent, SerfLimits, SerfMember, SerfMsg, SerfPushPull, SerfTimings, TagsError, decode_serf,
-    decode_tags, encode_serf, encode_tags,
+    SerfError, SerfEvent, SerfLimits, SerfMember, SerfMsg, SerfPushPull, SerfTimings, TagsError,
+    decode_serf, decode_tags, encode_serf, encode_tags,
 };
 use kiyome_testkit::SeededRng;
 use support::{Pool, S, VSN, addr, plain, test_lan, test_serf};
@@ -214,14 +214,18 @@ fn join_intent_not_newer_than_status_time_is_ignored() {
     let mut s = serf();
     ml_join(&mut s, "n1", 2, S);
     s.on_message(&leave(5, "n1", false), S);
-    assert_eq!(queued(&mut s).len(), 1);
     s.on_message(&join(5, "n1"), S);
     assert_eq!(status(&s, "n1"), Some((MemberStatus::Leaving, 5)));
-    assert!(queued(&mut s).iter().all(|m| *m == leave(5, "n1", false)));
-    // A newer one applies: leaving goes back to alive, and it is rebroadcast (§13.3).
-    s.on_message(&join(6, "n1"), S);
-    assert_eq!(status(&s, "n1"), Some((MemberStatus::Alive, 6)));
-    assert!(queued(&mut s).contains(&join(6, "n1")));
+    assert_eq!(queued(&mut s), vec![leave(5, "n1", false)]);
+    // A newer leave keeps a leaving member leaving (§13.3) and is rebroadcast.
+    s.on_message(&leave(6, "n1", false), S);
+    assert_eq!(status(&s, "n1"), Some((MemberStatus::Leaving, 6)));
+    // A newer join applies: leaving goes back to alive, and it is rebroadcast (§13.3).
+    s.on_message(&join(7, "n1"), S);
+    assert_eq!(status(&s, "n1"), Some((MemberStatus::Alive, 7)));
+    let q = queued(&mut s);
+    assert!(q.contains(&leave(6, "n1", false)) && q.contains(&join(7, "n1")));
+    assert!(!q.contains(&join(5, "n1")));
 }
 
 // req: WIRE-002
@@ -280,14 +284,32 @@ fn force_leave_turns_failed_into_left() {
     ml_leave(&mut s, "n1", 2, S);
     events(&mut s);
     // Clock 1 after start-up (§12.3): the intent carries 1 and the clock moves to 2.
-    let id = s.force_leave("n1", false, 2 * S).unwrap();
+    let id = s.force_leave("n1", false, 2 * S).unwrap().unwrap();
     assert_eq!(status(&s, "n1"), Some((MemberStatus::Left, 1)));
     assert!(matches!(&events(&mut s)[..], [SerfEvent::MemberLeave(m)] if m.name == "n1"));
     assert!(!s.broadcast_done(id));
     assert_eq!(queued(&mut s), vec![leave(1, "n1", false)]);
     // Nothing to wait for with no other member alive.
     let mut alone = serf();
-    assert_eq!(alone.force_leave("n9", false, S), None);
+    assert_eq!(alone.force_leave("n9", false, S), Ok(None));
+    // The local node leaves through `begin_leave`, never by force.
+    assert_eq!(
+        alone.force_leave(LOCAL, true, S),
+        Err(SerfError::ForceLeaveSelf)
+    );
+    assert_eq!(status(&alone, LOCAL).unwrap().0, MemberStatus::Alive);
+}
+
+// req: WIRE-002
+#[test]
+fn force_leave_of_the_only_other_alive_member_is_queued() {
+    // ruling: M4b-Q99 — "another member alive" is judged before the intent is applied.
+    let mut s = serf();
+    ml_join(&mut s, "n1", 2, S);
+    let id = s.force_leave("n1", false, S).unwrap().unwrap();
+    assert_eq!(status(&s, "n1"), Some((MemberStatus::Leaving, 1)));
+    assert!(!s.broadcast_done(id));
+    assert_eq!(queued(&mut s), vec![leave(1, "n1", false)]);
 }
 
 // req: WIRE-002
@@ -344,6 +366,109 @@ fn prune_reaps_at_once_when_failed_and_after_8_s_when_alive() {
 
 // req: WIRE-002
 #[test]
+fn prune_is_cancelled_when_the_member_refutes() {
+    // ruling: M4b-Q100 — a member alive again at the deadline keeps its entry.
+    let mut s = serf();
+    ml_join(&mut s, "n2", 3, Duration::ZERO);
+    s.on_message(&leave(6, "n2", true), Duration::ZERO);
+    s.on_message(&join(7, "n2"), S);
+    assert_eq!(s.poll_deadline(), Some(8 * S));
+    s.handle_timeout(8 * S);
+    assert_eq!(status(&s, "n2"), Some((MemberStatus::Alive, 7)));
+    assert_eq!(s.poll_deadline(), Some(15 * S));
+}
+
+// req: WIRE-002
+#[test]
+fn forged_leave_for_us_is_refuted_whatever_our_table_entry_says() {
+    // ruling: M4b-Q103 — the local lifecycle decides, not the table status.
+    let mut s = serf();
+    ml_leave(&mut s, LOCAL, 1, S); // memberlist reported us gone: the entry is failed
+    assert_eq!(status(&s, LOCAL).unwrap().0, MemberStatus::Failed);
+    queued(&mut s);
+    s.on_message(&leave(9, LOCAL, true), S);
+    assert_eq!(queued(&mut s), vec![join(10, LOCAL)]);
+    assert!(s.member(LOCAL).is_some());
+    // A forged join does not revive or change our status either; it only moves the time.
+    s.on_message(&join(20, LOCAL), S);
+    assert_eq!(status(&s, LOCAL), Some((MemberStatus::Failed, 20)));
+
+    // Before memberlist reported us, an intent naming us is never held.
+    let mut early = serf_with(SerfConfig::new(BTreeMap::new(), test_serf()).unwrap());
+    early.on_message(&leave(5, LOCAL, false), S);
+    early.on_member_event(&MemberEvent::Join(ml_member(LOCAL, 1, b"")), S);
+    assert_eq!(status(&early, LOCAL).unwrap().0, MemberStatus::Alive);
+    assert_eq!(queued(&mut early), vec![join(6, LOCAL)]);
+}
+
+// req: WIRE-002
+#[test]
+fn forged_prune_for_us_never_erases_us() {
+    // ruling: M4b-Q103
+    let mut s = serf();
+    ml_join(&mut s, "n1", 2, S);
+    s.on_message(&leave(5, LOCAL, true), S);
+    s.begin_leave(S);
+    s.on_message(&leave(50, LOCAL, true), S);
+    ml_leave(&mut s, LOCAL, 1, 2 * S);
+    s.finish_leave();
+    s.on_message(&leave(60, LOCAL, true), 2 * S);
+    for t in [8 * S, 15 * S, 30 * S] {
+        s.handle_timeout(t);
+    }
+    assert_eq!(status(&s, LOCAL), Some((MemberStatus::Left, 60)));
+    assert!(
+        events(&mut s)
+            .iter()
+            .all(|e| !matches!(e, SerfEvent::MemberReap(_)))
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn oversized_intent_is_dropped() {
+    // ruling: M4b-Q101 — over `intent_size` (1024) bytes, trailing bytes included, the
+    // intent is not decoded, witnessed, held or rebroadcast.
+    let mut s = serf();
+    let padded = |len: usize| {
+        let mut m = leave(5, "u1", false);
+        m.resize(len, 0xc0);
+        m
+    };
+    s.on_message(&padded(1025), S);
+    s.on_message(&leave(5, &"x".repeat(1100), false), S);
+    assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
+    ml_join(&mut s, "u1", 2, S);
+    assert_eq!(status(&s, "u1"), Some((MemberStatus::Alive, 0)));
+    s.join_intent(S);
+    assert!(
+        queued(&mut s).contains(&join(1, LOCAL)),
+        "the clock did not move"
+    );
+    // 1024 bytes are accepted.
+    s.on_message(&padded(1024), S);
+    assert_eq!(status(&s, "u1"), Some((MemberStatus::Leaving, 5)));
+}
+
+// req: WIRE-002
+#[test]
+fn lamport_jump_past_2_pow_32_or_max_is_dropped() {
+    // ruling: M4b-Q102 — checked against the member clock (1 after start-up) before
+    // witnessing.
+    let jump = 1u64 << 32;
+    let mut s = serf();
+    s.on_message(&leave(u64::MAX, "a", false), S);
+    s.on_message(&join(u64::MAX, "a"), S);
+    s.on_message(&leave(1 + jump + 1, "b", false), S);
+    assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
+    s.on_message(&leave(1 + jump, "c", false), S);
+    assert_eq!(queued(&mut s), vec![leave(1 + jump, "c", false)]);
+    s.join_intent(S);
+    assert!(queued(&mut s).contains(&join(jump + 2, LOCAL)));
+}
+
+// req: WIRE-002
+#[test]
 fn join_intent_witnesses_its_own_time() {
     let mut s = serf();
     // At start-up each clock is incremented once (§12.3): c = 1.
@@ -385,7 +510,7 @@ fn received_intent_is_rebroadcast_with_the_received_bytes() {
 
 // req: WIRE-002
 #[test]
-fn push_pull_state_as_a_message_is_dropped_before_decoding() {
+fn push_pull_state_as_a_message_has_no_effect() {
     // ruling: M4b-Q98 — a type-2 message is never a gossip or stream `user` message (§12.1).
     let mut s = serf();
     let state = encode_serf(&SerfMsg::PushPull(SerfPushPull {
@@ -491,6 +616,7 @@ fn serf_limits_default_to_the_section_9_2_values_and_rulings() {
     assert_eq!(l.queue_min_depth, 4096); // gossip.md §9.2
     assert_eq!(l.snapshot_min_compact, 131_072); // gossip.md §14
     assert_eq!(l.max_state_entries, 1_048_576); // gossip.md §8.7
+    assert_eq!(l.intent_size, 1024); // ruling M4b-Q101
     assert_eq!((l.slot_entries, l.recent_intents), (64, 4096)); // ruling M4b-Q75
     assert_eq!(l.max_relay_factor, 5); // gossip.md §5, ruling M4b-Q76
     assert_eq!(l.query_responses, 16_384); // ruling M4b-Q78
@@ -517,7 +643,7 @@ fn serf_config_refuses_long_tags_and_zero_values() {
         Err(SerfConfigError::Tags(TagsError::TooLong { max: 512, .. }))
     ));
 
-    let limits: [(&str, Zero); 18] = [
+    let limits: [(&str, Zero); 19] = [
         ("user_event_size", |l| l.user_event_size = 0),
         ("query_size", |l| l.query_size = 0),
         ("query_response_size", |l| l.query_response_size = 0),
@@ -528,6 +654,7 @@ fn serf_config_refuses_long_tags_and_zero_values() {
         ("max_state_entries", |l| l.max_state_entries = 0),
         ("slot_entries", |l| l.slot_entries = 0),
         ("recent_intents", |l| l.recent_intents = 0),
+        ("intent_size", |l| l.intent_size = 0),
         ("max_relay_factor", |l| l.max_relay_factor = 0),
         ("query_responses", |l| l.query_responses = 0),
         ("event_rate", |l| l.event_rate = 0),

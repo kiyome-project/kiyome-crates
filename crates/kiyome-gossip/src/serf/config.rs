@@ -58,6 +58,8 @@ pub struct SerfLimits {
     pub slot_entries: usize,
     /// Intents held for unknown nodes.
     pub recent_intents: usize,
+    /// A received join or leave intent, bytes.
+    pub intent_size: usize,
     /// Highest `RelayFactor` honoured.
     pub max_relay_factor: u8,
     /// Acks and responses one query collects.
@@ -89,6 +91,7 @@ impl Default for SerfLimits {
             max_state_entries: 1_048_576,  // gossip.md §8.7 node entries
             slot_entries: 64,              // ruling: M4b-Q75
             recent_intents: 4096,          // ruling: M4b-Q75
+            intent_size: 1024,             // ruling: M4b-Q101
             max_relay_factor: 5,           // gossip.md §5 CLI maximum, ruling: M4b-Q76
             query_responses: 16_384,       // ruling: M4b-Q78
             event_rate: 512,               // ruling: M4b-Q77
@@ -115,6 +118,7 @@ impl SerfLimits {
             ("max_state_entries", self.max_state_entries == 0),
             ("slot_entries", self.slot_entries == 0),
             ("recent_intents", self.recent_intents == 0),
+            ("intent_size", self.intent_size == 0),
             ("max_relay_factor", self.max_relay_factor == 0),
             ("query_responses", self.query_responses == 0),
             ("event_rate", self.event_rate == 0),
