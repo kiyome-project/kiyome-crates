@@ -15,10 +15,12 @@
 //!   with `verify_incoming` is the defence.
 
 pub mod awareness;
+pub mod config;
 pub mod frame;
 pub mod keyring;
 pub mod limits;
 pub mod lzw;
+pub mod memberlist;
 pub mod members;
 pub mod queue;
 pub mod suspicion;

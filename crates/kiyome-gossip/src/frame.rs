@@ -176,6 +176,15 @@ impl Framing {
         self.ring().filter(|_| self.verify_outgoing)
     }
 
+    /// The bytes [`Framing::seal_packet`] adds around a message at most: the label header
+    /// (`2 + label length`) and, when it seals, the version-1 encryption overhead (gossip.md
+    /// §11.2, §8.5).
+    #[must_use]
+    pub fn packet_overhead(&self) -> usize {
+        let sealing = self.sealing_ring().map_or(0, |_| overhead(SEAL_VERSION));
+        self.label_header().len() + sealing
+    }
+
     /// Opens a datagram in the order of gossip.md §8.2: label, decryption, the outermost CRC,
     /// then compound and compress, unwrapped up to `limits.max_nesting` levels.
     ///
