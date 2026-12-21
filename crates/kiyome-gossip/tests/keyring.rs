@@ -364,7 +364,6 @@ fn keyring_file_with_bad_base64_is_an_error_without_the_text() {
 
 // req: WIRE-006
 #[test]
-#[ignore = "waits for gossip.md Task 1 captures"]
 fn opens_the_captured_encrypted_ping() {
     // gossip.md §8.5 datagrams: the sealed bytes are the whole packet, AAD is the (empty) label.
     let ring = ring(&[&SecretKey::try_from(TEST_KEY.to_vec()).unwrap()]);
@@ -377,7 +376,6 @@ fn opens_the_captured_encrypted_ping() {
 
 // req: WIRE-006
 #[test]
-#[ignore = "waits for gossip.md Task 1 captures"]
 fn opens_the_captured_encrypted_stream() {
     // gossip.md §8.5 streams: [10][length u32 BE][sealed], AAD is the five header bytes and
     // the (empty) label.

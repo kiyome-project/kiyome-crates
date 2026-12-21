@@ -1,5 +1,5 @@
 //! The memberlist wire messages against the Consul 2.1.1 captures (unsu `docs/protocol/gossip.md`
-//! §8.1, §10.10, §15.3; `tests/data/README.md`).
+//! §8.1, §10.10, §15.3; `tests/data/consul-2.1.1/README.md`).
 
 #![allow(
     clippy::unwrap_used,

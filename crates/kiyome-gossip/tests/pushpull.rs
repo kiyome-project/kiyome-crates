@@ -1,6 +1,6 @@
 //! Push/pull exchange, merge rules, join addresses and stream requests (unsu
 //! `docs/protocol/gossip.md` §8.6, §8.7, §8.8, §10.6, §10.10), against the Consul 2.1.1 capture
-//! (`tests/data/README.md`).
+//! (`tests/data/consul-2.1.1/README.md`).
 
 #![allow(
     clippy::unwrap_used,
