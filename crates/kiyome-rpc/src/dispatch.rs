@@ -86,6 +86,18 @@ impl<R: Copy + Debug + Send + Sync + 'static> DispatchTable<R> {
         self.outer.get(&b).copied()
     }
 
+    pub(crate) fn inner_action(&self, b: u8) -> Option<Action<R>> {
+        self.inner.get(&b).copied()
+    }
+
+    pub(crate) fn alpn_action(&self, name: &[u8]) -> Option<Action<R>> {
+        self.alpn.iter().find(|(n, _)| n == name).map(|(_, a)| *a)
+    }
+
+    pub(crate) fn alpn_names(&self) -> Vec<Vec<u8>> {
+        self.alpn.iter().map(|(n, _)| n.clone()).collect()
+    }
+
     pub(crate) fn is_native_tls(&self, b: u8) -> bool {
         self.native_tls == Some(b)
     }

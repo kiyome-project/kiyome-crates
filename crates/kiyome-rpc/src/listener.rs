@@ -17,13 +17,16 @@ use tokio_util::task::TaskTracker;
 
 use crate::dispatch::{Action, DispatchTable};
 use crate::net::{BoxIo, Net};
+use crate::tls::{self, Routed, Tls};
 
 /// Listener settings.
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
     /// One deadline from accept for the type byte, a TLS handshake and the inner byte.
     pub handshake_timeout: Duration,
-    /// Server TLS; `None` closes TLS bytes with [`Closed::NoTls`].
+    /// Server TLS; `None` closes TLS bytes with [`Closed::NoTls`]. The upgrade byte uses it as
+    /// given. Native TLS uses a copy whose ALPN names are the table's (see [`DispatchTable::alpn`]).
+    /// Client certificates are verified as this config's verifier says (`verify_incoming`).
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Refuse plain bytes the table does not allow when TLS is required.
     pub require_tls: bool,
@@ -64,7 +67,7 @@ pub trait Handler<R>: Clone + Send + Sync + 'static {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Closed {
-    /// EOF before the first byte.
+    /// EOF before the type byte (or the inner byte after a TLS upgrade).
     #[error("connection closed before the type byte")]
     Eof,
     /// No byte (or handshake) within the deadline.
@@ -76,7 +79,8 @@ pub enum Closed {
     /// The table refuses the byte or ALPN name with this reason.
     #[error("{0}")]
     Refused(&'static str),
-    /// A TLS byte inside TLS.
+    /// A TLS byte inside TLS: an inner [`Action::Tls`] or native-TLS byte (the inner byte), or an
+    /// ALPN name mapped to [`Action::Tls`] (the native-TLS byte).
     #[error("TLS-in-TLS refused (inner byte {0:#04x})")]
     TlsInTls(u8),
     /// A TLS byte while TLS is not configured.
@@ -85,6 +89,9 @@ pub enum Closed {
     /// A plain byte while TLS is required.
     #[error("non-TLS connection (type byte {0:#04x}) refused: TLS is required")]
     PlainRefused(u8),
+    /// Native TLS negotiated no ALPN name the table knows.
+    #[error("native TLS without a served ALPN name")]
+    NoAlpn,
     /// The TLS handshake failed.
     #[error("TLS handshake failed: {0}")]
     Handshake(String),
@@ -94,7 +101,7 @@ pub enum Closed {
     /// `accept` failed; the listener backs off and keeps listening.
     #[error("accept failed: {0}")]
     Accept(io::ErrorKind),
-    /// Reading the first byte failed.
+    /// Reading the type byte (or the inner byte) failed.
     #[error("reading the type byte failed: {0}")]
     Io(io::ErrorKind),
 }
@@ -121,6 +128,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(1);
 struct Ctx<R, H, F> {
     table: Arc<DispatchTable<R>>,
     cfg: ListenerConfig,
+    tls: Option<Tls>,
     handler: H,
     report: F,
 }
@@ -141,9 +149,11 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
     R: Copy + Debug + Send + Sync + 'static,
 {
     let cap = cfg.max_conns_per_ip;
+    let tls = cfg.tls.as_ref().map(|c| Tls::new(c, &table));
     let ctx = Arc::new(Ctx {
         table,
         cfg,
+        tls,
         handler,
         report,
     });
@@ -216,13 +226,13 @@ where
 {
     // `timeout`, not `timeout_at`: it cannot overflow on a huge configured timeout.
     let left = ctx.cfg.handshake_timeout.saturating_sub(start.elapsed());
-    let routed = tokio::time::timeout(left, route(stream, &ctx.table, &ctx.cfg))
+    // The handshake and the inner byte run inside `route`, so this one deadline covers them.
+    let routed = tokio::time::timeout(left, route(stream, ctx))
         .await
         .unwrap_or(Err(Closed::Timeout));
     let routed_after = start.elapsed();
     match routed {
-        Ok((route, io)) => {
-            let tls = None;
+        Ok((route, io, tls)) => {
             ctx.handler
                 .handle(Conn {
                     route,
@@ -242,43 +252,39 @@ where
     }
 }
 
-/// Reads the first byte and picks the route (`rpc.md` §8.1).
-async fn route<S, R>(
-    mut stream: S,
-    table: &DispatchTable<R>,
-    cfg: &ListenerConfig,
-) -> Result<(R, BoxIo), Closed>
+/// Reads the first byte and picks the route (`rpc.md` §8.1), through TLS when the byte says so.
+async fn route<S, R, H, F>(mut stream: S, ctx: &Ctx<R, H, F>) -> Result<Routed<R>, Closed>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: Copy + Debug + Send + Sync + 'static,
 {
-    let mut first = [0u8];
-    match stream.read(&mut first).await {
-        Ok(0) => return Err(Closed::Eof),
-        Ok(_) => {}
-        Err(e) => return Err(Closed::Io(e.kind())),
-    }
-    let [b] = first;
+    let (table, tls) = (&*ctx.table, ctx.tls.as_ref());
+    let b = first_byte(&mut stream).await?;
     if table.is_native_tls(b) {
-        return Err(tls(cfg, b));
+        return tls::native(stream, b, tls, table).await;
     }
     match table.outer(b) {
         None => Err(Closed::Unknown(b)),
         // Checked before `require_tls`, so a refused byte keeps its reason (M6 follow-up).
         Some(Action::Refuse(reason)) => Err(Closed::Refused(reason)),
-        Some(Action::Tls) => Err(tls(cfg, b)),
-        Some(Action::Serve(_)) if cfg.require_tls && !table.plain_allowed(b) => {
+        Some(Action::Tls) => tls::upgrade(stream, b, tls, table).await,
+        Some(Action::Serve(_)) if ctx.cfg.require_tls && !table.plain_allowed(b) => {
             Err(Closed::PlainRefused(b))
         }
-        Some(Action::Serve(r)) => Ok((r, Box::new(stream))),
+        Some(Action::Serve(r)) => Ok((r, Box::new(stream), None)),
     }
 }
 
-fn tls(cfg: &ListenerConfig, b: u8) -> Closed {
-    match cfg.tls {
-        None => Closed::NoTls(b),
-        // shortcut: no handshake yet; M4a Task 6 adds it (and must replay a native-TLS byte).
-        Some(_) => Closed::Handshake("TLS dispatch is not built yet".to_owned()),
+/// Reads one type byte.
+pub(crate) async fn first_byte<S: AsyncRead + Unpin>(stream: &mut S) -> Result<u8, Closed> {
+    let mut first = [0u8];
+    match stream.read(&mut first).await {
+        Ok(0) => Err(Closed::Eof),
+        Ok(_) => {
+            let [b] = first;
+            Ok(b)
+        }
+        Err(e) => Err(Closed::Io(e.kind())),
     }
 }
 

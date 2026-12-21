@@ -7,6 +7,7 @@
 pub mod dispatch;
 pub mod listener;
 pub mod net;
+mod tls;
 
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};
