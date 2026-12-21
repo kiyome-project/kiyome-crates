@@ -82,6 +82,10 @@ jobs:
           kiyome-xtask = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-xtask" }
           kiyome-rpc = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-rpc" }
           EOF
+          # The product's lockfile pins its tag's versions, and cargo ignores a
+          # patch whose version differs ("patch was not used"): move them here.
+          cd "${{ matrix.product }}"
+          cargo update $(grep -o '^kiyome-[a-z]*' Cargo.toml | sort -u | sed 's/^/-p /')
       - name: Test the product
         if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
