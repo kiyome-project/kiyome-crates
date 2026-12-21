@@ -25,10 +25,17 @@
 //!   walks, but memory and every later probe pass and gossip tick grow with the table. Gossip
 //!   encryption with `verify_incoming` is the defence.
 //! - **Stream memory** (ruling M4b-Q59). At most `Limits::stream_decodes` (4) inbound streams
-//!   read, decompress and decode a body at once, so transient memory from inbound streams is
-//!   bounded by 4 x the 40 MiB decompressed limit (§8.4, §8.7). In a plaintext pool any host
-//!   that reaches the port can hold that much; gossip encryption with `verify_incoming` is the
-//!   defence.
+//!   read, decompress and decode a body at once: up to 4 x the 40 MiB decompressed limit
+//!   (§8.4, §8.7) for bodies being read. On top of that, up to `Limits::push_pulls` (128,
+//!   §8.6) decoded push/pulls are held through a reply the peer may read slowly (until the TCP
+//!   timeout) and through the merge. A plaintext pool, or any key holder, can fill both;
+//!   products may lower `push_pulls` and the push/pull size limits.
+//! - **Slow bodies** (ruling M4b-Q60). A body holding a decode permit must arrive at
+//!   `Limits::stream_body_rate` (1 MiB/s) on average after a grace of
+//!   `Limits::stream_body_grace` (1 s), or its stream is closed. A sender with about 4 MiB/s
+//!   can still keep all 4 permits busy. Encryption does not prevent this: the body is read
+//!   before it is decrypted. The TCP timeout and network ACLs on the gossip port are the
+//!   defences.
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.

@@ -557,8 +557,9 @@ fn slow_stream_closes_at_the_tcp_timeout() {
             tasks.push(tokio::spawn(async move {
                 let mut s = turmoil::net::TcpStream::connect(to).await.unwrap();
                 let opened = turmoil::sim_elapsed().unwrap();
-                // A push/pull that never finishes.
-                s.write_all(&[wire::PUSH_PULL]).await.unwrap();
+                // A label header that never finishes: the read before the body, which only the
+                // TCP timeout ends (the body has its own rate, ruling M4b-Q60).
+                s.write_all(&[wire::HAS_LABEL]).await.unwrap();
                 let _ = s.read_to_end(&mut Vec::new()).await;
                 out.lock()
                     .unwrap()
@@ -774,7 +775,8 @@ fn fifth_stream_decode_waits_for_a_permit() {
             let _ = fifth.read_to_end(&mut reply).await;
             (turmoil::sim_elapsed().unwrap(), reply.len())
         });
-        tokio::time::sleep(S).await;
+        // Within the body grace (ruling M4b-Q60), so the slow streams still hold their permits.
+        tokio::time::sleep(S / 2).await;
         let dropped = turmoil::sim_elapsed().unwrap();
         drop(slow);
         let (at, len) = reader.await?;
@@ -909,4 +911,126 @@ fn leave_reports_a_stop_while_waiting() {
         tokio::join!(ml.leave(3600 * S), cancel).0
     });
     assert_eq!(r, Err(kiyome_gossip::memberlist::LeaveError::Stopped));
+}
+
+/// A ping request on a stream, sealed plain.
+fn stream_ping_request() -> Vec<u8> {
+    let ping = wire::Msg::Ping(wire::Ping {
+        seq_no: 7,
+        node: String::new(),
+        source_addr: None,
+        source_port: None,
+        source_node: None,
+    });
+    plain().seal_stream(&wire::encode(&ping)).unwrap()
+}
+
+// req: ARC-6
+#[test]
+fn trickling_streams_lose_their_decode_permits() {
+    // (start, when each trickle closed, when the fifth was answered and its length)
+    type Seen = (Duration, Vec<Duration>, Option<(Duration, usize)>);
+    let mut c = Cluster::plain(1, TICK);
+    let limits = plain().limits;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let out = seen.clone();
+    c.sim.client("x", async move {
+        tokio::time::sleep(10 * TICK).await;
+        let to = SocketAddr::new(turmoil::lookup("n0"), PORT);
+        out.lock().unwrap().0 = turmoil::sim_elapsed().unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let out = out.clone();
+            tasks.push(tokio::spawn(async move {
+                // A valid push/pull, one byte every 100 ms: far below 1 MiB/s.
+                let s = turmoil::net::TcpStream::connect(to).await.unwrap();
+                let (mut rd, mut wr) = s.into_split();
+                let trickle = tokio::spawn(async move {
+                    for b in push_pull_request() {
+                        if wr.write_all(&[b]).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(100 * TICK).await;
+                    }
+                });
+                // Seen as soon as the listener closes, not at the next write.
+                let _ = rd.read_to_end(&mut Vec::new()).await;
+                out.lock().unwrap().1.push(turmoil::sim_elapsed().unwrap());
+                trickle.abort();
+            }));
+        }
+        tokio::time::sleep(10 * TICK).await;
+        let mut fifth = turmoil::net::TcpStream::connect(to).await?;
+        fifth.write_all(&stream_ping_request()).await?;
+        let mut reply = Vec::new();
+        let _ = fifth.read_to_end(&mut reply).await;
+        out.lock().unwrap().2 = Some((turmoil::sim_elapsed().unwrap(), reply.len()));
+        for t in tasks {
+            t.await?;
+        }
+        Ok(())
+    });
+    c.run_until(5 * S, |_| {
+        let s = seen.lock().unwrap();
+        s.1.len() == 4 && s.2.is_some()
+    })
+    .expect("the trickles close and the fifth stream is answered");
+    let (start, closed, fifth) = seen.lock().unwrap().clone();
+    let (answered, len) = fifth.unwrap();
+    // ruling M4b-Q60: a trickle loses its permit just after the grace, long before the TCP
+    // timeout, and the waiting stream proceeds.
+    for t in &closed {
+        let d = t.saturating_sub(start);
+        assert!(
+            d >= limits.stream_body_grace && d <= limits.stream_body_grace + 100 * TICK,
+            "{d:?}"
+        );
+    }
+    assert!(answered.saturating_sub(start) <= limits.stream_body_grace + 100 * TICK);
+    assert!(len > 0, "the fifth stream got its ack");
+}
+
+/// Sends a 3 MiB push/pull to `n0` at `chunk` bytes every 31 ms and returns the reply length.
+fn send_large_body(chunk: usize) -> usize {
+    let mut c = Cluster::plain(1, TICK);
+    let reply: Arc<Mutex<Option<usize>>> = Arc::default();
+    let out = reply.clone();
+    c.sim.client("x", async move {
+        tokio::time::sleep(10 * TICK).await;
+        let to = SocketAddr::new(turmoil::lookup("n0"), PORT);
+        let pp = PushPull {
+            user_state: vec![0x5a; 3 << 20],
+            ..PushPull::default()
+        };
+        // Uncompressed, so the body really is 3 MiB on the wire.
+        let raw = Framing {
+            compression: false,
+            ..plain()
+        };
+        let body = raw.seal_stream(&encode_push_pull(&pp)).unwrap();
+        let mut s = turmoil::net::TcpStream::connect(to).await?;
+        for part in body.chunks(chunk) {
+            if s.write_all(part).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(31 * TICK).await;
+        }
+        let mut r = Vec::new();
+        let _ = s.read_to_end(&mut r).await;
+        *out.lock().unwrap() = Some(r.len());
+        Ok(())
+    });
+    c.run_until(20 * S, |_| reply.lock().unwrap().is_some())
+        .expect("the sender finishes");
+    reply.lock().unwrap().unwrap()
+}
+
+// req: ARC-6
+#[test]
+fn large_body_above_the_rate_is_unaffected() {
+    // ruling M4b-Q60: 64 KiB every 31 ms is about 2 MiB/s, so 3 MiB takes 1.5 s, past the
+    // grace, and is answered.
+    assert!(send_large_body(64 << 10) > 0);
+    // At about 0.5 MiB/s the same body falls behind and the stream closes without a reply.
+    assert_eq!(send_large_body(16 << 10), 0);
 }

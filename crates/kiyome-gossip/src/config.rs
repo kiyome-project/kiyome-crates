@@ -78,6 +78,9 @@ pub enum ConfigError {
     /// A gossip, probe or push/pull interval of zero, which would tick without end.
     #[error("timer intervals must be above zero")]
     ZeroInterval,
+    /// A stream limit of zero, which would refuse every stream of its kind.
+    #[error("limit {0} must be at least 1")]
+    ZeroLimit(&'static str),
 }
 
 impl MemberlistConfig {
@@ -109,7 +112,9 @@ impl MemberlistConfig {
     /// # Errors
     /// [`ConfigError::MetaTooLong`] for `meta` over `framing.limits.meta` (512, §8.7),
     /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
-    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval.
+    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval, and
+    /// [`ConfigError::ZeroLimit`] for a zero `stream_decodes`, `max_inbound_streams` or
+    /// `push_pulls`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let max = self.framing.limits.meta;
         if self.meta.len() > max {
@@ -125,6 +130,16 @@ impl MemberlistConfig {
         // ruling: M4b-Q45 — a zero interval would make the deadline never advance.
         if [t.gossip_interval, t.probe_interval, t.push_pull_interval].contains(&Duration::ZERO) {
             return Err(ConfigError::ZeroInterval);
+        }
+        let l = &self.framing.limits;
+        for (name, v) in [
+            ("stream_decodes", l.stream_decodes),
+            ("max_inbound_streams", l.max_inbound_streams),
+            ("push_pulls", l.push_pulls),
+        ] {
+            if v == 0 {
+                return Err(ConfigError::ZeroLimit(name));
+            }
         }
         Ok(())
     }

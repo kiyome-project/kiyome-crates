@@ -81,6 +81,22 @@ fn config_checks_meta_length_and_vsn() {
     t.probe_interval = Duration::ZERO;
     let zero = MemberlistConfig::new("a".into(), addr(1), t, plain(), VSN, Vec::new());
     assert_eq!(zero.unwrap_err(), ConfigError::ZeroInterval);
+    // A zero stream limit would refuse every stream of its kind.
+    for (name, set) in [
+        (
+            "stream_decodes",
+            (|l: &mut Limits| l.stream_decodes = 0) as fn(&mut Limits),
+        ),
+        ("max_inbound_streams", |l: &mut Limits| {
+            l.max_inbound_streams = 0;
+        }),
+        ("push_pulls", |l: &mut Limits| l.push_pulls = 0),
+    ] {
+        let mut f = plain();
+        set(&mut f.limits);
+        let r = MemberlistConfig::new("a".into(), addr(1), test_lan(), f, VSN, Vec::new());
+        assert_eq!(r.unwrap_err(), ConfigError::ZeroLimit(name));
+    }
 }
 
 // req: WIRE-002, ARC-2

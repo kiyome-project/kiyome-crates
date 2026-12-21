@@ -28,8 +28,6 @@ use crate::queue::BroadcastId;
 use crate::transport::Transport;
 use crate::wire::{self, Msg, Ping, encode};
 
-/// Push/pulls handled at once; the next is dropped (gossip.md §8.6).
-const MAX_PUSH_PULLS: usize = 128;
 /// First wait after a failed accept or receive, doubling up to [`BACKOFF_MAX`].
 // ruling: M4b-Q55.
 const BACKOFF_MIN: Duration = Duration::from_millis(5);
@@ -231,9 +229,10 @@ impl<T: Transport> Memberlist<T> {
         // installed later.
         let keyring = cfg.framing.keyring.get_or_insert_with(Arc::default).clone();
         let framing = cfg.framing.clone();
-        let (max_streams, max_decodes) = (
+        let (max_streams, max_decodes, max_push_pulls) = (
             framing.limits.max_inbound_streams,
             framing.limits.stream_decodes,
+            framing.limits.push_pulls,
         );
         let (timings, advertise, name) = (cfg.timings, cfg.advertise, cfg.name.clone());
         let core = Core::new(cfg, env.rng().clone(), env.clock().monotonic())?;
@@ -252,7 +251,7 @@ impl<T: Transport> Memberlist<T> {
             // ruling: M4b-Q11 — all inbound streams together.
             streams: Arc::new(Semaphore::new(max_streams.min(Semaphore::MAX_PERMITS))),
             decodes: Semaphore::new(max_decodes.min(Semaphore::MAX_PERMITS)),
-            push_pulls: Arc::new(Semaphore::new(MAX_PUSH_PULLS)),
+            push_pulls: Arc::new(Semaphore::new(max_push_pulls.min(Semaphore::MAX_PERMITS))),
             tasks: TaskTracker::new(),
             stop: stop.clone(),
         });
@@ -567,7 +566,8 @@ impl<T: Transport> Shared<T> {
     ///
     /// After the label, the body is read, decompressed and decoded under one of
     /// `Limits::stream_decodes` permits; a stream waits for one within its deadline (ruling
-    /// M4b-Q59).
+    /// M4b-Q59). While it holds the permit the body must keep up `Limits::stream_body_rate`
+    /// after the grace, or the stream is closed (ruling M4b-Q60).
     async fn answer(
         &self,
         r: &mut BufReader<T::Stream>,
@@ -576,8 +576,9 @@ impl<T: Transport> Shared<T> {
         let read = match self.framing.read_stream_label(r).await {
             Ok(kind) => {
                 let _decode = self.decodes.acquire().await.ok()?;
+                let mut body = MinRate::new(r, &*self.clock, limits);
                 self.framing
-                    .read_stream_body(r, kind)
+                    .read_stream_body(&mut body, kind)
                     .await
                     .and_then(|m| decode_stream_request(&m, limits))
             }
@@ -593,8 +594,8 @@ impl<T: Transport> Shared<T> {
                 return None;
             }
         };
-        // gossip.md §8.6: at most 128 push/pulls at once; the next is dropped. Taken before the
-        // reply and held through the merge (ruling M4b-Q59).
+        // gossip.md §8.6: at most `Limits::push_pulls` (128) at once; the next is dropped.
+        // Taken before the reply and held through the merge (ruling M4b-Q59).
         let permit = match req {
             StreamRequest::PushPull(_) => {
                 Some(Arc::clone(&self.push_pulls).try_acquire_owned().ok()?)
@@ -721,6 +722,85 @@ impl<T: Transport> Shared<T> {
                 return Waited::Stopped;
             }
         }
+    }
+}
+
+/// A reader that fails with `TimedOut` once the bytes read fall behind
+/// `(elapsed - grace) x rate`, on the injected clock (ruling M4b-Q60). Checked at every poll;
+/// while the inner reader waits, a timer fires when the bytes so far stop being enough.
+struct MinRate<'a, R> {
+    inner: &'a mut R,
+    clock: &'a dyn Clock,
+    start: Duration,
+    read: u64,
+    rate: u64,
+    grace: Duration,
+    /// The armed timer and the time it fires at.
+    timer: Option<(Duration, kiyome_core::Sleep)>,
+}
+
+impl<'a, R> MinRate<'a, R> {
+    fn new(inner: &'a mut R, clock: &'a dyn Clock, limits: &crate::Limits) -> Self {
+        Self {
+            inner,
+            clock,
+            start: clock.monotonic(),
+            read: 0,
+            rate: u64::try_from(limits.stream_body_rate).unwrap_or(u64::MAX),
+            grace: limits.stream_body_grace,
+            timer: None,
+        }
+    }
+
+    /// The time by which the bytes read so far stop meeting the rate; `None` with no rate.
+    fn due(&self) -> Option<Duration> {
+        let nanos = u128::from(self.read)
+            .saturating_mul(1_000_000_000)
+            .checked_div(u128::from(self.rate))?;
+        let allowed = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        Some(
+            self.start
+                .saturating_add(self.grace)
+                .saturating_add(allowed),
+        )
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for MinRate<'_, R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut *this.inner).poll_read(cx, buf);
+        let got = buf.filled().len().saturating_sub(before);
+        this.read = this
+            .read
+            .saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
+        let Some(due) = this.due() else {
+            return polled;
+        };
+        let slow = || io::Error::new(io::ErrorKind::TimedOut, "stream body below the least rate");
+        let now = this.clock.monotonic();
+        if now >= due {
+            return Poll::Ready(Err(slow()));
+        }
+        if polled.is_ready() {
+            return polled;
+        }
+        if this.timer.as_ref().is_none_or(|(at, _)| *at != due) {
+            this.timer = Some((due, this.clock.sleep(due.saturating_sub(now))));
+        }
+        if let Some((_, sleep)) = this.timer.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            this.timer = None;
+            return Poll::Ready(Err(slow()));
+        }
+        Poll::Pending
     }
 }
 
