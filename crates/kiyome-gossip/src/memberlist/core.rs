@@ -317,6 +317,13 @@ impl Core {
         .min()
     }
 
+    /// The entries the queue and the member table examined or moved, for linearity tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn work(&self) -> u64 {
+        self.queue.work().saturating_add(self.members.work())
+    }
+
     /// The next transmit, oldest first.
     pub fn poll_transmit(&mut self) -> Option<Transmit> {
         self.out.pop_front()
@@ -422,7 +429,7 @@ impl Core {
         };
         let mut bytes = encode(&Msg::Ack(ack.clone()));
         // ruling: M4b-Q48 — a payload that would push the ack over the budget is dropped.
-        if !self.fits(&bytes) {
+        if !self.fits(bytes.len()) {
             ack.payload.clear();
             bytes = encode(&Msg::Ack(ack));
         }
@@ -469,7 +476,7 @@ impl Core {
         let seq = self.next_seq();
         let ping = encode(&self.ping(seq, p.node));
         // ruling: M4b-Q62 — a relay ping that cannot fit one datagram is not relayed at all.
-        if !self.fits(&ping) {
+        if !self.fits(ping.len()) {
             return;
         }
         // ruling: M4b-Q36 — the ping to a requested Target goes bare.
@@ -607,8 +614,15 @@ impl Core {
                 node: target.name.clone(),
                 from: self.cfg.name.clone(),
             }));
-            for c in compound(&[ping, suspect]) {
-                self.push_packet(target.addr, &c);
+            // ruling: M4b-Q89, M4b-Q62 — a compound over the budget, judged uncompressed
+            // (§11.2 packs before compressing), gives way to the ping alone.
+            let parts = ping.len().saturating_add(suspect.len());
+            if self.fits(parts.saturating_add(COMPOUND_HEADER + 2 * OVERHEAD)) {
+                for c in compound(&[ping, suspect]) {
+                    self.push_packet(target.addr, &c);
+                }
+            } else {
+                self.push_packet(target.addr, &ping);
             }
         }
         let t = self.cfg.timings;
@@ -868,8 +882,8 @@ impl Core {
 
     fn push_packet(&mut self, to: SocketAddr, msg: &[u8]) {
         // A seal failure (encryption) drops the datagram, as a lost packet would be.
-        // ruling: M4b-Q62 — so does a sealed datagram over the budget, as from a local name
-        // too long for a ping.
+        // ruling: M4b-Q62 — so does a sealed datagram over the budget, as a ping naming a
+        // target whose name is too long beside our own.
         if let Ok(bytes) = self.cfg.framing.seal_packet(msg)
             && bytes.len() <= self.cfg.framing.limits.udp_budget
         {
@@ -877,16 +891,19 @@ impl Core {
         }
     }
 
-    /// Whether `msg` fits one datagram alone: within the budget with the label and encryption
+    /// Whether `len` bytes fit one datagram: within the budget with the label and encryption
     /// cost (gossip.md §11.2).
-    fn fits(&self, msg: &[u8]) -> bool {
+    fn fits(&self, len: usize) -> bool {
         let f = &self.cfg.framing;
-        msg.len().saturating_add(f.packet_overhead()) <= f.limits.udp_budget
+        len.saturating_add(f.packet_overhead()) <= f.limits.udp_budget
     }
 
-    /// ruling: M4b-Q62 — whether `a` could be gossiped: its encoded body fits one datagram.
+    /// ruling: M4b-Q62 — whether `a` could be gossiped: its encoded body fits one datagram as
+    /// a compound part, with the compound header and its part length (gossip.md §11.2 gossip
+    /// tick).
     pub(super) fn alive_fits(&self, a: &Alive) -> bool {
-        self.fits(&encode(&Msg::Alive(a.clone())))
+        let len = encode(&Msg::Alive(a.clone())).len();
+        self.fits(len.saturating_add(COMPOUND_HEADER + OVERHEAD))
     }
 }
 
