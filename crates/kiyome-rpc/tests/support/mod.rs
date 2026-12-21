@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +74,7 @@ pub fn config() -> ListenerConfig {
         tls: None,
         require_tls: false,
         max_conns_per_ip: None,
+        max_conns: None,
     }
 }
 
@@ -151,6 +152,12 @@ pub struct Server {
     pub echo: Echo,
     /// Stops the listener.
     pub stop: CancellationToken,
+    /// Drops the `serve` future without stopping it.
+    pub kill: CancellationToken,
+    /// Set once `serve` returned, was dropped or panicked.
+    pub done: Arc<AtomicBool>,
+    /// Makes the report callback panic (after recording the report).
+    pub panic_on_report: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -165,26 +172,38 @@ impl Server {
             let (net, cfg, s) = (net.clone(), cfg.clone(), shared.clone());
             async move {
                 let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
-                let reports = Arc::clone(&s.reports);
-                let tasks = Arc::clone(&s.tasks);
-                let monitor = async move {
+                let (reports, panics) = (Arc::clone(&s.reports), Arc::clone(&s.panic_on_report));
+                // Its own task, so the test can drop it (`kill`) or let it panic.
+                let mut task = tokio::spawn(serve(
+                    net,
+                    listener,
+                    Arc::new(table()),
+                    cfg,
+                    s.echo.clone(),
+                    move |r| {
+                        reports.lock().unwrap().push(r);
+                        assert!(!panics.load(Ordering::SeqCst), "report callback panics");
+                    },
+                    s.stop.clone(),
+                ));
+                let run = async {
+                    tokio::select! {
+                        _ = &mut task => {}
+                        () = s.kill.cancelled() => {
+                            task.abort();
+                            let _ = task.await;
+                        }
+                    }
+                    s.done.store(true, Ordering::SeqCst);
+                };
+                // The task count stays live after `serve` ended, for the leak checks.
+                let monitor = async {
                     loop {
-                        tasks.store(alive_tasks(), Ordering::SeqCst);
+                        s.tasks.store(alive_tasks(), Ordering::SeqCst);
                         tokio::time::sleep(TICK).await;
                     }
                 };
-                tokio::select! {
-                    () = serve(
-                        net,
-                        listener,
-                        Arc::new(table()),
-                        cfg,
-                        s.echo.clone(),
-                        move |r| reports.lock().unwrap().push(r),
-                        s.stop.clone(),
-                    ) => {}
-                    () = monitor => {}
-                }
+                tokio::join!(run, monitor);
                 Ok(())
             }
         });
@@ -207,6 +226,20 @@ impl Server {
         }
         panic!("{n} reports expected, got {:?}", self.reports());
     }
+}
+
+/// Waits until the server host runs `n` tasks; panics after 1 s.
+pub async fn wait_tasks(s: &Server, n: usize) {
+    for _ in 0..1000 {
+        if s.tasks.load(Ordering::SeqCst) == n {
+            return;
+        }
+        tokio::time::sleep(TICK).await;
+    }
+    panic!(
+        "{} tasks alive, {n} expected",
+        s.tasks.load(Ordering::SeqCst)
+    );
 }
 
 /// Connects to the server, retrying while it starts.

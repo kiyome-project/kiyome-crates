@@ -4,15 +4,23 @@
 
 mod support;
 
+use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use kiyome_rpc::{Action, Closed, DispatchTable, Net, TokioNet, serve};
+use kiyome_rpc::{Action, Closed, DispatchTable, ListenerConfig, Net, TokioNet, serve};
 use proptest::prelude::*;
-use support::{Echo, R, REASON, Server, TICK, TurmoilNet, capped, config, connect, exchange, sim};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use support::{
+    Echo, R, REASON, Server, TICK, TurmoilNet, capped, config, connect, exchange, sim,
+    until_closed, wait_tasks,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// No bytes: what a closed connection sent back.
@@ -115,18 +123,39 @@ fn eof_before_the_byte_closes() {
     sim.run().unwrap();
 }
 
-/// turmoil's net whose first `accept` fails with `EMFILE`.
-#[derive(Clone, Default)]
-struct FailOnce(Arc<AtomicBool>);
+/// turmoil's net whose first `fails` accepts fail with `EMFILE`; it records when each was called.
+#[derive(Clone)]
+struct FailN {
+    fails: usize,
+    calls: Arc<Mutex<Vec<Instant>>>,
+}
 
 const EMFILE: i32 = 24;
 
-impl Net for FailOnce {
+impl FailN {
+    fn new(fails: usize) -> Self {
+        Self {
+            fails,
+            calls: Arc::default(),
+        }
+    }
+
+    fn calls(&self) -> Vec<Instant> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Net for FailN {
     type Stream = turmoil::net::TcpStream;
     type Listener = turmoil::net::TcpListener;
 
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, std::net::SocketAddr)> {
-        if !self.0.swap(true, Ordering::SeqCst) {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Instant::now());
+            calls.len()
+        };
+        if n <= self.fails {
             return Err(io::Error::from_raw_os_error(EMFILE));
         }
         TurmoilNet.accept(l).await
@@ -141,7 +170,7 @@ impl Net for FailOnce {
 #[test]
 fn accept_error_backs_off_and_keeps_listening() {
     let mut sim = sim();
-    let server = Server::start(&mut sim, FailOnce::default(), config());
+    let server = Server::start(&mut sim, FailN::new(1), config());
     let s = server.clone();
     sim.client("client", async move {
         assert_eq!(exchange(&[0x04, 7]).await, vec![7]);
@@ -223,22 +252,235 @@ fn no_task_leaks_after_close() {
 
 // req: ARC-6
 #[test]
+fn accept_backoff_doubles_to_one_second() {
+    let net = FailN::new(11);
+    let mut sim = sim();
+    let server = Server::start(&mut sim, net.clone(), config());
+    let s = server.clone();
+    sim.client("client", async move {
+        // The twelfth accept is real: it serves this connection.
+        assert_eq!(exchange(&[0x04, 7]).await, vec![7]);
+        s.wait_reports(12).await;
+        // Eleven failures and the accept that served; the loop is already in its next accept.
+        let calls = &net.calls()[..12];
+        let gaps: Vec<Duration> = calls.windows(2).map(|w| w[1] - w[0]).collect();
+        let want = [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000].map(Duration::from_millis);
+        assert_eq!(gaps.len(), want.len(), "{gaps:?}");
+        for (got, want) in gaps.iter().zip(want) {
+            assert!(*got >= want && *got <= want + 2 * TICK, "{gaps:?}");
+        }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn stop_during_backoff_returns_promptly() {
+    let net = FailN::new(usize::MAX);
+    let mut sim = sim();
+    let server = Server::start(&mut sim, net.clone(), config());
+    let s = server.clone();
+    sim.client("client", async move {
+        // After ten failures the loop sleeps 1 s; stop in the middle of that.
+        while net.calls().len() < 10 {
+            tokio::time::sleep(TICK).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let accepts = net.calls().len();
+        s.stop.cancel();
+        for _ in 0..2 {
+            tokio::time::sleep(TICK).await;
+        }
+        assert!(s.done.load(Ordering::SeqCst), "serve still running");
+        assert_eq!(net.calls().len(), accepts, "no accept after stop");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// A served connection and one still waiting for its first byte, both held open; returns them
+/// with the server host's task count before they connected.
+async fn hold_two(s: &Server) -> (usize, turmoil::net::TcpStream, turmoil::net::TcpStream) {
+    tokio::time::sleep(10 * TICK).await;
+    let baseline = s.tasks.load(Ordering::SeqCst);
+    let mut served = connect().await;
+    served.write_all(&[0x04, 1]).await.unwrap();
+    let mut b = [0u8];
+    served.read_exact(&mut b).await.unwrap();
+    let silent = connect().await;
+    wait_tasks(s, baseline + 2).await;
+    (baseline, served, silent)
+}
+
+/// After `serve` ended: it is done, its task and both connection tasks are gone, and both
+/// connections are closed well before the 5 s handshake deadline.
+async fn assert_all_ended(
+    s: &Server,
+    baseline: usize,
+    served: turmoil::net::TcpStream,
+    silent: turmoil::net::TcpStream,
+) {
+    let t = Instant::now();
+    wait_tasks(s, baseline - 1).await; // `serve`'s own task is gone too
+    assert!(s.done.load(Ordering::SeqCst));
+    assert_eq!(
+        until_closed(silent).await,
+        NONE,
+        "waiting connection closed"
+    );
+    assert_eq!(until_closed(served).await, NONE, "served connection closed");
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+// req: ARC-6
+#[test]
 fn stop_ends_every_connection() {
     let mut sim = sim();
     let server = Server::start(&mut sim, TurmoilNet, config());
     let s = server.clone();
     sim.client("client", async move {
-        let mut c = connect().await;
-        c.write_all(&[0x04, 1]).await?;
-        let mut b = [0u8];
-        c.read_exact(&mut b).await?;
+        let (baseline, held, silent) = hold_two(&s).await;
         s.stop.cancel();
-        let mut out = Vec::new();
-        let _ = c.read_to_end(&mut out).await;
-        assert_eq!(out, NONE, "the held connection is closed");
+        assert_all_ended(&s, baseline, held, silent).await;
         Ok(())
     });
     sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn dropping_serve_ends_every_connection() {
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, config());
+    let s = server.clone();
+    sim.client("client", async move {
+        let (baseline, held, silent) = hold_two(&s).await;
+        s.kill.cancel();
+        assert_all_ended(&s, baseline, held, silent).await;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn report_panic_ends_every_connection() {
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, capped(2));
+    let s = server.clone();
+    sim.client("client", async move {
+        let (baseline, held, silent) = hold_two(&s).await;
+        s.panic_on_report.store(true, Ordering::SeqCst);
+        // The third connection is refused in the accept loop; reporting that panics `serve`.
+        until_closed(connect().await).await;
+        assert_all_ended(&s, baseline, held, silent).await;
+        assert_eq!(closed(&s), vec![Some(Closed::TooManyConns)]);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn total_connections_are_capped() {
+    let mut sim = sim();
+    let cfg = ListenerConfig {
+        max_conns: NonZeroUsize::new(2),
+        ..config()
+    };
+    let server = Server::start(&mut sim, TurmoilNet, cfg);
+    let s = server.clone();
+    sim.client("client", async move {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut c = connect().await;
+            c.write_all(&[0x04, 1]).await?;
+            let mut b = [0u8];
+            c.read_exact(&mut b).await?;
+            held.push(c);
+        }
+        assert_eq!(exchange(&[0x04, 1]).await, NONE, "third is closed");
+        let r = s.wait_reports(1).await;
+        assert_eq!(r[0].closed, Some(Closed::AtCapacity));
+        drop(held.pop());
+        s.wait_reports(2).await;
+        assert_eq!(exchange(&[0x04, 9]).await, vec![9], "a slot is free again");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// A stream whose reads fail with a reset.
+struct Reset;
+
+impl AsyncRead for Reset {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+impl AsyncWrite for Reset {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(b.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Accepts one [`Reset`] stream, then nothing.
+#[derive(Clone, Default)]
+struct ResetNet(Arc<AtomicBool>);
+
+impl Net for ResetNet {
+    type Stream = Reset;
+    type Listener = ();
+
+    async fn accept(&self, (): &()) -> io::Result<(Reset, std::net::SocketAddr)> {
+        if self.0.swap(true, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok((Reset, "192.0.2.1:1".parse().unwrap()))
+    }
+
+    fn connect(&self, _: &str) -> impl Future<Output = io::Result<Reset>> + Send {
+        std::future::ready(Ok(Reset))
+    }
+}
+
+// req: WIRE-005
+#[tokio::test]
+async fn read_error_before_the_byte_closes_with_its_kind() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(serve(
+        ResetNet::default(),
+        (),
+        Arc::new(support::table()),
+        config(),
+        Echo::default(),
+        move |r| {
+            let _ = tx.send(r);
+        },
+        stop.clone(),
+    ));
+    let r = rx.recv().await.unwrap();
+    assert_eq!(r.closed, Some(Closed::Io(io::ErrorKind::ConnectionReset)));
+    assert!(ResetNet::default().connect("x").await.is_ok());
+    stop.cancel();
+    task.await.unwrap();
 }
 
 // req: WIRE-005 (M6 follow-up: with TLS required, 0x01/0x09 keep their refusal reason)
