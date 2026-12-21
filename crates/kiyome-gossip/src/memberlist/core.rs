@@ -18,7 +18,7 @@ use super::Delegate;
 use crate::awareness::Awareness;
 use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::compound;
-use crate::members::{Effects, Member, MemberEvent, MemberState, Members, MembersConfig};
+use crate::members::{Effects, Member, MemberEvent, MemberState, Members, MembersConfig, ip_from};
 use crate::queue::BroadcastQueue;
 use crate::wire::{self, Ack, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
 
@@ -85,9 +85,9 @@ struct Relay {
 /// The memberlist state machine of one node.
 #[derive(Debug)]
 pub struct Core {
-    cfg: MemberlistConfig,
+    pub(super) cfg: MemberlistConfig,
     rng: Arc<dyn Rng>,
-    members: Members,
+    pub(super) members: Members,
     queue: BroadcastQueue,
     awareness: Awareness,
     probe: Option<Probe>,
@@ -99,7 +99,7 @@ pub struct Core {
     low: VecDeque<Msg>,
     events: Vec<MemberEvent>,
     out: VecDeque<Transmit>,
-    now: Duration,
+    pub(super) now: Duration,
     next_probe: Duration,
     next_gossip: Duration,
     next_push_pull: Duration,
@@ -288,7 +288,7 @@ impl Core {
         }
     }
 
-    fn deliver_events(&mut self, d: &dyn Delegate) {
+    pub(super) fn deliver_events(&mut self, d: &dyn Delegate) {
         for ev in std::mem::take(&mut self.events) {
             d.notify_event(&ev);
         }
@@ -303,7 +303,7 @@ impl Core {
         self.events.extend(fx.events);
     }
 
-    fn apply(&mut self, d: &dyn Delegate, mut fx: Effects) {
+    pub(super) fn apply(&mut self, d: &dyn Delegate, mut fx: Effects) {
         if let Some((existing, other)) = fx.conflict.take() {
             d.notify_conflict(&existing, &other);
         }
@@ -810,19 +810,7 @@ fn random_below(rng: &dyn Rng, d: Duration) -> Duration {
     Duration::from_nanos(below(rng, nanos).unwrap_or(0))
 }
 
-/// A 4- or 16-byte address. IPv4-mapped IPv6 comes back as IPv4, so the M4b-Q47 filter and
-/// the send both see the canonical address.
-fn ip_from(b: &[u8]) -> Option<IpAddr> {
-    if let Ok(v4) = <[u8; 4]>::try_from(b) {
-        Some(IpAddr::from(v4))
-    } else {
-        <[u8; 16]>::try_from(b)
-            .ok()
-            .map(|v6| IpAddr::from(v6).to_canonical())
-    }
-}
-
-fn ip_bytes(a: SocketAddr) -> Vec<u8> {
+pub(super) fn ip_bytes(a: SocketAddr) -> Vec<u8> {
     match a.ip() {
         IpAddr::V4(v4) => v4.octets().to_vec(),
         IpAddr::V6(v6) => v6.octets().to_vec(),

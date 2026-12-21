@@ -86,6 +86,12 @@ pub struct Recorder {
     pub msgs: Mutex<Vec<Vec<u8>>>,
     pub pings: Mutex<Vec<(String, Duration, Vec<u8>)>>,
     pub conflicts: Mutex<Vec<(Member, Member)>>,
+    /// Offered as the push/pull user state.
+    pub local_state: Vec<u8>,
+    /// When set, `notify_merge` rejects with this reason.
+    pub reject: Option<String>,
+    pub merge_checks: Mutex<Vec<Vec<Member>>>,
+    pub merges: Mutex<Vec<(Vec<u8>, bool)>>,
 }
 
 impl Delegate for Recorder {
@@ -113,6 +119,16 @@ impl Delegate for Recorder {
     }
     fn notify_event(&self, ev: &MemberEvent) {
         self.events.lock().unwrap().push(ev.clone());
+    }
+    fn local_state(&self, _join: bool) -> Vec<u8> {
+        self.local_state.clone()
+    }
+    fn merge_remote_state(&self, state: &[u8], join: bool) {
+        self.merges.lock().unwrap().push((state.to_vec(), join));
+    }
+    fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
+        self.merge_checks.lock().unwrap().push(peers.to_vec());
+        self.reject.clone().map_or(Ok(()), Err)
     }
 }
 

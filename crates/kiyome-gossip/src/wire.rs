@@ -60,8 +60,8 @@ impl Serialize for Vsn {
 impl<'de> Deserialize<'de> for Vsn {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         // ruling: M4b-Q20 (revised, gossip.md §8.8) — bytes past six are ignored. A short
-        // `Vsn` drops an `alive` in `decode`; in a push/pull node entry it is padded with
-        // zeros here, which `valid` then drops when the memberlist min is missing.
+        // `Vsn` is padded with zeros here; `decode` and the push/pull decode check the raw
+        // length first and drop the alive or node entry (`RawLengths`).
         let bytes = raw::deserialize(d)?;
         let mut vsn = [0; 6];
         for (to, from) in vsn.iter_mut().zip(bytes) {
@@ -367,13 +367,7 @@ pub fn decode(buf: &[u8]) -> Result<Msg, WireError> {
         ALIVE => {
             // ruling: M4b-Q20 (revised), M4b-Q22 — gossip.md §8.8: Consul ignores an alive
             // whose Vsn is under six bytes or whose Addr is not 4 or 16 bytes, nil included.
-            let check: AliveLengths = body_of(body)?;
-            if check.vsn.len() < 6 {
-                return Err(WireError::ShortVsn(check.vsn.len()));
-            }
-            if !matches!(check.addr.len(), 4 | 16) {
-                return Err(WireError::AddrLength(check.addr.len()));
-            }
+            body_of::<RawLengths>(body)?.check()?;
             Msg::Alive(body_of(body)?)
         }
         DEAD => Msg::Dead(body_of(body)?),
@@ -383,25 +377,46 @@ pub fn decode(buf: &[u8]) -> Result<Msg, WireError> {
     })
 }
 
-/// The raw `Addr` and `Vsn` of an `alive`, whose lengths [`Alive`] does not keep.
+/// The raw `Addr` and `Vsn` of an `alive` or a push/pull node entry, whose lengths [`Alive`]
+/// and [`PushNodeState`] do not keep.
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
-struct AliveLengths {
+pub(crate) struct RawLengths {
     #[serde(with = "raw")]
-    addr: Vec<u8>,
+    pub(crate) addr: Vec<u8>,
     #[serde(with = "raw")]
-    vsn: Vec<u8>,
+    pub(crate) vsn: Vec<u8>,
+}
+
+impl RawLengths {
+    /// gossip.md §8.8: a `Vsn` of at least six bytes and an `Addr` of 4 or 16.
+    pub(crate) fn check(&self) -> Result<(), WireError> {
+        if self.vsn.len() < 6 {
+            return Err(WireError::ShortVsn(self.vsn.len()));
+        }
+        if !matches!(self.addr.len(), 4 | 16) {
+            return Err(WireError::AddrLength(self.addr.len()));
+        }
+        Ok(())
+    }
 }
 
 // ruling: M4b-Q19 — every body struct is `#[serde(default)]`: a missing field is zero, empty
 // or `None` — interop risk: a message the reference would reject is accepted with zeros; a
 // zero `Vsn` still fails `Vsn::valid` (§10.6).
 pub(crate) fn body_of<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, WireError> {
-    let mut opts = Options::default();
-    opts.max_elements = Some(u64::try_from(body.len()).unwrap_or(u64::MAX));
     // ruling: M4b-Q18 — bytes after a complete body are ignored; compound and stream lengths
     // stay strict (framing, Task 5) — interop risk: none known; gossip.md is silent on
     // trailing bytes.
-    let (value, _used) = kiyome_codec::from_slice_partial_with(body, opts)?;
-    Ok(value)
+    Ok(partial_of(body)?.0)
+}
+
+/// Decodes one value from the front of `buf` with the decode budget of the module docs, and
+/// the bytes it used.
+pub(crate) fn partial_of<'de, T: Deserialize<'de>>(
+    buf: &'de [u8],
+) -> Result<(T, usize), WireError> {
+    let mut opts = Options::default();
+    opts.max_elements = Some(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+    Ok(kiyome_codec::from_slice_partial_with(buf, opts)?)
 }

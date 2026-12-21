@@ -1,10 +1,17 @@
-//! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3).
+//! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3), and
+//! the push/pull and stream messages the shell exchanges for it (`pushpull`).
 
 mod core;
+mod pushpull;
 
 use std::time::Duration;
 
 pub use self::core::{Core, Transmit};
+pub use self::pushpull::{
+    AddrError, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest, decode_push_pull,
+    decode_push_pull_reply, decode_stream_request, encode_push_pull, parse_join_addr,
+    stream_reply_for_error,
+};
 pub use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::members::{Member, MemberEvent};
 
