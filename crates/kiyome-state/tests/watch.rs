@@ -241,7 +241,7 @@ fn watches_that_went_away_are_swept() {
 
 // req: STS-3
 #[test]
-fn dropped_watches_are_swept_under_load() {
+fn dropped_watches_are_swept() {
     let store = S::new();
     let reader = store.reader();
     let ws = set(&[], &[T::A]);
@@ -249,7 +249,7 @@ fn dropped_watches_are_swept_under_load() {
         drop(reader.watch(&ws, 0));
     }
     let live: Vec<Watch> = (0..10_000).map(|_| reader.watch(&ws, 0)).collect();
-    assert!(reader.watch_registrations() <= 2 * live.len() + 64);
+    assert!(reader.watch_registrations() <= live.len() + 64);
 }
 
 // req: STS-3
