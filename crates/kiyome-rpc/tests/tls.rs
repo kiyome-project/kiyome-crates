@@ -13,8 +13,8 @@ use kiyome_rpc::{Closed, ListenerConfig, Net, TokioNet, serve};
 use rustls::AlertDescription;
 use rustls::pki_types::ServerName;
 use support::{
-    Echo, NATIVE, Pki, R, REASON, SERVER_NAME, Server, TICK, TLS, TurmoilNet, config, connect,
-    echo_through, exchange, sim, table, tls_config, tls_connect, until_closed,
+    Echo, NATIVE, Pki, R, REASON, SERVER_NAME, Server, TICK, TLS, Trickle, TurmoilNet, config,
+    connect, echo_through, exchange, sim, table, tls_config, tls_connect, until_closed,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsConnector;
@@ -152,7 +152,10 @@ async fn unknown_alpn_fails_with_no_application_protocol() {
     let want = rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol);
     assert_eq!(got, Some(&want), "{e}");
     assert_eq!(u8::from(AlertDescription::NoApplicationProtocol), 120);
-    let r = rx.recv().await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(&r.closed, Some(Closed::Handshake(_))), "{r:?}");
     stop.cancel();
     task.await.unwrap();
@@ -333,6 +336,135 @@ fn tls_info_carries_sni_alpn_and_peer_certs() {
         assert_eq!(u.alpn, None);
         assert_eq!(u.sni.as_deref(), Some(SERVER_NAME));
         assert_eq!(u.peer_certs, vec![upgrade_cert]);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-006
+#[test]
+fn client_hello_in_small_pieces_routes() {
+    let pki = Pki::new();
+    let (native, upgrade) = (pki.client(&pki, &["test/b"]), pki.client(&pki, &[]));
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, tls_config(&pki));
+    let s = server.clone();
+    sim.client("client", async move {
+        let name = ServerName::try_from(SERVER_NAME).unwrap();
+        // Native: 0x16 alone, a pause, then the rest of the ClientHello in 1-3 byte pieces.
+        let c = Trickle::new(connect().await, Duration::from_millis(500));
+        let c = TlsConnector::from(native).connect(name.clone(), c).await?;
+        echo_through(c, 1).await;
+        s.wait_reports(1).await;
+        // Upgrade: 0x03 alone, a pause, then the ClientHello in 1-3 byte pieces.
+        let mut c = Trickle::new(connect().await, Duration::from_millis(500));
+        c.write_all(&[TLS]).await?;
+        let mut c = TlsConnector::from(upgrade).connect(name, c).await?;
+        c.write_all(&[0x04]).await?;
+        echo_through(c, 2).await;
+        s.wait_reports(2).await;
+
+        assert_eq!(closed(&s), vec![None, None]);
+        assert_eq!(*s.echo.seen.lock().unwrap(), vec![R::B, R::A]);
+        let tls = s.echo.tls.lock().unwrap().clone();
+        let [Some(n), Some(u)] = tls.as_slice() else {
+            panic!("two TLS connections expected: {tls:?}");
+        };
+        assert_eq!(n.alpn.as_deref(), Some(&b"test/b"[..]));
+        assert_eq!(n.sni.as_deref(), Some(SERVER_NAME));
+        assert_eq!(
+            (u.alpn.as_deref(), u.sni.as_deref()),
+            (None, Some(SERVER_NAME))
+        );
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn malformed_client_hello_closes_and_serve_keeps_running() {
+    let pki = Pki::new();
+    let hello = Pki::client_hello(pki.client(&pki, &["test/a"]));
+    assert_eq!(hello[0], NATIVE);
+    let half = hello[..hello.len() / 2].to_vec();
+    let client = pki.client(&pki, &["test/a"]);
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, tls_config(&pki));
+    let s = server.clone();
+    sim.client("client", async move {
+        let garbage = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03, 0xff, 0xff];
+        let inputs = [
+            [&[NATIVE][..], &garbage].concat(),
+            [&[TLS][..], &garbage].concat(),
+            // Truncated ClientHellos, then EOF.
+            half.clone(),
+            [&[TLS][..], &half].concat(),
+        ];
+        for (n, input) in inputs.iter().enumerate() {
+            // The server may answer with a TLS alert; then it closes.
+            exchange(input).await;
+            s.wait_reports(n + 1).await;
+        }
+        for r in s.reports() {
+            assert!(matches!(&r.closed, Some(Closed::Handshake(_))), "{r:?}");
+        }
+        // serve keeps running.
+        echo_through(tls_connect(None, client).await?, 1).await;
+        s.wait_reports(5).await;
+        assert_eq!(closed(&s)[4], None);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-006
+#[test]
+fn stalled_handshake_closes_at_the_deadline() {
+    let pki = Pki::new();
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, tls_config(&pki));
+    let s = server.clone();
+    sim.client("client", async move {
+        for (n, b) in [TLS, NATIVE].into_iter().enumerate() {
+            let mut c = connect().await;
+            c.write_all(&[b]).await?;
+            // Stall: no ClientHello follows.
+            assert_eq!(until_closed(c).await, Vec::<u8>::new());
+            let r = s.wait_reports(n + 1).await;
+            assert_eq!(r[n].closed, Some(Closed::Timeout), "{b:#04x}");
+            let t = r[n].routed_after;
+            let deadline = Duration::from_secs(5);
+            assert!(t >= deadline && t <= deadline + TICK, "{b:#04x}: {t:?}");
+        }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-006
+#[test]
+fn client_without_certificate_is_refused() {
+    let pki = Pki::new();
+    let (upgrade, native) = (
+        pki.client_without_cert(&[]),
+        pki.client_without_cert(&["test/a"]),
+    );
+    let mut sim = sim();
+    let server = Server::start(&mut sim, TurmoilNet, tls_config(&pki));
+    let s = server.clone();
+    sim.client("client", async move {
+        // TLS 1.3: the client may finish its side first; the server still refuses.
+        for (prefix, client) in [(Some(TLS), upgrade), (None, native)] {
+            if let Ok(mut c) = tls_connect(prefix, client).await {
+                let _ = c.write_all(&[0x04]).await;
+                until_closed(c).await;
+            }
+        }
+        for r in s.wait_reports(2).await {
+            assert!(matches!(&r.closed, Some(Closed::Handshake(_))), "{r:?}");
+        }
+        assert!(s.echo.seen.lock().unwrap().is_empty());
         Ok(())
     });
     sim.run().unwrap();
