@@ -42,7 +42,10 @@ const MAX_STREAMS: usize = 65_536;
 /// the router's copy and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
 /// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
-/// being written.
+/// being written. With a shared `budget` of B bytes, sessions together buffer at most about
+/// `B + sessions × max_streams × (256 KiB + 8 KiB + 3 × max_header)`. A budget counts the
+/// buffers' lengths, not their capacity: the memory allocated may be up to about twice the
+/// budget.
 #[derive(Clone)]
 pub struct SessionConfig {
     /// The largest msgpack value (header or body) a stream may send. Default 4 MiB.
@@ -61,6 +64,11 @@ pub struct SessionConfig {
     /// `2 × (max_value + 8 KiB)`, what one stream can need (see above), so a lone stream is never
     /// refused; less is refused with [`SessionError::Config`]. Default 64 MiB.
     pub max_session_bytes: usize,
+    /// A budget shared by sessions, say all of a listener's, used instead of each session's own
+    /// `max_session_bytes`: total reader memory is then this one number, not `max_conns ×
+    /// max_session_bytes`. One permit per byte; give it at least `2 × (max_value + 8 KiB)`.
+    /// Shared, the streams of one session can exhaust it for all. Default: `None`.
+    pub budget: Option<Arc<Semaphore>>,
     /// Ends the session once no stream has been open for this long; `None` never does. A stream
     /// that is open counts as activity even when idle. Set it above the clients' own idle
     /// timeout (such as [`PoolConfig::idle_timeout`](crate::PoolConfig::idle_timeout)): a call
@@ -81,6 +89,7 @@ impl Default for SessionConfig {
             max_header: 64 << 10,
             max_streams: 256,
             max_session_bytes: 64 << 20,
+            budget: None,
             idle_timeout: None,
             header_options: kiyome_codec::Options::default(),
             report: None,
@@ -95,6 +104,7 @@ impl fmt::Debug for SessionConfig {
             .field("max_header", &self.max_header)
             .field("max_streams", &self.max_streams)
             .field("max_session_bytes", &self.max_session_bytes)
+            .field("budget", &self.budget)
             .field("idle_timeout", &self.idle_timeout)
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
@@ -184,9 +194,11 @@ pub async fn serve_session<R: Router>(
             .saturating_mul(yamux::DEFAULT_CREDIT as usize),
     ));
     let mut conn = yamux::Connection::new(io.compat(), mux, yamux::Mode::Server);
-    let budget = Arc::new(Semaphore::new(
-        cfg.max_session_bytes.min(Semaphore::MAX_PERMITS),
-    ));
+    let budget = cfg.budget.clone().unwrap_or_else(|| {
+        Arc::new(Semaphore::new(
+            cfg.max_session_bytes.min(Semaphore::MAX_PERMITS),
+        ))
+    });
     let mut streams = JoinSet::new();
     let mut ids = HashMap::new();
     let end = loop {

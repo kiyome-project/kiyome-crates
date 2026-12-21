@@ -34,6 +34,7 @@ const CFG: SessionConfig = SessionConfig {
     max_header: 1024,
     max_streams: 16,
     max_session_bytes: 1 << 20,
+    budget: None,
     idle_timeout: None,
     header_options: kiyome_codec::Options::consul(),
     report: None,
@@ -895,6 +896,46 @@ async fn session_budget_closes_the_stream_that_overruns_it() {
 
 /// The smallest `max_session_bytes` for `CFG.max_value`: 2 x (1024 + 8 KiB).
 const MIN_BUDGET: usize = 2 * (1024 + 8 * 1024);
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn sessions_share_a_budget() {
+    let settle = || sleep(Duration::from_millis(1));
+    let shared = Arc::new(tokio::sync::Semaphore::new(MIN_BUDGET));
+    // Each session's own budget (1 MiB) would serve all of this.
+    let (cfg, reports) = reporting(SessionConfig {
+        budget: Some(Arc::clone(&shared)),
+        max_streams: 32,
+        ..CFG
+    });
+    let (a, a_server) = session(TestRouter::default(), cfg.clone());
+    let (b, b_server) = session(TestRouter::default(), cfg);
+    // Nine calls on each session hold 990 bytes each: 17820 bytes of the shared budget.
+    let body = str16(997);
+    let mut held = Vec::new();
+    for (seq, client) in (1..=18).zip([&a, &b].into_iter().cycle()) {
+        let mut s = client.stream().await;
+        let call = request(seq, "Test.Echo", &body);
+        s.send_raw(&call[..call.len() - 10]).await;
+        settle().await;
+        held.push(s);
+    }
+    assert!(shared.available_permits() < 1000);
+    let mut over = b.stream().await;
+    over.send(19, "Test.Echo", &body).await;
+    over.closed().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some("read: buffer budget exhausted".to_owned())]
+    );
+    // Ended sessions give their part back.
+    drop(held);
+    a.close().await;
+    b.close().await;
+    ended(a_server).await.unwrap();
+    ended(b_server).await.unwrap();
+    assert_eq!(shared.available_permits(), MIN_BUDGET);
+}
 
 // req: ARC-6
 #[tokio::test]
