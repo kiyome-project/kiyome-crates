@@ -1,0 +1,22 @@
+[package]
+name = "kiyome-rpc"
+description = "Server RPC port: first-byte dispatch on a product-supplied table (ADR-0015)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros", "sync"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+turmoil.workspace = true
+
+[lints]
+workspace = true

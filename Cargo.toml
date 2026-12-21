@@ -21,6 +21,7 @@ kiyome-bexpr = { path = "crates/kiyome-bexpr" }
 kiyome-xtask = { path = "crates/kiyome-xtask" }
 kiyome-state = { path = "crates/kiyome-state" }
 kiyome-snapshot = { path = "crates/kiyome-snapshot" }
+kiyome-rpc = { path = "crates/kiyome-rpc" }
 
 # runtime
 anyhow = "1.0.104"
@@ -29,10 +30,12 @@ imbl = "7.0.2"
 base64 = "0.22.1"
 indexmap = { version = "2.14.2", features = ["serde"] }
 regex = "1.13.1"
+rustls = "0.23.49"
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 clap = { version = "4.6.7", features = ["derive"] }
 flate2 = "1.1.10"
+futures = "0.3.34"
 getrandom = "0.4.3"
 jiff = "0.2.38"
 openraft = { version = "0.9.25", features = ["serde", "storage-v2"] }
@@ -43,17 +46,20 @@ serde_bytes = "0.11.19"
 tar = "0.4.46"
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros"] }
-tokio-util = { version = "0.7.20", features = ["rt"] }
+tokio-rustls = "0.26.6"
+tokio-util = { version = "0.7.20", features = ["rt", "compat"] }
 toml = "1.1.8"
 ureq = { version = "3.4.2", default-features = false }
 uuid = { version = "1.28.0", features = ["v4"] }
 walkdir = "2.5.0"
+yamux = "0.14.1"
 
 # test
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 fjall = "3.1.12"
 proptest = "1.12.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3.27.0"
 turmoil = "0.7.2"
 

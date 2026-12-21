@@ -80,6 +80,7 @@ jobs:
           kiyome-snapshot = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-snapshot" }
           kiyome-state = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-state" }
           kiyome-xtask = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-xtask" }
+          kiyome-rpc = { path = "$GITHUB_WORKSPACE/kiyome-crates/crates/kiyome-rpc" }
           EOF
       - name: Test the product
         if: steps.has.outputs.workspace == 'true'
