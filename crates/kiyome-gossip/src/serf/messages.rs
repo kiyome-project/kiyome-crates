@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use kiyome_codec::Options;
 use serde::{Deserialize, Serialize};
 
+use super::config::SerfLimits;
 use crate::wire::raw;
 
 /// leave intent (gossip.md §12.2).
@@ -281,7 +282,8 @@ pub enum SerfMsg {
     Leave(LeaveIntent),
     /// join intent.
     Join(JoinIntent),
-    /// push/pull user state.
+    /// push/pull user state. [`encode_serf`] writes it; only [`decode_state`] reads it
+    /// (ruling M4b-Q98).
     PushPull(SerfPushPull),
     /// user event.
     UserEvent(UserEvent),
@@ -306,6 +308,15 @@ pub enum SerfWireError {
     /// The body did not decode, or exceeded the decode budget.
     #[error("Serf message body: {0}")]
     Decode(#[from] kiyome_codec::Error),
+    /// A push/pull state whose `StatusLTimes` plus `LeftMembers` exceed
+    /// `SerfLimits::max_state_entries` (ruling M4b-Q75).
+    #[error("Serf push/pull state has {len} entries, over {max}")]
+    TooManyEntries {
+        /// `StatusLTimes` plus `LeftMembers`.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
 }
 
 /// Encodes `[type][msgpack]`; a relay is `[9][header][inner]`, with no length (gossip.md
@@ -335,22 +346,22 @@ pub fn encode_serf(m: &SerfMsg) -> Vec<u8> {
     out
 }
 
-/// Decodes one Serf message. Bytes after the body are ignored (ruling M4b-Q18), except for a
-/// relay, whose rest is the wrapped message.
+/// Decodes one Serf gossip message. Bytes after the body are ignored (ruling M4b-Q18), except
+/// for a relay, whose rest is the wrapped message.
 ///
 /// The decode budget is `2 · len` (ruling M4b-Q93); it bounds elements, not memory. The
-/// push/pull user state gets its own budget from `SerfLimits` (ruling M4b-Q98, Task 20).
+/// push/pull user state is not a gossip message (§12.1): [`decode_state`] reads it, with its
+/// own budget (ruling M4b-Q98).
 ///
 /// # Errors
 /// [`SerfWireError::Empty`] for no bytes, [`SerfWireError::UnknownType`] for a type that is
-/// not a [`SerfMsg`] and [`SerfWireError::Decode`] for a body that does not decode or
-/// exceeds the budget.
+/// not a gossip [`SerfMsg`] (the push/pull state included) and [`SerfWireError::Decode`] for a
+/// body that does not decode or exceeds the budget.
 pub fn decode_serf(buf: &[u8]) -> Result<SerfMsg, SerfWireError> {
     let (&kind, body) = buf.split_first().ok_or(SerfWireError::Empty)?;
     Ok(match kind {
         LEAVE => SerfMsg::Leave(partial(body)?.0),
         JOIN => SerfMsg::Join(partial(body)?.0),
-        PUSH_PULL => SerfMsg::PushPull(partial(body)?.0),
         USER_EVENT => SerfMsg::UserEvent(partial(body)?.0),
         QUERY => SerfMsg::Query(partial(body)?.0),
         QUERY_RESPONSE => SerfMsg::QueryResponse(partial(body)?.0),
@@ -360,6 +371,32 @@ pub fn decode_serf(buf: &[u8]) -> Result<SerfMsg, SerfWireError> {
         }
         other => return Err(SerfWireError::UnknownType(other)),
     })
+}
+
+/// Decodes the push/pull user state `[2][msgpack]` (gossip.md §12.4). Bytes after the body
+/// are ignored (ruling M4b-Q18).
+///
+/// ruling: M4b-Q98 — the budget is `min(2·len, U)`, `U = 2·max_state_entries +
+/// event_buffer·(4 + 3·slot_entries) + 16` from `limits`, so a state cannot cost more than
+/// the configured entries and slots allow, however long it is.
+///
+/// # Errors
+/// [`SerfWireError::Empty`] for no bytes, [`SerfWireError::UnknownType`] for another type and
+/// [`SerfWireError::Decode`] for a body that does not decode or exceeds the budget.
+pub fn decode_state(buf: &[u8], limits: &SerfLimits) -> Result<SerfPushPull, SerfWireError> {
+    let (&kind, body) = buf.split_first().ok_or(SerfWireError::Empty)?;
+    if kind != PUSH_PULL {
+        return Err(SerfWireError::UnknownType(kind));
+    }
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    let per_slot = n(limits.slot_entries).saturating_mul(3).saturating_add(4);
+    let cap = n(limits.max_state_entries)
+        .saturating_mul(2)
+        .saturating_add(n(limits.event_buffer).saturating_mul(per_slot))
+        .saturating_add(16);
+    let mut opts = Options::default();
+    opts.max_elements = Some(n(body.len()).saturating_mul(2).min(cap));
+    Ok(kiyome_codec::from_slice_partial_with(body, opts)?.0)
 }
 
 /// Decodes one value from the front of `buf`, and the bytes it used.

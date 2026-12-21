@@ -1,5 +1,6 @@
 //! The sans-I/O Serf: member status from memberlist events, join and leave intents, leave and
-//! force-leave, and the three Serf queues (gossip.md §11.1, §11.2, §13.1–§13.3).
+//! force-leave, user events, the push/pull state and the three Serf queues (gossip.md §11.1,
+//! §11.2, §12.4, §13.1–§13.4).
 //!
 //! `now` is an argument from the caller's monotonic clock, as for the memberlist core.
 
@@ -12,9 +13,10 @@ use std::time::Duration;
 use kiyome_core::Rng;
 
 use super::clock::LamportClock;
-use super::config::{META_LIMIT, SerfConfig};
+use super::config::{META_LIMIT, SerfConfig, SerfLimits};
 use super::messages::{
-    JOIN, JoinIntent, LEAVE, LeaveIntent, PUSH_PULL, SerfMsg, decode_serf, encode_serf,
+    EventEntry, EventSlot, JOIN, JoinIntent, LEAVE, LeaveIntent, SerfMsg, SerfPushPull,
+    SerfWireError, USER_EVENT, UserEvent, decode_serf, decode_state, encode_serf,
 };
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
@@ -90,12 +92,36 @@ pub enum SerfEvent {
     MemberUpdate(SerfMember),
     /// A member was erased from the table.
     MemberReap(SerfMember),
+    /// A user event was accepted (gossip.md §13.4).
+    User(UserEventInfo),
+}
+
+/// A user event (gossip.md §12.2, §13.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserEventInfo {
+    /// Event clock time.
+    pub ltime: u64,
+    /// Event name.
+    pub name: String,
+    /// Event payload.
+    pub payload: Vec<u8>,
+    /// May be coalesced (`CC`).
+    pub coalesce: bool,
 }
 
 /// A Serf call that is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SerfError {
+    /// A user event whose name plus payload, or whose encoded message, exceeds
+    /// `SerfLimits::user_event_size` (gossip.md §13.4).
+    #[error("user event of {len} bytes, over {max}")]
+    EventTooLarge {
+        /// Name plus payload, or the encoded message, bytes.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
     /// `force_leave` named the local node, which leaves with `begin_leave`.
     #[error("the local node cannot be forced out; leave it instead")]
     ForceLeaveSelf,
@@ -117,6 +143,129 @@ struct Recent {
     at: Duration,
 }
 
+/// Inbound messages per second as a token bucket whose burst is the rate, kept as the time
+/// the bucket would be full again (ruling M4b-Q77).
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    full_at: Duration,
+    cost: Duration,
+}
+
+impl Rate {
+    fn new(per_second: u32) -> Self {
+        Self {
+            full_at: Duration::ZERO,
+            cost: Duration::from_secs(1)
+                .checked_div(per_second)
+                .unwrap_or(Duration::MAX),
+        }
+    }
+
+    /// Takes a token at `now`; false when none is left.
+    fn take(&mut self, now: Duration) -> bool {
+        let next = self.full_at.max(now).saturating_add(self.cost);
+        if next > now.saturating_add(Duration::from_secs(1)) {
+            return false;
+        }
+        self.full_at = next;
+        true
+    }
+}
+
+/// Entries applied per [`Serf::state_merge_step`].
+// ruling: M4b-Q84 — as memberlist's merge batches (M4b-Q52).
+const STATE_BATCH: usize = 4096;
+
+/// A Serf push/pull state that passed [`begin_state_merge`], for [`Serf::state_merge_step`]
+/// (gossip.md §12.4; ruling M4b-Q84).
+#[derive(Debug)]
+pub struct StateMerge {
+    /// Steps 1 and 4, for the first step.
+    clocks: Option<Clocks>,
+    /// Steps 2, 3 and 5, in order.
+    work: std::vec::IntoIter<Work>,
+}
+
+#[derive(Debug)]
+struct Clocks {
+    member: u64,
+    event: u64,
+    query: u64,
+    ignore_old: bool,
+}
+
+#[derive(Debug)]
+enum Work {
+    Leave(LeaveIntent),
+    Join(JoinIntent),
+    Event(UserEvent),
+}
+
+/// Decodes and checks a Serf push/pull state without any lock (gossip.md §12.4; ruling
+/// M4b-Q84). `ignore_old` is the join's ignore-old mark (§12.4 step 4, ruling M4b-Q81); it
+/// applies only when `join` is true. Slots past `event_buffer` are ignored (ruling M4b-Q75).
+///
+/// # Errors
+/// As [`decode_state`], and [`SerfWireError::TooManyEntries`] when `StatusLTimes` plus
+/// `LeftMembers` exceed `max_state_entries` (ruling M4b-Q75).
+pub fn begin_state_merge(
+    state: &[u8],
+    join: bool,
+    ignore_old: bool,
+    limits: &SerfLimits,
+) -> Result<StateMerge, SerfWireError> {
+    let s: SerfPushPull = decode_state(state, limits)?;
+    let len = s.status_ltimes.len().saturating_add(s.left_members.len());
+    if len > limits.max_state_entries {
+        return Err(SerfWireError::TooManyEntries {
+            len,
+            max: limits.max_state_entries,
+        });
+    }
+    let left: BTreeSet<&String> = s.left_members.iter().collect();
+    // gossip.md §12.4 step 2: a leave at `StatusLTimes[name] + 1`.
+    let leaves = s.left_members.iter().map(|node| {
+        let at = s.status_ltimes.get(node).copied().unwrap_or(0);
+        Work::Leave(LeaveIntent {
+            ltime: at.wrapping_add(1),
+            node: node.clone(),
+            prune: false,
+        })
+    });
+    // Step 3: a join for every other name.
+    let joins = s
+        .status_ltimes
+        .iter()
+        .filter(|(node, _)| !left.contains(node))
+        .map(|(node, &ltime)| {
+            Work::Join(JoinIntent {
+                ltime,
+                node: node.clone(),
+            })
+        });
+    let mut work: Vec<Work> = leaves.chain(joins).collect();
+    // Step 5: every event of every slot.
+    for slot in s.events.into_iter().take(limits.event_buffer).flatten() {
+        work.extend(slot.events.into_iter().map(|e| {
+            Work::Event(UserEvent {
+                ltime: slot.ltime,
+                name: e.name,
+                payload: e.payload,
+                cc: false,
+            })
+        }));
+    }
+    Ok(StateMerge {
+        clocks: Some(Clocks {
+            member: s.ltime,
+            event: s.event_ltime,
+            query: s.query_ltime,
+            ignore_old: join && ignore_old,
+        }),
+        work: work.into_iter(),
+    })
+}
+
 /// Serf over memberlist, sans-I/O (ARC-2).
 #[derive(Debug)]
 pub struct Serf {
@@ -130,10 +279,15 @@ pub struct Serf {
     )]
     rng: Arc<dyn Rng>,
     member_clock: LamportClock,
-    #[expect(dead_code, reason = "user events use it (Task 20)")]
     event_clock: LamportClock,
-    #[expect(dead_code, reason = "queries use it (Task 21)")]
     query_clock: LamportClock,
+    /// The minimum accepted event time (gossip.md §13.4).
+    event_min_time: u64,
+    /// One slot per event time modulo its length (gossip.md §13.4).
+    event_buffer: Vec<Option<EventSlot>>,
+    event_rate: Rate,
+    /// The ignore-old mark of the running join (gossip.md §12.4 step 4, ruling M4b-Q81).
+    join_ignore_old: bool,
     members: BTreeMap<String, SerfMember>,
     recent: BTreeMap<String, Recent>,
     /// `recent` by `(LTime, name)`, for eviction (ruling M4b-Q75).
@@ -171,6 +325,10 @@ impl Serf {
             member_clock: clock,
             event_clock: clock,
             query_clock: clock,
+            event_min_time: 0,
+            event_buffer: vec![None; cfg.limits.event_buffer],
+            event_rate: Rate::new(cfg.limits.event_rate),
+            join_ignore_old: false,
             members: BTreeMap::new(),
             recent: BTreeMap::new(),
             recent_order: BTreeSet::new(),
@@ -238,30 +396,217 @@ impl Serf {
     }
 
     /// Handles a Serf message, the bytes after the memberlist `user` type (gossip.md §12.1).
-    /// An intent accepted as new is rebroadcast with the received bytes (§11.2).
+    /// An intent or user event accepted as new is rebroadcast with the received bytes
+    /// (§11.2). The push/pull state is not a `user` message and does not decode here
+    /// (ruling M4b-Q98).
     pub fn on_message(&mut self, msg: &[u8], now: Duration) {
-        // ruling: M4b-Q98 — the push/pull state is never a gossip or stream `user` message
-        // (§12.1), so it is dropped before its decode.
         // ruling: M4b-Q101 — an intent over `intent_size` bytes, trailing bytes included,
-        // could never be sent on; it is dropped before its decode too.
+        // could never be sent on; it is dropped before its decode.
+        // ruling: M4b-Q74 — so is a user event over `user_event_size`.
+        let limits = self.cfg.limits;
         match msg.first() {
-            Some(&PUSH_PULL) => return,
-            Some(&(JOIN | LEAVE)) if msg.len() > self.cfg.limits.intent_size => return,
+            Some(&(JOIN | LEAVE)) if msg.len() > limits.intent_size => return,
+            Some(&USER_EVENT) if msg.len() > limits.user_event_size => return,
             _ => {}
         }
-        let rebroadcast = match decode_serf(msg) {
+        match decode_serf(msg) {
             // ruling: M4b-Q102 — an implausible time is dropped before it is witnessed.
             Ok(SerfMsg::Join(j)) if self.member_clock.plausible(j.ltime) => {
-                self.on_join_intent(&j, now)
+                if self.on_join_intent(&j, now) {
+                    self.intents.push(None, msg.to_vec());
+                }
             }
             Ok(SerfMsg::Leave(l)) if self.member_clock.plausible(l.ltime) => {
-                self.on_leave_intent(&l, now)
+                if self.on_leave_intent(&l, now) {
+                    self.intents.push(None, msg.to_vec());
+                }
             }
-            _ => false,
-        };
-        if rebroadcast {
-            self.intents.push(None, msg.to_vec());
+            Ok(SerfMsg::UserEvent(e)) if self.event_clock.plausible(e.ltime) => {
+                if self.on_user_event(e, Some(now)) {
+                    self.events.push(None, msg.to_vec());
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// gossip.md §13.4 receive; with `gossip_at`, the event also needs a token of the
+    /// `event_rate` bucket (ruling M4b-Q77). True when it is recorded and delivered.
+    fn on_user_event(&mut self, e: UserEvent, gossip_at: Option<Duration>) -> bool {
+        let limits = self.cfg.limits;
+        // ruling: M4b-Q74 — the received name plus payload too.
+        if e.name.len().saturating_add(e.payload.len()) > limits.user_event_size {
+            return false;
+        }
+        self.event_clock.witness(e.ltime);
+        if e.ltime < self.event_min_time {
+            return false;
+        }
+        // gossip.md §13.4: the buffer length (512) is both the slot count and the window.
+        let window = u64::try_from(self.event_buffer.len()).unwrap_or(u64::MAX);
+        let clock = self.event_clock.time();
+        if clock > window && e.ltime < clock.saturating_sub(window) {
+            return false;
+        }
+        let Some(slot) = e
+            .ltime
+            .checked_rem(window)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| self.event_buffer.get_mut(i))
+        else {
+            return false;
+        };
+        let entry = EventEntry {
+            name: e.name,
+            payload: e.payload,
+        };
+        let same = slot.as_ref().filter(|s| s.ltime == e.ltime);
+        // ruling: M4b-Q75 — at most `slot_entries` per slot.
+        if same.is_some_and(|s| s.events.contains(&entry) || s.events.len() >= limits.slot_entries)
+        {
+            return false;
+        }
+        if gossip_at.is_some_and(|now| !self.event_rate.take(now)) {
+            return false;
+        }
+        match slot {
+            Some(s) if s.ltime == e.ltime => s.events.push(entry.clone()),
+            _ => {
+                *slot = Some(EventSlot {
+                    ltime: e.ltime,
+                    events: vec![entry.clone()],
+                });
+            }
+        }
+        self.out.push_back(SerfEvent::User(UserEventInfo {
+            ltime: e.ltime,
+            name: entry.name,
+            payload: entry.payload,
+            coalesce: e.cc,
+        }));
+        true
+    }
+
+    /// Sends a user event (gossip.md §13.4): `LTime` is the event clock, which is then
+    /// incremented; the event is applied locally and queued.
+    ///
+    /// # Errors
+    /// [`SerfError::EventTooLarge`] when the name plus payload, or the encoded message,
+    /// exceeds `user_event_size`; nothing changes.
+    pub fn user_event(
+        &mut self,
+        name: &str,
+        payload: &[u8],
+        coalesce: bool,
+        now: Duration,
+    ) -> Result<(), SerfError> {
+        // ruling: M4b-Q77 — only events that arrive by gossip take a rate token.
+        let _ = now;
+        let max = self.cfg.limits.user_event_size;
+        let len = name.len().saturating_add(payload.len());
+        if len > max {
+            return Err(SerfError::EventTooLarge { len, max });
+        }
+        let e = UserEvent {
+            ltime: self.event_clock.time(),
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+            cc: coalesce,
+        };
+        let msg = encode_serf(&SerfMsg::UserEvent(e.clone()));
+        if msg.len() > max {
+            return Err(SerfError::EventTooLarge {
+                len: msg.len(),
+                max,
+            });
+        }
+        self.event_clock.increment();
+        self.on_user_event(e, None);
+        self.events.push(None, msg);
+        Ok(())
+    }
+
+    /// The push/pull user state, `[2]` + the §12.4 body: the three clocks, every member's
+    /// status time, the left members and the whole event buffer.
+    #[must_use]
+    pub fn local_state(&self) -> Vec<u8> {
+        let left = self
+            .members
+            .values()
+            .filter(|m| m.status == MemberStatus::Left);
+        encode_serf(&SerfMsg::PushPull(SerfPushPull {
+            ltime: self.member_clock.time(),
+            status_ltimes: self
+                .members
+                .values()
+                .map(|m| (m.name.clone(), m.status_ltime))
+                .collect(),
+            left_members: left.map(|m| m.name.clone()).collect(),
+            event_ltime: self.event_clock.time(),
+            events: self.event_buffer.clone(),
+            query_ltime: self.query_clock.time(),
+        }))
+    }
+
+    /// Marks the running join as one that ignores old events (gossip.md §12.4 step 4; ruling
+    /// M4b-Q81: the `Pool` sets it for one join at a time).
+    pub fn set_join_ignore_old(&mut self, on: bool) {
+        self.join_ignore_old = on;
+    }
+
+    /// The mark of [`Serf::set_join_ignore_old`].
+    pub(crate) fn join_ignore_old(&self) -> bool {
+        self.join_ignore_old
+    }
+
+    /// Merges a peer's push/pull state at once: [`begin_state_merge`] with the join's
+    /// ignore-old mark, then every [`Serf::state_merge_step`]. A state that is refused is
+    /// ignored (gossip.md §12.4).
+    pub fn merge_remote_state(&mut self, state: &[u8], join: bool, now: Duration) {
+        let Ok(mut m) = begin_state_merge(state, join, self.join_ignore_old, &self.cfg.limits)
+        else {
+            return;
+        };
+        while !self.state_merge_step(&mut m, now) {}
+    }
+
+    /// Applies up to 4096 entries of `m` in the order of gossip.md §12.4; the first step also
+    /// witnesses the clocks (step 1) and, for a join that ignores old events, raises the
+    /// minimum accepted event time (step 4, which only the replay of step 5 reads). What a
+    /// merge applies is not rebroadcast. Returns true once the merge is complete.
+    pub fn state_merge_step(&mut self, m: &mut StateMerge, now: Duration) -> bool {
+        if let Some(c) = m.clocks.take() {
+            // ruling: M4b-Q102 — the state's clocks are only range-checked, so a fresh node
+            // catches up.
+            for (clock, v) in [
+                (&mut self.member_clock, c.member),
+                (&mut self.event_clock, c.event),
+                (&mut self.query_clock, c.query),
+            ] {
+                if v > 0 && LamportClock::in_range(v) {
+                    clock.witness(v - 1);
+                }
+            }
+            if c.ignore_old && LamportClock::in_range(c.event) {
+                self.event_min_time = self.event_min_time.max(c.event);
+            }
+        }
+        // ruling: M4b-Q104 — merged intents and replayed events are applied, not rebroadcast.
+        for w in m.work.by_ref().take(STATE_BATCH) {
+            match w {
+                Work::Leave(l) if LamportClock::in_range(l.ltime) => {
+                    self.on_leave_intent(&l, now);
+                }
+                Work::Join(j) if LamportClock::in_range(j.ltime) => {
+                    self.on_join_intent(&j, now);
+                }
+                Work::Event(e) if LamportClock::in_range(e.ltime) => {
+                    self.on_user_event(e, None);
+                }
+                _ => {}
+            }
+        }
+        m.work.as_slice().is_empty()
     }
 
     /// gossip.md §13.3 join intent; true when it is rebroadcast.
