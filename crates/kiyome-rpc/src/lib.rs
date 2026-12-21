@@ -15,4 +15,6 @@ pub use codec::{EMPTY_MAP, ReadError, RequestHeader, ResponseHeader, ValueReader
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};
 pub use net::{BoxIo, Io, Net, TokioNet};
-pub use server::{Reply, Router, SessionConfig, SessionError, serve_session};
+pub use server::{
+    Reply, Router, SessionConfig, SessionError, StreamClosed, StreamReport, serve_session,
+};

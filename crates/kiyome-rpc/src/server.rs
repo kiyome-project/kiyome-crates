@@ -1,13 +1,18 @@
 //! The msgpack-RPC server over yamux (unsu `docs/protocol/rpc.md` §2 and §3).
 
+use std::collections::HashMap;
+use std::fmt;
 use std::future::{Future, poll_fn};
+use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::task::JoinSet;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use crate::codec::{EMPTY_MAP, RequestHeader, ResponseHeader, ValueReader};
+use crate::codec::{EMPTY_MAP, READ_CHUNK, ReadError, RequestHeader, ResponseHeader, ValueReader};
 use crate::net::BoxIo;
 
 /// A call's outcome: `Ok` is the product-encoded body, `Err` the `Error` text.
@@ -24,21 +29,100 @@ pub trait Router: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Reply> + Send;
 }
 
-/// Limits and codec options from the product (M4-Q2, M4-Q4).
-#[derive(Debug, Clone, Copy)]
+/// The most streams a session may allow at once.
+const MAX_STREAMS: usize = 65_536;
+
+/// Limits, codec options and the stream report from the product (M4-Q2, M4-Q4, M4-Q5).
+///
+/// Memory per session: each stream's reader holds up to one value plus the copy it hands to the
+/// router (about `2 × max_value`), and yamux buffers up to a 256 KiB window per stream. Without
+/// a budget that is about `max_streams × (2 × max_value + 256 KiB)`. `max_session_bytes` caps
+/// the readers' part for the whole session, so a session buffers at most about
+/// `max_session_bytes + max_streams × (256 KiB + 8 KiB)`, plus the replies being written.
+#[derive(Clone)]
 pub struct SessionConfig {
-    /// The largest msgpack value (header or body) a stream may send.
+    /// The largest msgpack value (header or body) a stream may send. Default 4 MiB.
     pub max_value: usize,
-    /// The most streams open at once in one session.
+    /// The most streams open at once, 1 to 65536; anything else is refused with
+    /// [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
+    /// 0.14.1 answers the extra stream with a go-away, and [`serve_session`] then returns
+    /// `Ok(())` as for a client close. Default 256.
     pub max_streams: usize,
-    /// Encoder options for response headers.
+    /// The bytes all streams of a session may buffer together. A stream whose read the budget
+    /// cannot cover is closed with [`ReadError::OverBudget`] (it does not wait). At least
+    /// `2 × max_value + 8 KiB`, so the largest value fits; less is refused with
+    /// [`SessionError::Config`]. Default 64 MiB.
+    pub max_session_bytes: usize,
+    /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
+    /// Called inline on the session task each time a stream ends, except for streams cut off
+    /// by the session's end. Must be cheap and must not block. Default: none.
+    pub report: Option<Arc<dyn Fn(StreamReport) + Send + Sync>>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            max_value: 4 << 20,
+            max_streams: 256,
+            max_session_bytes: 64 << 20,
+            header_options: kiyome_codec::Options::default(),
+            report: None,
+        }
+    }
+}
+
+impl fmt::Debug for SessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionConfig")
+            .field("max_value", &self.max_value)
+            .field("max_streams", &self.max_streams)
+            .field("max_session_bytes", &self.max_session_bytes)
+            .field("header_options", &self.header_options)
+            .field("report", &self.report.is_some())
+            .finish()
+    }
+}
+
+/// How one stream of a session ended.
+#[derive(Debug)]
+pub struct StreamReport {
+    /// The session's peer.
+    pub peer: SocketAddr,
+    /// The yamux stream ID.
+    pub stream: u32,
+    /// `None`: the client closed the stream between calls.
+    pub closed: Option<StreamClosed>,
+}
+
+/// Why a stream was closed by the server.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StreamClosed {
+    /// Reading a header or body failed: too large, over the budget, truncated, malformed or I/O.
+    #[error("read: {0}")]
+    Read(ReadError),
+    /// A header that is not `{Seq, ServiceMethod}`.
+    #[error("request header: {0}")]
+    Header(kiyome_codec::Error),
+    /// The response header could not be encoded.
+    #[error("response header: {0}")]
+    Encode(kiyome_codec::Error),
+    /// Writing the reply failed.
+    #[error("write: {0}")]
+    Write(io::Error),
+    /// The router panicked; the payload when it is a string.
+    #[error("router panicked: {0}")]
+    Panicked(String),
 }
 
 /// Why a session ended other than by the client closing it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionError {
+    /// The [`SessionConfig`] is out of range; nothing was read.
+    #[error("session config: {0}")]
+    Config(&'static str),
     /// The yamux session failed.
     #[error("yamux: {0}")]
     Mux(String),
@@ -50,81 +134,166 @@ pub enum SessionError {
 /// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). A malformed or oversized value closes only its
-/// stream. When the session ends, every stream task has ended.
+/// stream. Opening more than `max_streams` streams ends the session. When the session ends,
+/// every stream task has ended.
 ///
 /// # Errors
-/// [`SessionError::Mux`] when the yamux session fails (a protocol error or an I/O error).
+/// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
+/// session fails (a protocol error or an I/O error).
 pub async fn serve_session<R: Router>(
     io: BoxIo,
     peer: SocketAddr,
     router: R,
     cfg: SessionConfig,
 ) -> Result<(), SessionError> {
+    if !(1..=MAX_STREAMS).contains(&cfg.max_streams) {
+        return Err(SessionError::Config("max_streams must be 1 to 65536"));
+    }
+    if cfg.max_session_bytes < cfg.max_value.saturating_mul(2).saturating_add(READ_CHUNK) {
+        return Err(SessionError::Config(
+            "max_session_bytes must be at least 2 x max_value + 8 KiB",
+        ));
+    }
     let mut mux = yamux::Config::default();
+    // yamux asserts window >= streams x 256 KiB in each setter, so lift the window, set the
+    // streams, then set the smallest window allowed: the session's unread data stays within
+    // max_streams x 256 KiB.
+    mux.set_max_connection_receive_window(None);
     mux.set_max_num_streams(cfg.max_streams);
-    // The smallest total yamux allows (256 KiB per stream): all receive windows of a session
-    // together, so its unread data, stay within `max_streams` x 256 KiB.
     mux.set_max_connection_receive_window(Some(
         cfg.max_streams
             .saturating_mul(yamux::DEFAULT_CREDIT as usize),
     ));
     let mut conn = yamux::Connection::new(io.compat(), mux, yamux::Mode::Server);
+    let budget = Arc::new(Semaphore::new(
+        cfg.max_session_bytes.min(Semaphore::MAX_PERMITS),
+    ));
     let mut streams = JoinSet::new();
+    let mut ids = HashMap::new();
     let end = loop {
         // Polling the connection also moves every stream's frames.
         tokio::select! {
             next = poll_fn(|cx| conn.poll_next_inbound(cx)) => match next {
                 Some(Ok(stream)) => {
-                    streams.spawn(serve_stream(stream.compat(), peer, router.clone(), cfg));
+                    let id = stream.id().val();
+                    let budget = Arc::clone(&budget);
+                    let task = serve_stream(stream.compat(), peer, router.clone(), &cfg, budget);
+                    ids.insert(streams.spawn(task).id(), id);
                 }
                 Some(Err(e)) => break Err(SessionError::Mux(e.to_string())),
                 None => break Ok(()),
             },
-            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            Some(joined) = streams.join_next_with_id(), if !streams.is_empty() => {
+                ended(joined, &mut ids, peer, &cfg);
+            }
         }
     };
-    streams.shutdown().await;
+    streams.abort_all();
+    while let Some(joined) = streams.join_next_with_id().await {
+        ended(joined, &mut ids, peer, &cfg);
+    }
     end
 }
 
-/// Answers the calls of one stream in order until it ends.
-async fn serve_stream<S, R>(io: S, peer: SocketAddr, router: R, cfg: SessionConfig)
+/// Reports a stream task that ended; one cut off by the session's end is not reported.
+fn ended(
+    joined: Result<(tokio::task::Id, Option<StreamClosed>), JoinError>,
+    ids: &mut HashMap<tokio::task::Id, u32>,
+    peer: SocketAddr,
+    cfg: &SessionConfig,
+) {
+    let (task, closed) = match joined {
+        Ok((task, closed)) => (task, closed),
+        Err(e) if e.is_panic() => {
+            let task = e.id();
+            let payload = e.into_panic();
+            let text = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            (task, Some(StreamClosed::Panicked(text)))
+        }
+        Err(e) => {
+            ids.remove(&e.id());
+            return;
+        }
+    };
+    let stream = ids.remove(&task).unwrap_or_default();
+    if let Some(report) = &cfg.report {
+        report(StreamReport {
+            peer,
+            stream,
+            closed,
+        });
+    }
+}
+
+/// Answers the calls of one stream in order until it ends; returns why the server closed it.
+fn serve_stream<S, R>(
+    io: S,
+    peer: SocketAddr,
+    router: R,
+    cfg: &SessionConfig,
+    budget: Arc<Semaphore>,
+) -> impl Future<Output = Option<StreamClosed>> + Send + 'static
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: Router,
 {
-    let mut values = ValueReader::new(io, cfg.max_value);
-    // ruling: rpc.md documents no reply to an oversized or malformed value, and no Seq is known
-    // before a header decodes, so a read or decode failure closes the stream without a reply.
-    // A header without ServiceMethod is malformed here (rpc.md §3 lists it as a header field).
-    while let Ok(Some(head)) = values.next().await {
-        let Ok(head) = kiyome_codec::from_slice::<RequestHeader>(&head) else {
-            break;
+    let (max_value, options) = (cfg.max_value, cfg.header_options);
+    async move {
+        let mut values = ValueReader::new(io, max_value).with_budget(budget);
+        // ruling: docs/protocol/rpc.md documents no error behaviour for an oversized or
+        // malformed value, a missing or ill-formed ServiceMethod, or an unknown method; the
+        // protocol team is to record Consul's. Until then: no Seq is known before a header
+        // decodes, so a read or header failure closes the stream without a reply, and an
+        // unknown method is the router's Err, answered in the rpc.md §3.1 form.
+        let closed = loop {
+            let head = match values.next().await {
+                Ok(Some(head)) => head,
+                Ok(None) => break None,
+                Err(e) => break Some(StreamClosed::Read(e)),
+            };
+            let head = match kiyome_codec::from_slice::<RequestHeader>(&head) {
+                Ok(head) => head,
+                Err(e) => break Some(StreamClosed::Header(e)),
+            };
+            let body = match values.next().await {
+                Ok(Some(body)) => body,
+                Ok(None) => break Some(StreamClosed::Read(ReadError::Truncated)),
+                Err(e) => break Some(StreamClosed::Read(e)),
+            };
+            let (error, body) = match router.call(head.service_method.clone(), body, peer).await {
+                Ok(body) => (String::new(), body),
+                // rpc.md §3.1: the error text in the header, an empty map as the body.
+                Err(error) => (error, EMPTY_MAP.to_vec()),
+            };
+            let head = ResponseHeader {
+                error,
+                seq: head.seq,
+                service_method: head.service_method,
+            };
+            let mut out = match kiyome_codec::to_vec_with(&head, options) {
+                Ok(out) => out,
+                Err(e) => break Some(StreamClosed::Encode(e)),
+            };
+            out.extend_from_slice(&body);
+            // One write per reply: header and body leave together, then flush (rpc.md §3).
+            let io = values.get_mut();
+            if let Err(e) = async {
+                io.write_all(&out).await?;
+                io.flush().await
+            }
+            .await
+            {
+                break Some(StreamClosed::Write(e));
+            }
         };
-        let Ok(Some(body)) = values.next().await else {
-            break;
-        };
-        let (error, body) = match router.call(head.service_method.clone(), body, peer).await {
-            Ok(body) => (String::new(), body),
-            // rpc.md §3.1: the error text in the header, an empty map as the body.
-            Err(error) => (error, EMPTY_MAP.to_vec()),
-        };
-        let head = ResponseHeader {
-            error,
-            seq: head.seq,
-            service_method: head.service_method,
-        };
-        let Ok(mut out) = kiyome_codec::to_vec_with(&head, cfg.header_options) else {
-            break;
-        };
-        out.extend_from_slice(&body);
-        // One write per reply: header and body leave together, then flush (rpc.md §3).
-        let io = values.get_mut();
-        if io.write_all(&out).await.is_err() || io.flush().await.is_err() {
-            break;
-        }
+        // shortcut: a stream closed for bad input ends with a FIN like a finished one, not a
+        // RST; the client sees the stream end either way, the product sees the report. Upgrade
+        // if a client must tell them apart.
+        let _ = values.get_mut().shutdown().await;
+        closed
     }
-    // shortcut: a stream closed for bad input ends with a FIN like a finished one, not a RST;
-    // the client sees the stream end either way. Upgrade if a client must tell them apart.
-    let _ = values.get_mut().shutdown().await;
 }
