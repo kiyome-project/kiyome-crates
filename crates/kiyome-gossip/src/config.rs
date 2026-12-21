@@ -1,0 +1,126 @@
+//! The settings of one memberlist pool (unsu `docs/protocol/gossip.md` §9.1). Every value is
+//! the product's; there are no defaults (ruling M4b-Q4).
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use crate::frame::Framing;
+use crate::wire::Vsn;
+
+/// The memberlist timings of one pool; the gossip.md §9.1 rows give their meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timings {
+    /// Gossip interval (§10.9).
+    pub gossip_interval: Duration,
+    /// Gossip nodes per tick (§10.9).
+    pub gossip_nodes: usize,
+    /// Probe interval (§10.2).
+    pub probe_interval: Duration,
+    /// Probe timeout, the first-stage wait of a probe (§10.3).
+    pub probe_timeout: Duration,
+    /// Indirect probe peers (§10.3 step 5).
+    pub indirect_checks: usize,
+    /// Retransmit multiplier (§11.1).
+    pub retransmit_mult: u32,
+    /// Suspicion multiplier (§10.5).
+    pub suspicion_mult: u32,
+    /// Suspicion maximum multiplier (§10.5).
+    pub suspicion_max_mult: u32,
+    /// Awareness maximum multiplier (§10.4).
+    pub awareness_max_mult: u32,
+    /// TCP stream timeout: dial, request and reply (§8.6).
+    pub tcp_timeout: Duration,
+    /// Push/pull interval (§10.10).
+    pub push_pull_interval: Duration,
+    /// Gossip-to-the-dead window (§10.2, §10.9).
+    pub gossip_to_the_dead: Duration,
+    /// Dead node reclaim time (§10.6, §10.11).
+    pub dead_node_reclaim: Duration,
+    /// Run a stream ping beside the indirect probe (§10.3 step 5).
+    pub tcp_fallback_ping: bool,
+    /// Hand-off queue depth, per queue (§8.2 step 4).
+    pub handoff_queue_depth: usize,
+}
+
+/// The local node and its pool. Build it with [`MemberlistConfig::new`], which checks it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MemberlistConfig {
+    /// Node name.
+    pub name: String,
+    /// The address peers reach this node at; the crate binds on its port (ruling M4b-Q27).
+    pub advertise: SocketAddr,
+    /// Timings.
+    pub timings: Timings,
+    /// Label, keys, compression and limits.
+    pub framing: Framing,
+    /// The six version bytes this node announces (§8.1).
+    pub vsn: Vsn,
+    /// Node meta (the delegate's tags).
+    pub meta: Vec<u8>,
+}
+
+/// A configuration [`MemberlistConfig::new`] refuses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// `meta` is over the limit (gossip.md §8.7).
+    #[error("meta has {len} bytes, at most {max} are allowed")]
+    MetaTooLong {
+        /// Its length.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// The memberlist protocol min or max is 0, or min is above max (gossip.md §10.6).
+    #[error("invalid version bytes")]
+    BadVsn,
+    /// A gossip, probe or push/pull interval of zero, which would tick without end.
+    #[error("timer intervals must be above zero")]
+    ZeroInterval,
+}
+
+impl MemberlistConfig {
+    /// # Errors
+    /// [`ConfigError::MetaTooLong`] for `meta` over `framing.limits.meta` (512, §8.7), and
+    /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
+    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval.
+    pub fn new(
+        name: String,
+        advertise: SocketAddr,
+        timings: Timings,
+        framing: Framing,
+        vsn: Vsn,
+        meta: Vec<u8>,
+    ) -> Result<Self, ConfigError> {
+        let max = framing.limits.meta;
+        if meta.len() > max {
+            return Err(ConfigError::MetaTooLong {
+                len: meta.len(),
+                max,
+            });
+        }
+        if !vsn.valid() {
+            return Err(ConfigError::BadVsn);
+        }
+        // ruling: a zero interval would make the deadline never advance; no protocol fact
+        // involved.
+        if [
+            timings.gossip_interval,
+            timings.probe_interval,
+            timings.push_pull_interval,
+        ]
+        .contains(&Duration::ZERO)
+        {
+            return Err(ConfigError::ZeroInterval);
+        }
+        Ok(Self {
+            name,
+            advertise,
+            timings,
+            framing,
+            vsn,
+            meta,
+        })
+    }
+}

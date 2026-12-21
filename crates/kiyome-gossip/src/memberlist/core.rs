@@ -1,0 +1,759 @@
+//! The sans-I/O memberlist core (unsu `docs/protocol/gossip.md` §8.2, §10.2–§10.5, §10.9,
+//! §10.10, §11.2).
+//!
+//! Inputs are datagrams ([`Core::handle_packet`]), timeouts ([`Core::handle_timeout`]) and
+//! stream ping results ([`Core::stream_ping_done`]), each with the caller's monotonic `now`.
+//! Outputs are [`Transmit`]s and the next deadline. The core reads no clock and draws all
+//! randomness from the injected [`Rng`] (ARC-2, ARC-7).
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiyome_core::Rng;
+use kiyome_core::rng::{below, shuffle};
+
+use super::Delegate;
+use crate::awareness::Awareness;
+use crate::config::{MemberlistConfig, Timings};
+use crate::frame::compound;
+use crate::members::{Effects, Member, MemberEvent, MemberState, Members, MembersConfig};
+use crate::queue::BroadcastQueue;
+use crate::wire::{self, Ack, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
+
+/// Per-message cost when packing: the 2-byte compound part length (gossip.md §11.2).
+const OVERHEAD: usize = 2;
+/// The compound header: type and count (gossip.md §11.2).
+const COMPOUND_HEADER: usize = 2;
+
+/// Work for the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transmit {
+    /// Send a datagram.
+    Packet {
+        /// Destination.
+        to: SocketAddr,
+        /// The sealed datagram.
+        bytes: Vec<u8>,
+    },
+    /// Run a stream ping (gossip.md §8.6) until `deadline`, then report it with
+    /// [`Core::stream_ping_done`].
+    StreamPing {
+        /// The probe target.
+        to: SocketAddr,
+        /// The probe's `SeqNo`.
+        probe: u32,
+        /// The probe deadline.
+        deadline: Duration,
+    },
+    /// Run a periodic push/pull with `Join` false (gossip.md §10.10).
+    PushPull {
+        /// The peer.
+        to: SocketAddr,
+    },
+}
+
+/// The probe in flight (gossip.md §10.3).
+#[derive(Debug)]
+struct Probe {
+    seq: u32,
+    target: String,
+    sent: Duration,
+    /// End of the direct stage; `None` once the indirect probe went out.
+    direct_until: Option<Duration>,
+    deadline: Duration,
+    expected_nacks: u32,
+    nacks: u32,
+    stream_ok: bool,
+}
+
+/// An `indirectPing` this node relays (gossip.md §10.3 relay side).
+#[derive(Debug)]
+struct Relay {
+    seq: u32,
+    requester_seq: u32,
+    reply_to: SocketAddr,
+    nack: bool,
+    deadline: Duration,
+}
+
+/// The memberlist state machine of one node.
+#[derive(Debug)]
+pub struct Core {
+    cfg: MemberlistConfig,
+    rng: Arc<dyn Rng>,
+    members: Members,
+    queue: BroadcastQueue,
+    awareness: Awareness,
+    /// The last `SeqNo` used.
+    seq: u32,
+    probe: Option<Probe>,
+    probe_order: Vec<String>,
+    probe_index: usize,
+    relays: Vec<Relay>,
+    /// The hand-off queues of gossip.md §8.2 step 4.
+    high: VecDeque<Msg>,
+    low: VecDeque<Msg>,
+    events: Vec<MemberEvent>,
+    out: VecDeque<Transmit>,
+    now: Duration,
+    next_probe: Duration,
+    next_gossip: Duration,
+    next_push_pull: Duration,
+}
+
+impl Core {
+    /// A core holding only the local member at incarnation 1, with its `alive` queued
+    /// (gossip.md §9.1, §10.1). The probe, gossip and push/pull timers start after a random
+    /// delay of up to one interval (§10.2, §10.9, §10.10).
+    #[must_use]
+    pub fn new(cfg: MemberlistConfig, rng: Arc<dyn Rng>, now: Duration) -> Self {
+        let t = cfg.timings;
+        let local = Member {
+            name: cfg.name.clone(),
+            addr: cfg.advertise,
+            meta: cfg.meta.clone(),
+            vsn: cfg.vsn,
+            incarnation: 1, // gossip.md §9.1 first incarnation, §10.1
+            state: MemberState::Alive,
+            state_change: now,
+        };
+        let members_cfg = MembersConfig {
+            suspicion_mult: t.suspicion_mult,
+            suspicion_max_mult: t.suspicion_max_mult,
+            probe_interval: t.probe_interval,
+            dead_node_reclaim: t.dead_node_reclaim,
+            max_meta: cfg.framing.limits.meta,
+        };
+        let (members, fx) = Members::new(local, members_cfg, rng.clone());
+        let offset = |d: Duration| now.saturating_add(random_below(rng.as_ref(), d));
+        let mut core = Self {
+            next_probe: offset(t.probe_interval),
+            next_gossip: offset(t.gossip_interval),
+            next_push_pull: offset(t.push_pull_interval),
+            queue: BroadcastQueue::new(t.retransmit_mult),
+            awareness: Awareness::new(t.awareness_max_mult),
+            cfg,
+            rng,
+            members,
+            seq: 0,
+            probe: None,
+            probe_order: Vec::new(),
+            probe_index: 0,
+            relays: Vec::new(),
+            high: VecDeque::new(),
+            low: VecDeque::new(),
+            events: Vec::new(),
+            out: VecDeque::new(),
+            now,
+        };
+        // The local join event waits for the first call that has a delegate.
+        core.apply_queued(fx);
+        core
+    }
+
+    /// The local member.
+    #[must_use]
+    pub fn local(&self) -> &Member {
+        self.members.local()
+    }
+
+    /// Every member: the local one, then the others in table order.
+    pub fn members(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter()
+    }
+
+    /// The health awareness score (gossip.md §10.4).
+    #[must_use]
+    pub fn awareness_score(&self) -> u32 {
+        self.awareness.score()
+    }
+
+    /// Handles one datagram (gossip.md §8.2). Pings, indirect pings, acks and nacks are
+    /// handled at once; alive goes to the high hand-off queue and suspect, dead and user to the
+    /// low one, which [`Core::handle_timeout`] drains. A datagram that does not open is
+    /// dropped; a part that does not decode is ignored.
+    pub fn handle_packet(&mut self, d: &dyn Delegate, from: SocketAddr, buf: &[u8], now: Duration) {
+        self.now = now;
+        self.deliver_events(d);
+        let Ok(parts) = self.cfg.framing.open_packet(buf) else {
+            return;
+        };
+        let depth = self.cfg.timings.handoff_queue_depth;
+        for part in parts {
+            // gossip.md §8.2 step 4: anything else is ignored.
+            let Ok(msg) = wire::decode(&part) else {
+                continue;
+            };
+            match msg {
+                Msg::Ping(p) => self.on_ping(d, from, &p),
+                Msg::IndirectPing(p) => self.on_indirect_ping(d, from, p, now),
+                Msg::Ack(a) => self.on_ack(d, &a, now),
+                Msg::Nack(n) => self.on_nack(&n),
+                Msg::Alive(_) => hand_off(&mut self.high, depth, msg),
+                Msg::Suspect(_) | Msg::Dead(_) | Msg::User(_) => {
+                    hand_off(&mut self.low, depth, msg);
+                }
+                Msg::Err(_) => {}
+            }
+        }
+    }
+
+    /// Runs everything due at `now`: the hand-off queues, the probe stages, relays, suspicion
+    /// timers, and the probe, gossip and push/pull ticks.
+    pub fn handle_timeout(&mut self, d: &dyn Delegate, now: Duration) {
+        self.now = now;
+        self.deliver_events(d);
+        self.drain_hand_off(d, now);
+        self.advance_probe(d, now);
+        self.expire_relays(now);
+        for fx in self.members.expire_suspicions(now) {
+            self.apply(d, fx);
+        }
+        let t = self.cfg.timings;
+        if now >= self.next_probe {
+            self.next_probe = next_tick(self.next_probe, t.probe_interval, now);
+            // ruling: a tick while a probe is still in flight (its deadline is scaled by
+            // awareness, §10.3 step 1) starts no second probe; no protocol fact involved.
+            if self.probe.is_none() {
+                self.start_probe(d, now);
+            }
+        }
+        if now >= self.next_gossip {
+            self.next_gossip = next_tick(self.next_gossip, t.gossip_interval, now);
+            self.gossip(d, now);
+        }
+        if now >= self.next_push_pull {
+            // gossip.md §10.10: the next interval is scaled by the member count now.
+            self.next_push_pull = now.saturating_add(self.push_pull_interval());
+            self.push_pull();
+        }
+    }
+
+    /// The next time [`Core::handle_timeout`] has work. Re-poll after every call: any handler
+    /// can start, shorten or cancel a timer.
+    #[must_use]
+    pub fn poll_deadline(&self) -> Option<Duration> {
+        if !self.high.is_empty() || !self.low.is_empty() || !self.events.is_empty() {
+            return Some(self.now);
+        }
+        let probe = self
+            .probe
+            .as_ref()
+            .map(|p| p.direct_until.map_or(p.deadline, |t| t.min(p.deadline)));
+        [
+            Some(self.next_probe),
+            Some(self.next_gossip),
+            Some(self.next_push_pull),
+            probe,
+            self.relays.iter().map(|r| r.deadline).min(),
+            self.members.next_suspicion_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// The next transmit, oldest first.
+    pub fn poll_transmit(&mut self) -> Option<Transmit> {
+        self.out.pop_front()
+    }
+
+    /// The result of a [`Transmit::StreamPing`]. A success saves the probe if no ack arrives
+    /// by its deadline (gossip.md §10.3 step 6); results for another probe are ignored.
+    pub fn stream_ping_done(&mut self, probe: u32, ok: bool, now: Duration) {
+        self.now = now;
+        if let Some(p) = self.probe.as_mut().filter(|p| p.seq == probe) {
+            p.stream_ok |= ok;
+        }
+    }
+
+    fn deliver_events(&mut self, d: &dyn Delegate) {
+        for ev in std::mem::take(&mut self.events) {
+            d.notify_event(&ev);
+        }
+    }
+
+    /// Queues the broadcast and applies the awareness change; events wait.
+    fn apply_queued(&mut self, fx: Effects) {
+        if let Some((name, msg)) = fx.broadcast {
+            self.queue.push(Some(name), msg);
+        }
+        self.awareness.apply(fx.awareness);
+        self.events.extend(fx.events);
+    }
+
+    fn apply(&mut self, d: &dyn Delegate, mut fx: Effects) {
+        if let Some((existing, other)) = fx.conflict.take() {
+            d.notify_conflict(&existing, &other);
+        }
+        self.apply_queued(fx);
+        self.deliver_events(d);
+    }
+
+    /// gossip.md §8.2 step 4: the high queue first, newest first within a queue.
+    fn drain_hand_off(&mut self, d: &dyn Delegate, now: Duration) {
+        while let Some(msg) = self.high.pop_back().or_else(|| self.low.pop_back()) {
+            let fx = match msg {
+                Msg::Alive(m) => self.members.on_alive(&m, now, false),
+                Msg::Suspect(m) => self.members.on_suspect(&m, now),
+                Msg::Dead(m) => self.members.on_dead(&m, now),
+                Msg::User(m) => {
+                    d.notify_msg(&m);
+                    continue;
+                }
+                _ => continue,
+            };
+            self.apply(d, fx);
+        }
+    }
+
+    /// gossip.md §10.3 "Handling a ping".
+    fn on_ping(&mut self, d: &dyn Delegate, from: SocketAddr, p: &Ping) {
+        if !p.node.is_empty() && p.node != self.cfg.name {
+            return;
+        }
+        let ack = Msg::Ack(Ack {
+            seq_no: p.seq_no,
+            payload: d.ack_payload(),
+        });
+        let to = reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from);
+        self.send(d, to, &encode(&ack));
+    }
+
+    /// gossip.md §10.3 relay side: ping the target with a fresh `SeqNo`.
+    fn on_indirect_ping(
+        &mut self,
+        d: &dyn Delegate,
+        from: SocketAddr,
+        p: IndirectPing,
+        now: Duration,
+    ) {
+        // ruling: a Target that is not 4 or 16 bytes cannot be pinged and is dropped; no
+        // protocol fact involved.
+        let Some(ip) = ip_from(&p.target) else {
+            return;
+        };
+        // ruling: M4b-Q27 — Port 0, or a local protocol below 2, is the own (advertised) port.
+        let [_, _, local_cur, ..] = self.cfg.vsn.0;
+        let port = if p.port == 0 || local_cur < 2 {
+            self.cfg.advertise.port()
+        } else {
+            p.port
+        };
+        let seq = self.next_seq();
+        let ping = self.ping(seq, p.node);
+        self.send(d, SocketAddr::new(ip, port), &encode(&ping));
+        self.relays.push(Relay {
+            seq,
+            requester_seq: p.seq_no,
+            reply_to: reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from),
+            nack: p.nack,
+            deadline: now.saturating_add(self.cfg.timings.probe_timeout),
+        });
+    }
+
+    fn on_ack(&mut self, d: &dyn Delegate, a: &Ack, now: Duration) {
+        if let Some(i) = self.relays.iter().position(|r| r.seq == a.seq_no) {
+            let r = self.relays.remove(i);
+            let ack = Msg::Ack(Ack {
+                seq_no: r.requester_seq,
+                payload: Vec::new(),
+            });
+            self.send(d, r.reply_to, &encode(&ack));
+            return;
+        }
+        let Some(p) = self.probe.take_if(|p| p.seq == a.seq_no) else {
+            return;
+        };
+        self.awareness.apply(-1); // gossip.md §10.4: completed by an ack
+        if !a.payload.is_empty()
+            && let Some(m) = self.members.get(&p.target)
+        {
+            d.notify_ping_complete(m, now.saturating_sub(p.sent), &a.payload);
+        }
+    }
+
+    fn on_nack(&mut self, n: &Nack) {
+        if let Some(p) = self.probe.as_mut().filter(|p| p.seq == n.seq_no) {
+            p.nacks = p.nacks.saturating_add(1);
+        }
+    }
+
+    fn next_seq(&mut self) -> u32 {
+        // ruling: M4b-Q12 — wraps as Go's uint32; the first value is 1 (gossip.md §10.3).
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn ping(&self, seq_no: u32, node: String) -> Msg {
+        Msg::Ping(Ping {
+            seq_no,
+            node,
+            source_addr: Some(ip_bytes(self.cfg.advertise)),
+            source_port: Some(self.cfg.advertise.port()),
+            source_node: Some(self.cfg.name.clone()),
+        })
+    }
+
+    /// The next member of the round-robin pass (gossip.md §10.2). At the end of a pass the
+    /// list is rebuilt: stale dead and left members are reaped and the rest reshuffled.
+    fn next_target(&mut self, now: Duration) -> Option<Member> {
+        let mut rebuilt = false;
+        loop {
+            let Some(name) = self.probe_order.get(self.probe_index).cloned() else {
+                if rebuilt {
+                    return None;
+                }
+                rebuilt = true;
+                self.members.reap(now, self.cfg.timings.gossip_to_the_dead);
+                let local = &self.cfg.name;
+                self.probe_order = self
+                    .members
+                    .iter()
+                    .filter(|m| &m.name != local)
+                    .map(|m| m.name.clone())
+                    .collect();
+                shuffle(self.rng.as_ref(), &mut self.probe_order);
+                self.probe_index = 0;
+                continue;
+            };
+            self.probe_index = self.probe_index.saturating_add(1);
+            if let Some(m) = self.members.get(&name)
+                && name != self.cfg.name
+                && matches!(m.state, MemberState::Alive | MemberState::Suspect)
+            {
+                return Some(m.clone());
+            }
+        }
+    }
+
+    /// gossip.md §10.3 steps 1 and 2.
+    fn start_probe(&mut self, d: &dyn Delegate, now: Duration) {
+        let Some(target) = self.next_target(now) else {
+            return;
+        };
+        let seq = self.next_seq();
+        let ping = encode(&self.ping(seq, target.name.clone()));
+        if target.state == MemberState::Alive {
+            self.send(d, target.addr, &ping);
+        } else {
+            // gossip.md §10.3 step 2, §11.2: ping plus suspect, without extras.
+            let suspect = encode(&Msg::Suspect(Suspect {
+                incarnation: target.incarnation,
+                node: target.name.clone(),
+                from: self.cfg.name.clone(),
+            }));
+            for c in compound(&[ping, suspect]) {
+                self.push_packet(target.addr, &c);
+            }
+        }
+        let t = self.cfg.timings;
+        self.probe = Some(Probe {
+            seq,
+            target: target.name,
+            sent: now,
+            direct_until: Some(now.saturating_add(t.probe_timeout)),
+            deadline: now.saturating_add(self.awareness.scale(t.probe_interval)),
+            expected_nacks: 0,
+            nacks: 0,
+            stream_ok: false,
+        });
+    }
+
+    fn advance_probe(&mut self, d: &dyn Delegate, now: Duration) {
+        if self
+            .probe
+            .as_ref()
+            .and_then(|p| p.direct_until)
+            .is_some_and(|t| now >= t)
+        {
+            self.indirect_probe(d);
+        }
+        if let Some(p) = self.probe.take_if(|p| now >= p.deadline) {
+            self.finish_probe(d, p, now);
+        }
+    }
+
+    /// gossip.md §10.3 step 5.
+    fn indirect_probe(&mut self, d: &dyn Delegate) {
+        let Some(p) = self.probe.as_mut() else {
+            return;
+        };
+        p.direct_until = None;
+        let (seq, deadline) = (p.seq, p.deadline);
+        let Some(target) = self.members.get(&p.target).cloned() else {
+            return;
+        };
+        let mut peers: Vec<Member> = self
+            .members
+            .iter()
+            .filter(|m| {
+                m.name != self.cfg.name && m.name != target.name && m.state == MemberState::Alive
+            })
+            .cloned()
+            .collect();
+        shuffle(self.rng.as_ref(), &mut peers);
+        peers.truncate(self.cfg.timings.indirect_checks);
+        let mut expected = 0u32;
+        for peer in &peers {
+            let [_, peer_max, ..] = peer.vsn.0;
+            let nack = peer_max >= 4; // gossip.md §10.3 step 5
+            expected = expected.saturating_add(u32::from(nack));
+            let msg = Msg::IndirectPing(IndirectPing {
+                seq_no: seq,
+                target: ip_bytes(target.addr),
+                port: target.addr.port(),
+                node: target.name.clone(),
+                nack,
+                source_addr: Some(ip_bytes(self.cfg.advertise)),
+                source_port: Some(self.cfg.advertise.port()),
+                source_node: Some(self.cfg.name.clone()),
+            });
+            self.send(d, peer.addr, &encode(&msg));
+        }
+        if let Some(p) = self.probe.as_mut() {
+            p.expected_nacks = expected;
+        }
+        let [_, target_max, ..] = target.vsn.0;
+        if self.cfg.timings.tcp_fallback_ping && target_max >= 3 {
+            self.out.push_back(Transmit::StreamPing {
+                to: target.addr,
+                probe: seq,
+                deadline,
+            });
+        }
+    }
+
+    /// gossip.md §10.3 steps 6 and 7, §10.4.
+    fn finish_probe(&mut self, d: &dyn Delegate, p: Probe, now: Duration) {
+        if p.stream_ok {
+            self.awareness.apply(-1);
+            return;
+        }
+        let missing = if p.expected_nacks == 0 {
+            1
+        } else {
+            p.expected_nacks.saturating_sub(p.nacks)
+        };
+        self.awareness
+            .apply(i32::try_from(missing).unwrap_or(i32::MAX));
+        let Some(m) = self.members.get(&p.target) else {
+            return;
+        };
+        let suspect = Suspect {
+            incarnation: m.incarnation,
+            node: p.target,
+            from: self.cfg.name.clone(),
+        };
+        let fx = self.members.on_suspect(&suspect, now);
+        self.apply(d, fx);
+    }
+
+    /// A relay whose target did not answer within the probe timeout sends `nackResp` when
+    /// asked to (gossip.md §10.3 relay side). It goes alone (§11.2 lists no extras for it).
+    fn expire_relays(&mut self, now: Duration) {
+        let (due, keep) = std::mem::take(&mut self.relays)
+            .into_iter()
+            .partition::<Vec<_>, _>(|r| r.deadline <= now);
+        self.relays = keep;
+        for r in due.into_iter().filter(|r| r.nack) {
+            let nack = encode(&Msg::Nack(Nack {
+                seq_no: r.requester_seq,
+            }));
+            self.push_packet(r.reply_to, &nack);
+        }
+    }
+
+    /// gossip.md §10.9.
+    fn gossip(&mut self, d: &dyn Delegate, now: Duration) {
+        let limit = self
+            .cfg
+            .framing
+            .limits
+            .udp_budget
+            .saturating_sub(COMPOUND_HEADER.saturating_add(self.cfg.framing.packet_overhead()));
+        for to in self.gossip_targets(now) {
+            let msgs = self.extras(d, limit);
+            match msgs.as_slice() {
+                [] => return,
+                [one] => self.push_packet(to, &one.clone()),
+                _ => {
+                    for c in compound(&msgs) {
+                        self.push_packet(to, &c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Up to `gossip_nodes` members that are not local and are alive, suspect, or dead within
+    /// the gossip-to-the-dead window (gossip.md §10.9).
+    fn gossip_targets(&self, now: Duration) -> Vec<SocketAddr> {
+        let Timings {
+            gossip_nodes: k,
+            gossip_to_the_dead,
+            ..
+        } = self.cfg.timings;
+        let qualifies = |m: &Member| {
+            m.name != self.cfg.name
+                && match m.state {
+                    MemberState::Alive | MemberState::Suspect => true,
+                    MemberState::Dead => now.saturating_sub(m.state_change) < gossip_to_the_dead,
+                    MemberState::Left => false,
+                }
+        };
+        let mut all: Vec<&Member> = self.members.iter().collect();
+        let mut out: Vec<&Member> = Vec::new();
+        if all.len() < k.saturating_mul(3) {
+            shuffle(self.rng.as_ref(), &mut all);
+            out.extend(all.into_iter().filter(|m| qualifies(m)).take(k));
+        } else {
+            let n = u64::try_from(all.len()).unwrap_or(u64::MAX);
+            for _ in 0..all.len().saturating_mul(3) {
+                if out.len() >= k {
+                    break;
+                }
+                let Some(m) = below(self.rng.as_ref(), n)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| all.get(i).copied())
+                else {
+                    break;
+                };
+                if qualifies(m) && !out.iter().any(|o| o.name == m.name) {
+                    out.push(m);
+                }
+            }
+        }
+        out.into_iter().map(|m| m.addr).collect()
+    }
+
+    /// gossip.md §10.10: one random alive member that is not local.
+    fn push_pull(&mut self) {
+        let local = &self.cfg.name;
+        let peers: Vec<SocketAddr> = self
+            .members
+            .iter()
+            .filter(|m| &m.name != local && m.state == MemberState::Alive)
+            .map(|m| m.addr)
+            .collect();
+        let n = u64::try_from(peers.len()).unwrap_or(u64::MAX);
+        if let Some(&to) = below(self.rng.as_ref(), n)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| peers.get(i))
+        {
+            self.out.push_back(Transmit::PushPull { to });
+        }
+    }
+
+    /// gossip.md §10.10: the interval, times `ceil(log2 n - log2 32) + 1` above 32 members.
+    fn push_pull_interval(&self) -> Duration {
+        let n = u128::try_from(self.members.len()).unwrap_or(u128::MAX);
+        // ceil(log2(n / 32)) is the smallest m with 32 x 2^m >= n.
+        let mut mult = 1u32;
+        while 32u128.checked_shl(mult - 1).is_some_and(|v| v < n) {
+            mult = mult.saturating_add(1);
+        }
+        self.cfg.timings.push_pull_interval.saturating_mul(mult)
+    }
+
+    /// The messages to send with `limit` bytes free: memberlist's queue first, then, when more
+    /// than 3 bytes remain, the delegate's at `overhead + 1`, each as `[8][message]` (gossip.md
+    /// §11.2).
+    fn extras(&mut self, d: &dyn Delegate, limit: usize) -> Vec<Vec<u8>> {
+        let mut out = self.queue.pick(OVERHEAD, limit, self.members.len());
+        let used = out.iter().fold(0usize, |u, m| {
+            u.saturating_add(m.len()).saturating_add(OVERHEAD)
+        });
+        let mut free = limit.saturating_sub(used);
+        if free > 3 {
+            for m in d.broadcasts(OVERHEAD + 1, free) {
+                let cost = m.len().saturating_add(OVERHEAD + 1);
+                // ruling: a delegate message that does not fit the bytes left is dropped, so a
+                // datagram never exceeds the budget; no protocol fact involved.
+                if cost > free {
+                    continue;
+                }
+                free -= cost;
+                out.push([&[USER][..], &m].concat());
+            }
+        }
+        out
+    }
+
+    /// Sends a single message with piggybacked extras (gossip.md §11.2).
+    fn send(&mut self, d: &dyn Delegate, to: SocketAddr, msg: &[u8]) {
+        // gossip.md §11.2: budget - message length - 2 - label [- encryption];
+        // ruling: also the message's own 2-byte part length, which the formula leaves out, so
+        // the datagram stays within the budget; no protocol fact involved.
+        let limit = self.cfg.framing.limits.udp_budget.saturating_sub(
+            msg.len()
+                .saturating_add(COMPOUND_HEADER + OVERHEAD)
+                .saturating_add(self.cfg.framing.packet_overhead()),
+        );
+        let extras = self.extras(d, limit);
+        if extras.is_empty() {
+            self.push_packet(to, msg);
+            return;
+        }
+        let parts: Vec<Vec<u8>> = std::iter::once(msg.to_vec()).chain(extras).collect();
+        for c in compound(&parts) {
+            self.push_packet(to, &c);
+        }
+    }
+
+    fn push_packet(&mut self, to: SocketAddr, msg: &[u8]) {
+        // A seal failure (encryption) drops the datagram, as a lost packet would be.
+        if let Ok(bytes) = self.cfg.framing.seal_packet(msg) {
+            self.out.push_back(Transmit::Packet { to, bytes });
+        }
+    }
+}
+
+/// Appends to a hand-off queue; a full queue drops the new arrival (gossip.md §8.2 step 4).
+fn hand_off(q: &mut VecDeque<Msg>, depth: usize, msg: Msg) {
+    if q.len() < depth {
+        q.push_back(msg);
+    }
+}
+
+/// The tick after `prev`; missed ticks are skipped rather than run in a burst.
+fn next_tick(prev: Duration, interval: Duration, now: Duration) -> Duration {
+    let next = prev.saturating_add(interval);
+    if next > now {
+        next
+    } else {
+        now.saturating_add(interval)
+    }
+}
+
+/// A uniform delay in `[0, d)`, zero for a zero `d`.
+fn random_below(rng: &dyn Rng, d: Duration) -> Duration {
+    let nanos = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    Duration::from_nanos(below(rng, nanos).unwrap_or(0))
+}
+
+/// `SourceAddr:SourcePort` when both are present (gossip.md §8.3, §10.3).
+// ruling: a SourceAddr that is not 4 or 16 bytes, or SourcePort 0 (which Go's omitempty
+// never sends), falls back to the datagram source; no protocol fact involved.
+fn reply_addr(addr: Option<&[u8]>, port: Option<u16>) -> Option<SocketAddr> {
+    let ip = ip_from(addr?)?;
+    let port = port.filter(|p| *p != 0)?;
+    Some(SocketAddr::new(ip, port))
+}
+
+fn ip_from(b: &[u8]) -> Option<IpAddr> {
+    if let Ok(v4) = <[u8; 4]>::try_from(b) {
+        Some(IpAddr::from(v4))
+    } else {
+        <[u8; 16]>::try_from(b).ok().map(IpAddr::from)
+    }
+}
+
+fn ip_bytes(a: SocketAddr) -> Vec<u8> {
+    match a.ip() {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}

@@ -1,0 +1,65 @@
+//! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3).
+
+mod core;
+
+use std::time::Duration;
+
+pub use self::core::{Core, Transmit};
+pub use crate::config::{ConfigError, MemberlistConfig, Timings};
+use crate::members::{Member, MemberEvent};
+
+/// What the layer above memberlist (Serf, M4b-2) plugs in. Synchronous, called under the
+/// core's lock; every method has a do-nothing default.
+pub trait Delegate: Send + Sync {
+    /// A `user` message arrived (gossip.md §8.1 type 8): the bytes after the type byte.
+    fn notify_msg(&self, msg: &[u8]) {
+        let _ = msg;
+    }
+
+    /// Messages to piggyback, each costing `overhead` bytes on top of its length, within
+    /// `limit` bytes in total (gossip.md §11.2). The core wraps each as `[8][message]`.
+    fn broadcasts(&self, overhead: usize, limit: usize) -> Vec<Vec<u8>> {
+        let _ = (overhead, limit);
+        Vec::new()
+    }
+
+    /// State for a push/pull (gossip.md §10.10).
+    fn local_state(&self, join: bool) -> Vec<u8> {
+        let _ = join;
+        Vec::new()
+    }
+
+    /// A peer's push/pull state (gossip.md §10.10).
+    fn merge_remote_state(&self, state: &[u8], join: bool) {
+        let _ = (state, join);
+    }
+
+    /// The payload of an ack to a UDP ping (gossip.md §10.3; for Serf, the coordinate).
+    fn ack_payload(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// A probe completed with an ack that carried a payload (gossip.md §10.3 step 3).
+    fn notify_ping_complete(&self, node: &Member, rtt: Duration, payload: &[u8]) {
+        let _ = (node, rtt, payload);
+    }
+
+    /// May reject the members of a join (gossip.md §10.10 merge step 2).
+    ///
+    /// # Errors
+    /// The reason, which fails the exchange.
+    fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
+        let _ = peers;
+        Ok(())
+    }
+
+    /// An `alive` claimed a known name from another address (gossip.md §10.11).
+    fn notify_conflict(&self, existing: &Member, other: &Member) {
+        let _ = (existing, other);
+    }
+
+    /// A member joined, left or changed its meta (gossip.md §10.6).
+    fn notify_event(&self, ev: &MemberEvent) {
+        let _ = ev;
+    }
+}
