@@ -15,13 +15,11 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use kiyome_core::{Clock, Env, SystemClock};
-use kiyome_gossip::Limits;
-use kiyome_gossip::frame::Framing;
-use kiyome_gossip::memberlist::{
-    Core, Delegate, Memberlist, MemberlistConfig, Timings, Transmit, Transport,
-};
-use kiyome_gossip::members::{Member, MemberEvent, MemberState};
-use kiyome_gossip::wire::{self, Ack, Alive, Msg, Vsn};
+use kiyome_gossip::internals::frame::Framing;
+use kiyome_gossip::internals::members::{Member, MemberEvent, MemberState};
+use kiyome_gossip::internals::wire::{self, Ack, Alive, Msg, Vsn};
+use kiyome_gossip::internals::{Core, Transmit};
+use kiyome_gossip::{Delegate, Memberlist, MemberlistConfig, Timings, Transport};
 use kiyome_testkit::{FakeClock, SeededRng, SeqIdGen};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -58,14 +56,7 @@ pub fn test_lan() -> Timings {
 /// No label, no keys, compression on (gossip.md §9.1 Compression, lib).
 #[must_use]
 pub fn plain() -> Framing {
-    Framing {
-        label: None,
-        keyring: None,
-        verify_incoming: true,
-        verify_outgoing: true,
-        compression: true,
-        limits: Limits::default(),
-    }
+    Framing::new()
 }
 
 #[must_use]
@@ -816,11 +807,7 @@ impl Cluster<'_> {
     }
 
     /// Joins member `i` to `addrs`.
-    pub fn join(
-        &mut self,
-        i: usize,
-        addrs: &[&str],
-    ) -> Result<usize, kiyome_gossip::memberlist::JoinError> {
+    pub fn join(&mut self, i: usize, addrs: &[&str]) -> Result<usize, kiyome_gossip::JoinError> {
         let addrs: Vec<String> = addrs.iter().map(|a| (*a).to_owned()).collect();
         self.call(i, move |ml| async move { ml.join(&addrs).await })
     }

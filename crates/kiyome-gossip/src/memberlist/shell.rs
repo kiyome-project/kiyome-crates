@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kiyome_core::{Clock, Env};
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::Framing;
-use crate::keyring::{Keyring, KeyringError, SecretKey};
+use crate::keyring::KeyringHandle;
 use crate::members::{Member, MemberState, MembersError, ip_from};
 use crate::queue::BroadcastId;
 use crate::transport::Transport;
@@ -63,8 +63,16 @@ pub enum StartError {
 pub enum JoinError {
     /// No exchange succeeded: each address with its error text (`remote error: …` for an
     /// `err` reply, gossip.md §8.6).
-    #[error("no join address succeeded: {0:?}")]
+    #[error("no join address succeeded: {}", list(.0))]
     NoneSucceeded(Vec<(String, String)>),
+}
+
+/// `<addr>: <error>; <addr>: <error>`.
+fn list(errs: &[(String, String)]) -> String {
+    errs.iter()
+        .map(|(a, e)| format!("{a}: {e}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Why [`Memberlist::leave`] returned before its broadcast went out.
@@ -99,48 +107,6 @@ enum Waited {
     Done,
     Timeout,
     Stopped,
-}
-
-/// The live keyring of a running pool: changes apply to the next datagram and stream
-/// (gossip.md §8.5, ruling M4b-Q16).
-#[derive(Debug, Clone)]
-pub struct KeyringHandle(Arc<RwLock<Keyring>>);
-
-impl KeyringHandle {
-    fn write(&self) -> RwLockWriteGuard<'_, Keyring> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Adds a key; it becomes primary only when the keyring was empty (gossip.md §8.5).
-    pub fn install(&self, key: SecretKey) {
-        self.write().add(key);
-    }
-
-    /// Makes a present key primary (gossip.md §8.5).
-    ///
-    /// # Errors
-    /// [`KeyringError::NotFound`].
-    pub fn use_key(&self, key: &SecretKey) -> Result<(), KeyringError> {
-        self.write().use_key(key)
-    }
-
-    /// Removes a key that is not primary (gossip.md §8.5).
-    ///
-    /// # Errors
-    /// [`KeyringError::RemovePrimary`].
-    pub fn remove(&self, key: &SecretKey) -> Result<(), KeyringError> {
-        self.write().remove(key)
-    }
-
-    /// The keys, primary first.
-    #[must_use]
-    pub fn list(&self) -> Vec<SecretKey> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .to_vec()
-    }
 }
 
 /// A running memberlist pool member over transport `T`.
@@ -234,7 +200,11 @@ impl<T: Transport> Memberlist<T> {
         let mut cfg = cfg;
         // An empty keyring keeps encryption off (gossip.md §8.2 step 2) and lets keys be
         // installed later.
-        let keyring = cfg.framing.keyring.get_or_insert_with(Arc::default).clone();
+        let keyring = cfg
+            .framing
+            .keyring
+            .get_or_insert_with(KeyringHandle::default)
+            .clone();
         let framing = cfg.framing.clone();
         let (max_streams, max_decodes, max_push_pulls) = (
             framing.limits.max_inbound_streams,
@@ -270,7 +240,7 @@ impl<T: Transport> Memberlist<T> {
         s.spawn(Arc::clone(&s).accept_loop(listener));
         Ok(Self {
             s,
-            keyring: KeyringHandle(keyring),
+            keyring,
             _stop: stop.drop_guard(),
         })
     }

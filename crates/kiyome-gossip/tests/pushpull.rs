@@ -12,18 +12,20 @@
 mod support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use kiyome_gossip::Limits;
-use kiyome_gossip::frame::{Framing, StreamError};
-use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{
+use kiyome_gossip::internals::frame::{Framing, StreamError};
+use kiyome_gossip::internals::members::{Member, MemberState};
+use kiyome_gossip::internals::wire::{
+    self, Ack, Msg, Ping, PushNodeState, UserMsgHeader, Vsn, encode,
+};
+use kiyome_gossip::internals::{
     Core, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest, decode_push_pull,
     decode_push_pull_reply, decode_stream_request, encode_push_pull, parse_join_addr,
     stream_reply_for_error, verify_push_pull,
 };
-use kiyome_gossip::members::{Member, MemberState};
-use kiyome_gossip::wire::{self, Ack, Msg, Ping, PushNodeState, UserMsgHeader, Vsn, encode};
+use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use kiyome_testkit::SeededRng;
 use support::{PORT, Recorder, S, VSN, addr, config, ip_bytes, plain};
 
@@ -514,9 +516,7 @@ fn stream_ping(seq_no: u32, node: &str) -> Vec<u8> {
 }
 
 fn compressing() -> Framing {
-    let mut f = plain();
-    f.compression = true;
-    f
+    plain().with_compression(true)
 }
 
 // req: WIRE-002
@@ -577,9 +577,7 @@ fn key() -> SecretKey {
 }
 
 fn keyed() -> Framing {
-    let mut f = plain();
-    f.keyring = Some(Arc::new(RwLock::new(Keyring::new(vec![], key()))));
-    f
+    plain().with_keyring(KeyringHandle::new(Keyring::new(vec![], key())))
 }
 
 // req: WIRE-006

@@ -9,7 +9,7 @@
 )] // test-only crate
 
 use kiyome_codec::Options;
-use kiyome_gossip::wire::{
+use kiyome_gossip::internals::wire::{
     self, Ack, Msg, Ping, PushNodeState, PushPullHeader, Vsn, WireError, decode, encode,
 };
 use proptest::prelude::*;

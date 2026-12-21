@@ -10,7 +10,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use kiyome_gossip::queue::{BroadcastQueue, retransmit_limit};
+use kiyome_gossip::internals::queue::{BroadcastQueue, retransmit_limit};
 use proptest::prelude::*;
 
 // req: WIRE-002

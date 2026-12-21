@@ -5,16 +5,14 @@ use std::time::Duration;
 const MIB: usize = 1024 * 1024;
 
 /// Size and count limits. `Default` holds the memberlist library limits of `gossip.md` §8.7
-/// and the rulings of the M4b plan.
+/// and the rulings of the M4b plan. The label (1–255 bytes) and compound part (at most 255)
+/// limits of §8.7 are not fields: [`crate::Label`] and the u8 part count enforce them (ruling
+/// M4b-Q85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
     /// Node meta (`Meta`, the Serf tags), bytes.
     pub meta: usize,
-    /// Label, bytes.
-    pub label: usize,
-    /// Parts of one compound message.
-    pub compound_parts: usize,
     /// Push/pull state and encrypted stream body, bytes.
     pub push_pull_state: usize,
     /// Node entries of one push/pull.
@@ -54,8 +52,6 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             meta: 512,                     // gossip.md §8.7
-            label: 255,                    // gossip.md §8.7
-            compound_parts: 255,           // gossip.md §8.7
             push_pull_state: 20 * MIB,     // gossip.md §8.7
             push_pull_nodes: 1_048_576,    // gossip.md §8.7
             stream_user_msg: 20 * MIB,     // gossip.md §8.7
@@ -97,7 +93,7 @@ mod tests {
     fn defaults_are_the_library_limits_and_rulings() {
         let l = Limits::default();
         // gossip.md §8.7
-        assert_eq!((l.meta, l.label, l.compound_parts), (512, 255, 255));
+        assert_eq!(l.meta, 512);
         assert_eq!((l.push_pull_state, l.push_pull_nodes), (20 << 20, 1 << 20));
         assert_eq!(
             (l.stream_user_msg, l.stream_decompressed),

@@ -122,7 +122,7 @@ impl MemberlistConfig {
         Ok(cfg)
     }
 
-    /// Checks the config; the fields are public, so [`crate::memberlist::Core::new`] checks
+    /// Checks the config; the fields are public, so [`crate::Memberlist::start`] checks
     /// again.
     ///
     /// # Errors

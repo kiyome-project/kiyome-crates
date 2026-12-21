@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use aws_lc_rs::aead::{AES_128_GCM, AES_192_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::Engine;
@@ -143,6 +144,56 @@ pub const fn overhead(version: u8) -> usize {
     match version {
         0 => 1 + NONCE + BLOCK + TAG,
         _ => 1 + NONCE + TAG,
+    }
+}
+
+/// A shared, live keyring: changes apply to the next datagram and stream (gossip.md §8.5,
+/// ruling M4b-Q16). [`crate::Memberlist::keyring`] returns the one a running pool uses.
+#[derive(Debug, Clone, Default)]
+pub struct KeyringHandle(Arc<RwLock<Keyring>>);
+
+impl KeyringHandle {
+    /// A handle on `ring`.
+    #[must_use]
+    pub fn new(ring: Keyring) -> Self {
+        Self(Arc::new(RwLock::new(ring)))
+    }
+
+    /// A poisoned lock still holds a whole keyring, since its writers only add, move or remove
+    /// keys.
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, Keyring> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Keyring> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a key; it becomes primary only when the keyring was empty (gossip.md §8.5).
+    pub fn install(&self, key: SecretKey) {
+        self.write().add(key);
+    }
+
+    /// Makes a present key primary (gossip.md §8.5).
+    ///
+    /// # Errors
+    /// [`KeyringError::NotFound`].
+    pub fn use_key(&self, key: &SecretKey) -> Result<(), KeyringError> {
+        self.write().use_key(key)
+    }
+
+    /// Removes a key that is not primary (gossip.md §8.5).
+    ///
+    /// # Errors
+    /// [`KeyringError::RemovePrimary`].
+    pub fn remove(&self, key: &SecretKey) -> Result<(), KeyringError> {
+        self.write().remove(key)
+    }
+
+    /// The keys, primary first.
+    #[must_use]
+    pub fn list(&self) -> Vec<SecretKey> {
+        self.read().keys().to_vec()
     }
 }
 

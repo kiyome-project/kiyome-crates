@@ -13,9 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiyome_core::Clock;
-use kiyome_gossip::members::{Effects, Member, MemberEvent, Members, MembersConfig, MembersError};
-use kiyome_gossip::queue::BroadcastQueue;
-use kiyome_gossip::wire::{Alive, Dead, MemberState, Msg, Suspect, Vsn, encode};
+use kiyome_gossip::internals::members::{
+    Effects, Member, MemberEvent, Members, MembersConfig, MembersError,
+};
+use kiyome_gossip::internals::queue::BroadcastQueue;
+use kiyome_gossip::internals::wire::{Alive, Dead, MemberState, Msg, Suspect, Vsn, encode};
 use kiyome_testkit::{FakeClock, SeededRng};
 use proptest::prelude::*;
 

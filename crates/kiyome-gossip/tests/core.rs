@@ -12,19 +12,20 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kiyome_core::Rng;
 use kiyome_gossip::Limits;
-use kiyome_gossip::frame::compound;
-use kiyome_gossip::frame::{Framing, Label};
-use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, PushPull, Transmit};
-use kiyome_gossip::members::MemberState;
-use kiyome_gossip::wire::{
+use kiyome_gossip::internals::frame::compound;
+use kiyome_gossip::internals::frame::{Framing, Label};
+use kiyome_gossip::internals::members::MemberState;
+use kiyome_gossip::internals::wire::{
     Ack, Dead, IndirectPing, Msg, Ping, PushNodeState, Suspect, Vsn, encode,
 };
+use kiyome_gossip::internals::{Core, PushPull, Transmit};
+use kiyome_gossip::{ConfigError, MemberlistConfig};
+use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use kiyome_testkit::SeededRng;
 use support::{MS, Pool, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
 
@@ -377,7 +378,7 @@ fn relay_acks_with_requester_seq_and_nacks_after_its_probe_timeout() {
             ),
             (
                 start + 500 * MS, // §9.1 probe timeout, LAN
-                Msg::Nack(kiyome_gossip::wire::Nack { seq_no: 78 })
+                Msg::Nack(kiyome_gossip::internals::wire::Nack { seq_no: 78 })
             ),
         ]
     );
@@ -667,13 +668,12 @@ fn dead_member_gets_gossip_only_within_the_window() {
     assert!(last < died + 30 * S && last >= died + 29 * S, "{last:?}");
 }
 
-fn secure() -> kiyome_gossip::frame::Framing {
+fn secure() -> kiyome_gossip::internals::frame::Framing {
     let key = SecretKey::try_from(vec![7u8; 16]).unwrap();
-    let mut f = plain();
-    f.label = Some(Label::new(b"lbl".to_vec()).unwrap());
-    f.keyring = Some(Arc::new(RwLock::new(Keyring::new(vec![], key))));
-    f.compression = false;
-    f
+    plain()
+        .with_label(Label::new(b"lbl".to_vec()).unwrap())
+        .with_keyring(KeyringHandle::new(Keyring::new(vec![], key)))
+        .with_compression(false)
 }
 
 // req: WIRE-002
@@ -956,7 +956,7 @@ fn replies_per_datagram_are_capped() {
     assert_eq!(f.open_packet(&bytes).unwrap().len(), 13);
     assert_eq!(
         bytes[0],
-        kiyome_gossip::wire::COMPRESS,
+        kiyome_gossip::internals::wire::COMPRESS,
         "a compress over compounds"
     );
     let mut p = Pool::with(1, 26, &f, |_| {});
@@ -1100,7 +1100,7 @@ fn relay_target_rules() {
 #[test]
 fn bad_leaf_does_not_drop_its_siblings() {
     // ruling M4b-Q44: a part that frames but does not decode is ignored alone.
-    let bad = vec![kiyome_gossip::wire::PING, 0xc1]; // 0xc1 is never valid msgpack
+    let bad = vec![kiyome_gossip::internals::wire::PING, 0xc1]; // 0xc1 is never valid msgpack
     let c = compound(&[bad, encode(&ping_to("n0", 4))]).remove(0);
     let mut p = Pool::new(1, 30);
     p.deliver(0, addr(9), &plain().seal_packet(&c).unwrap());
@@ -1140,10 +1140,7 @@ fn a_datagram_over_the_budget_is_not_sent() {
     // ruling M4b-Q62: a sealed datagram over the 1400-byte budget (§8.7, §11.2) is dropped. A
     // target whose alive just fits, pinged by a node with a long name, gets pings (Node plus
     // SourceNode) too large; without compression nothing shrinks them.
-    let f = kiyome_gossip::frame::Framing {
-        compression: false,
-        ..plain()
-    };
+    let f = plain().with_compression(false);
     let target = (1..1400)
         .map(|n| "t".repeat(n))
         .take_while(|n| encode(&alive_msg(n, addr(5), VSN, b"")).len() <= 1396)
@@ -1242,7 +1239,7 @@ fn config_refuses_limits_that_stop_the_node() {
     // A zero reply cap, hand-off queue, nesting or TCP timeout would refuse every ping, every
     // gossip message, every datagram or every stream; a receive buffer below the send budget
     // would drop the node's own largest datagrams.
-    let check = |f: Framing, t: kiyome_gossip::memberlist::Timings| {
+    let check = |f: Framing, t: kiyome_gossip::Timings| {
         MemberlistConfig::new("a".into(), addr(1), t, f, VSN, Vec::new()).map(|_| ())
     };
     let limit = |set: fn(&mut Limits)| {
@@ -1368,7 +1365,7 @@ struct Answering {
     sends: std::sync::Mutex<Vec<(SocketAddr, Vec<u8>)>>,
 }
 
-impl kiyome_gossip::memberlist::Delegate for Answering {
+impl kiyome_gossip::Delegate for Answering {
     fn notify_msg(&self, _msg: &[u8]) {
         if let Some(to) = self.to {
             self.sends.lock().unwrap().push((to, vec![5]));
@@ -1560,12 +1557,8 @@ fn local_name_is_checked_at_the_worst_case() {
 fn pings_still_fit_after_a_key_install() {
     // ruling: M4b-Q62 — a pool started keyless with the longest name, meta at its limit and a
     // peer of the same name length still sends its pings once a key is installed (§8.5).
-    let ring = Arc::new(RwLock::new(Keyring::default()));
-    let f = Framing {
-        keyring: Some(ring.clone()),
-        compression: false,
-        ..plain()
-    };
+    let ring = KeyringHandle::new(Keyring::default());
+    let f = plain().with_keyring(ring.clone()).with_compression(false);
     let n = longest_name();
     let mut p = Pool::with(1, 34, &f, |c| {
         c.name = "a".repeat(n);
@@ -1575,9 +1568,7 @@ fn pings_still_fit_after_a_key_install() {
     p.introduce(0, &target, addr(5), VSN, true);
     assert!(p.step(p.now()), "the hand-off queue is due");
     assert_eq!(p.state(0, &target), Some(MemberState::Alive));
-    ring.write()
-        .unwrap()
-        .add(SecretKey::try_from(vec![7u8; 16]).unwrap());
+    ring.install(SecretKey::try_from(vec![7u8; 16]).unwrap());
     p.run_for(3 * S);
     let sizes = packet_sizes(&p);
     assert!(sizes.iter().all(|s| *s <= 1400), "{sizes:?}");

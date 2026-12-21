@@ -13,20 +13,20 @@
 mod support;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
 use kiyome_gossip::Limits;
-use kiyome_gossip::frame::{Drop, Framing, Label, StreamError};
-use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{
-    Core, PushPull, StreamRequest, Transmit, decode_push_pull_reply, decode_stream_request,
-    encode_push_pull,
-};
-use kiyome_gossip::members::MemberState;
-use kiyome_gossip::wire::{
+use kiyome_gossip::internals::frame::{Framing, Label, PacketDrop, StreamError};
+use kiyome_gossip::internals::members::MemberState;
+use kiyome_gossip::internals::wire::{
     self, Ack, Alive, Dead, IndirectPing, Msg, Nack, Ping, PushNodeState, Suspect, Vsn, decode,
     encode,
 };
+use kiyome_gossip::internals::{
+    Core, PushPull, StreamRequest, Transmit, decode_push_pull_reply, decode_stream_request,
+    encode_push_pull,
+};
+use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use kiyome_testkit::SeededRng;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -101,11 +101,9 @@ fn at(a: [u8; 4]) -> SocketAddr {
 
 fn keyed(verify_incoming: bool) -> Framing {
     let key = SecretKey::try_from(TEST_KEY.to_vec()).unwrap();
-    Framing {
-        keyring: Some(Arc::new(RwLock::new(Keyring::new(Vec::new(), key)))),
-        verify_incoming,
-        ..plain()
-    }
+    plain()
+        .with_keyring(KeyringHandle::new(Keyring::new(Vec::new(), key)))
+        .with_verify(verify_incoming, true)
 }
 
 /// The leaf messages of a datagram, each of which must decode.
@@ -338,7 +336,11 @@ fn opens_captured_encrypted_datagram_and_stream() {
         let (req, reply) = case("enc-target-cases.txt", title);
         assert_eq!(reply, None, "{title}");
         // A plaintext ping starts with 0, read as a version-0 seal that does not open.
-        assert_eq!(f.open_packet(&req).unwrap_err(), Drop::Decrypt, "{title}");
+        assert_eq!(
+            f.open_packet(&req).unwrap_err(),
+            PacketDrop::Decrypt,
+            "{title}"
+        );
     }
 
     // gossip.md §8.5 streams: `[10][len u32 BE][sealed]`, AAD the five header bytes and the
@@ -507,7 +509,7 @@ fn label_cases_match_the_unlabelled_consul_agent() {
         assert_eq!(reply, None, "{title}");
         assert_eq!(
             plain().open_packet(&req).unwrap_err(),
-            Drop::BadLabel,
+            PacketDrop::BadLabel,
             "{title}"
         );
     }
@@ -527,7 +529,7 @@ fn label_cases_match_the_unlabelled_consul_agent() {
     );
     assert_eq!(
         keyed(true).open_packet(&sealed).unwrap_err(),
-        Drop::BadLabel
+        PacketDrop::BadLabel
     );
     let (stream, _) = case(
         "enc-target-cases.txt",
@@ -539,10 +541,7 @@ fn label_cases_match_the_unlabelled_consul_agent() {
     ));
     // A node labelled "x" accepts what Consul refused: the label is the only difference (§8.5:
     // the label is the AAD of a sealed message).
-    let x = |f: Framing| Framing {
-        label: Some(Label::new("x").unwrap()),
-        ..f
-    };
+    let x = |f: Framing| f.with_label(Label::new("x").unwrap());
     assert!(matches!(
         &msgs(&x(keyed(true)), &sealed)[..],
         [Msg::Ping(_)]
@@ -587,12 +586,12 @@ static FRAMINGS: LazyLock<Vec<Framing>> = LazyLock::new(|| {
                 for verify_outgoing in [false, true] {
                     for compression in [false, true] {
                         let base = if key { keyed(verify_incoming) } else { plain() };
-                        out.push(Framing {
-                            label: label.clone(),
-                            verify_incoming,
-                            verify_outgoing,
-                            compression,
-                            ..base
+                        let f = base
+                            .with_verify(verify_incoming, verify_outgoing)
+                            .with_compression(compression);
+                        out.push(match &label {
+                            Some(l) => f.with_label(l.clone()),
+                            None => f,
                         });
                     }
                 }
