@@ -31,6 +31,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 const CFG: SessionConfig = SessionConfig {
     max_value: 1024,
+    max_header: 1024,
     max_streams: 16,
     max_session_bytes: 1 << 20,
     header_options: kiyome_codec::Options::consul(),
@@ -509,6 +510,33 @@ async fn oversized_value_closes_only_its_stream() {
 }
 
 // req: ARC-6
+// A header under max_value but over max_header would keep its ServiceMethod outside the budget.
+#[tokio::test]
+async fn oversized_header_closes_only_its_stream() {
+    let (cfg, reports) = reporting(SessionConfig {
+        max_header: 64 << 10,
+        ..CFG_4M
+    });
+    let router = TestRouter::default();
+    let (client, server) = session(router.clone(), cfg);
+    let mut big = client.stream().await;
+    big.send(1, &"x".repeat(1 << 20), &EMPTY_MAP).await;
+    big.closed().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some(
+            "read: msgpack value larger than 65536 bytes".to_owned()
+        )]
+    );
+    assert_eq!(router.calls(), Vec::<Call>::new());
+    // The session keeps serving.
+    let mut s = client.stream().await;
+    assert_eq!(s.call(2, "Test.Echo", &EMPTY_MAP).await.0.seq, 2);
+    client.close().await;
+    ended(server).await.unwrap();
+}
+
+// req: ARC-6
 #[tokio::test]
 async fn malformed_header_closes_the_stream() {
     let (cfg, reports) = reporting(CFG);
@@ -780,8 +808,13 @@ async fn out_of_range_config_is_refused() {
     }
     let d = SessionConfig::default();
     assert_eq!(
-        (d.max_value, d.max_streams, d.max_session_bytes),
-        (4 << 20, 256, 64 << 20)
+        (
+            d.max_value,
+            d.max_header,
+            d.max_streams,
+            d.max_session_bytes
+        ),
+        (4 << 20, 64 << 10, 256, 64 << 20)
     );
     assert!(format!("{d:?}").contains("report: false"));
 }
