@@ -6,7 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test-only
 
-use kiyome_codec::{Error, Options, Value, from_slice_partial_with, from_slice_with, to_vec};
+use kiyome_codec::{
+    Deserializer, Error, Options, Value, from_slice_partial_with, from_slice_with, to_vec,
+};
 use proptest::prelude::*;
 use serde::Deserialize;
 
@@ -132,6 +134,19 @@ fn the_budget_is_per_call() {
     let (first, used) = from_slice_partial_with::<Vec<u64>>(&two, opts).unwrap();
     let (second, rest) = from_slice_partial_with::<Vec<u64>>(&two[used..], opts).unwrap();
     assert_eq!((first.len(), second.len(), used + rest), (3, 3, two.len()));
+}
+
+#[test]
+fn the_deserializer_takes_the_budget_from_its_options() {
+    let bytes = to_vec(&[1u64, 2, 3]).unwrap(); // 4 units
+    let mut d = Deserializer::with_options(&bytes, budget(3));
+    assert_eq!(
+        Vec::<u64>::deserialize(&mut d).unwrap_err(),
+        Error::Budget { limit: 3 }
+    );
+    let mut d = Deserializer::from_slice(&bytes);
+    assert_eq!(Vec::<u64>::deserialize(&mut d).unwrap(), [1, 2, 3]);
+    assert_eq!(d.position(), bytes.len());
 }
 
 #[test]
