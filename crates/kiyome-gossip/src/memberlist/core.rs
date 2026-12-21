@@ -174,6 +174,15 @@ impl Core {
         self.members.iter()
     }
 
+    /// Up to 4096 members from position `cursor` of [`Core::members`], and the cursor of the
+    /// next page (`None` after the last). The shell copies the table page by page and
+    /// releases the core lock between pages (ruling M4b-Q84).
+    #[must_use]
+    pub fn member_page(&self, cursor: usize) -> (Vec<Member>, Option<usize>) {
+        // ruling: M4b-Q84 — pages of 4096 members.
+        self.members.page(cursor, 4096)
+    }
+
     /// The health awareness score (gossip.md §10.4).
     #[must_use]
     pub fn awareness_score(&self) -> u32 {

@@ -62,12 +62,7 @@ impl<'de> Deserialize<'de> for Vsn {
         // ruling: M4b-Q20 (revised, gossip.md §8.8) — bytes past six are ignored. A short
         // `Vsn` is padded with zeros here; `decode` and the push/pull decode check the raw
         // length first and drop the alive or node entry (`RawLengths`).
-        let bytes = raw::deserialize(d)?;
-        let mut vsn = [0; 6];
-        for (to, from) in vsn.iter_mut().zip(bytes) {
-            *to = from;
-        }
-        Ok(Vsn(vsn))
+        Ok(Vsn::padded(&raw::deserialize(d)?))
     }
 }
 
@@ -102,6 +97,15 @@ mod raw {
 }
 
 impl Vsn {
+    /// The first six bytes of `bytes`, padded with zeros (ruling M4b-Q20).
+    fn padded(bytes: &[u8]) -> Self {
+        let mut vsn = [0; 6];
+        for (to, from) in vsn.iter_mut().zip(bytes) {
+            *to = *from;
+        }
+        Vsn(vsn)
+    }
+
     /// False when the memberlist protocol min or max is 0 or min is above max; such an
     /// `alive` is dropped (gossip.md §10.6).
     #[must_use]
@@ -412,6 +416,43 @@ impl RawLengths {
             return Err(WireError::AddrLength(self.addr.len()));
         }
         Ok(())
+    }
+}
+
+/// A push/pull node entry as sent: [`PushNodeState`] with the raw `Vsn`, so one decode both
+/// checks the lengths and gives the entry (gossip.md §8.8, §10.10).
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+pub(crate) struct RawNode {
+    #[serde(with = "raw")]
+    addr: Vec<u8>,
+    incarnation: u32,
+    #[serde(with = "raw")]
+    meta: Vec<u8>,
+    name: String,
+    port: u16,
+    state: i64,
+    #[serde(with = "raw")]
+    vsn: Vec<u8>,
+}
+
+impl RawNode {
+    /// The entry, or `None` when its lengths fail [`RawLengths::check`].
+    pub(crate) fn into_node(self) -> Option<PushNodeState> {
+        let lengths = RawLengths {
+            addr: self.addr,
+            vsn: self.vsn,
+        };
+        lengths.check().ok()?;
+        Some(PushNodeState {
+            vsn: Vsn::padded(&lengths.vsn),
+            addr: lengths.addr,
+            incarnation: self.incarnation,
+            meta: self.meta,
+            name: self.name,
+            port: self.port,
+            state: self.state,
+        })
     }
 }
 

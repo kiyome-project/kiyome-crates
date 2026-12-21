@@ -198,7 +198,7 @@ impl Members {
         if m.meta.len() > self.cfg.max_meta {
             return Effects::default();
         }
-        let Some(addr) = self.addr_of(&m.addr, m.port) else {
+        let Some(addr) = addr_of(&self.local, &m.addr, m.port) else {
             return Effects::default();
         };
 
@@ -280,19 +280,25 @@ impl Members {
         fx
     }
 
-    /// The member address of a wire `Addr` and `Port`; `None` unless `Addr` is 4 or 16 bytes
-    /// (gossip.md §8.8). IPv4-mapped addresses come back as IPv4.
-    pub(crate) fn addr_of(&self, addr: &[u8], port: u16) -> Option<SocketAddr> {
-        let ip = ip_from(addr)?;
-        let [_, _, local_cur, ..] = self.local.vsn.0;
-        // ruling: M4b-Q27 — port 0, or a local protocol below 2, means the receiver's own bind
-        // port (gossip.md §8.1), which is the advertised port.
-        let port = if port == 0 || local_cur < 2 {
-            self.local.addr.port()
-        } else {
-            port
-        };
-        Some(SocketAddr::new(ip, port))
+    /// Up to `len` members from position `cursor` of [`Members::iter`], and the cursor of the
+    /// next page, `None` after the last. The shell copies the table this way under the core
+    /// lock (ruling M4b-Q84); pages taken between updates may miss or repeat a member.
+    #[must_use]
+    pub fn page(&self, cursor: usize, len: usize) -> (Vec<Member>, Option<usize>) {
+        let end = cursor.saturating_add(len);
+        // Position 0 is the local member, position `i` is `order[i - 1]`.
+        let local = (cursor == 0 && len > 0).then_some(&self.local);
+        let names = self
+            .order
+            .get(cursor.saturating_sub(1)..end.saturating_sub(1).min(self.order.len()))
+            .unwrap_or_default();
+        let page: Vec<Member> = local
+            .into_iter()
+            .chain(names.iter().filter_map(|n| self.others.get(n)))
+            .cloned()
+            .collect();
+        self.charge(page.len());
+        (page, (end <= self.order.len()).then_some(end))
     }
 
     /// Inserts at a random position (gossip.md §10.1): append, then swap with a random slot.
@@ -527,6 +533,21 @@ impl Members {
         self.order.retain(|n| others.contains_key(n));
         self.timers.retain(|n, _| others.contains_key(n));
     }
+}
+
+/// The member address of a wire `Addr` and `Port` as `local` receives it; `None` unless `Addr`
+/// is 4 or 16 bytes (gossip.md §8.8). IPv4-mapped addresses come back as IPv4.
+pub(crate) fn addr_of(local: &Member, addr: &[u8], port: u16) -> Option<SocketAddr> {
+    let ip = ip_from(addr)?;
+    let [_, _, local_cur, ..] = local.vsn.0;
+    // ruling: M4b-Q27 — port 0, or a local protocol below 2, means the receiver's own bind
+    // port (gossip.md §8.1), which is the advertised port.
+    let port = if port == 0 || local_cur < 2 {
+        local.addr.port()
+    } else {
+        port
+    };
+    Some(SocketAddr::new(ip, port))
 }
 
 /// A 4- or 16-byte address. IPv4-mapped IPv6 comes back as IPv4, so filters, sends and the

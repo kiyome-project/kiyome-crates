@@ -13,16 +13,17 @@ mod support;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
 use kiyome_core::Env;
 use kiyome_gossip::frame::{Framing, Label};
 use kiyome_gossip::keyring::{Keyring, SecretKey};
 use kiyome_gossip::memberlist::{
-    JoinError, Memberlist, MemberlistConfig, PushPull, TokioTransport, Transport, encode_push_pull,
+    Delegate, JoinError, Memberlist, MemberlistConfig, PushPull, TokioTransport, Transport,
+    encode_push_pull,
 };
-use kiyome_gossip::members::{MemberEvent, MemberState};
+use kiyome_gossip::members::{Member, MemberEvent, MemberState};
 use kiyome_gossip::suspicion::{SuspicionParams, bounds};
 use kiyome_gossip::wire;
 use support::{Cluster, PORT, Recorder, S, Spec, TICK, VSN, addr, alive_msg, plain, test_lan};
@@ -632,29 +633,33 @@ async fn bind_pair(t: TokioTransport) -> (tokio::net::UdpSocket, tokio::net::Tcp
     panic!("no free port pair");
 }
 
+/// A plain member `name` on a free loopback port with delegate `d`.
+async fn on_loopback(name: &str, d: Arc<dyn Delegate>) -> (Memberlist<TokioTransport>, SocketAddr) {
+    let t = TokioTransport;
+    let (udp, listener, port) = bind_pair(t).await;
+    let advertise = SocketAddr::from(([127, 0, 0, 1], port));
+    let cfg = MemberlistConfig::new(name.into(), advertise, test_lan(), plain(), VSN, Vec::new())
+        .unwrap();
+    let ml = Memberlist::start(
+        t,
+        udp,
+        listener,
+        cfg,
+        Env::system().unwrap(),
+        d,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    (ml, advertise)
+}
+
 // req: ARC-7
 #[tokio::test]
 async fn tokio_transport_joins_two_members() {
-    let t = TokioTransport;
     let mut started = Vec::new();
     for name in ["a", "b"] {
-        let (udp, listener, port) = bind_pair(t).await;
-        let advertise = SocketAddr::from(([127, 0, 0, 1], port));
-        let cfg =
-            MemberlistConfig::new(name.into(), advertise, test_lan(), plain(), VSN, Vec::new())
-                .unwrap();
-        let ml = Memberlist::start(
-            t,
-            udp,
-            listener,
-            cfg,
-            Env::system().unwrap(),
-            Arc::new(Recorder::default()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        started.push((ml, advertise));
+        started.push(on_loopback(name, Arc::new(Recorder::default())).await);
     }
     let to = format!("127.0.0.1:{}", started[0].1.port());
     assert_eq!(started[1].0.join(&[to]).await.unwrap(), 1);
@@ -669,6 +674,86 @@ async fn tokio_transport_joins_two_members() {
     for (ml, _) in started {
         ml.shutdown().await;
     }
+}
+
+/// A delegate whose `local_state` (`in_state`) or `notify_merge` says it was entered, then
+/// blocks its thread until `release` is dropped.
+struct Blocking {
+    in_state: bool,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Blocking {
+    fn block(&self) {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv();
+    }
+}
+
+impl Delegate for Blocking {
+    fn local_state(&self, _: bool) -> Vec<u8> {
+        if self.in_state {
+            self.block();
+        }
+        Vec::new()
+    }
+    fn notify_merge(&self, _: &[Member]) -> Result<(), String> {
+        if !self.in_state {
+            self.block();
+        }
+        Ok(())
+    }
+}
+
+/// `b` joins `a`, whose delegate blocks in `local_state` (`in_state`) or `notify_merge`.
+/// While it blocks, `a.members()` must return within 1 s: the core lock is not held.
+async fn members_answer_while_the_delegate_blocks(in_state: bool) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let d = Blocking {
+        in_state,
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    };
+    let (a, at) = on_loopback("a", Arc::new(d)).await;
+    let (b, _) = on_loopback("b", Arc::new(Recorder::default())).await;
+    let join = tokio::spawn(async move {
+        let r = b.join(&[at.to_string()]).await;
+        (b, r)
+    });
+    tokio::task::block_in_place(|| {
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the delegate is called");
+        let listed = std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel();
+            let a = &a;
+            s.spawn(move || tx.send(a.members().len()));
+            let listed = rx.recv_timeout(Duration::from_secs(1));
+            drop(release);
+            listed
+        });
+        assert!(listed.is_ok(), "members() waited for the delegate");
+    });
+    let (b, r) = join.await.unwrap();
+    assert_eq!(r.unwrap(), 1);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+// req: ARC-6
+#[tokio::test(flavor = "multi_thread")]
+async fn notify_merge_runs_without_the_core_lock() {
+    // ruling: M4b-Q84 — a join's `notify_merge` (gossip.md §10.10 step 2) runs outside it.
+    members_answer_while_the_delegate_blocks(false).await;
+}
+
+// req: ARC-6
+#[tokio::test(flavor = "multi_thread")]
+async fn push_pull_reply_state_runs_without_the_core_lock() {
+    // ruling: M4b-Q84 — the reply's `local_state` (gossip.md §10.10) runs outside it.
+    members_answer_while_the_delegate_blocks(true).await;
 }
 
 // req: ARC-7
