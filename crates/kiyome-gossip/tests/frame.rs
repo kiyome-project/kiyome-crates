@@ -1,6 +1,6 @@
 //! Packet and stream framing: label, encryption, CRC, compound and LZW (unsu
 //! `docs/protocol/gossip.md` §8.2–§8.6), against the Consul 2.1.1 captures
-//! (`tests/data/README.md`).
+//! (`tests/data/consul-2.1.1/README.md`).
 
 #![allow(
     clippy::unwrap_used,
