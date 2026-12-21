@@ -183,6 +183,8 @@ impl Core {
         let depth = self.cfg.timings.handoff_queue_depth;
         for part in parts {
             // gossip.md §8.2 step 4: anything else is ignored.
+            // ruling: a part that frames but does not decode (§8.8 alive checks included) is
+            // ignored alone and its siblings are handled; M4b-Q24 covers framing only.
             let Ok(msg) = wire::decode(&part) else {
                 continue;
             };
@@ -718,7 +720,9 @@ fn hand_off(q: &mut VecDeque<Msg>, depth: usize, msg: Msg) {
     }
 }
 
-/// The tick after `prev`; missed ticks are skipped rather than run in a burst.
+/// The tick after `prev`.
+// ruling: ticks missed by a late call are skipped, not run in a burst; no protocol fact
+// involved.
 fn next_tick(prev: Duration, interval: Duration, now: Duration) -> Duration {
     let next = prev.saturating_add(interval);
     if next > now {
