@@ -4,6 +4,10 @@
 # `--build-arg <KEY_UPPERCASE>=<value>` and `devenv/tests/smoke.sh` checks that the image
 # reports exactly these versions. Keep it flat: one `key = "value"` per line.
 # Renovate updates the annotated lines (see renovate.json).
+#
+# Every direct download in the Containerfile is verified against a `<tool>_sha256_<arch>` key
+# (arch = `uname -m`: x86_64, aarch64). Bumping a version means bumping its checksums too: a
+# renovate PR that bumps only the version fails the image build, which is the signal.
 
 # renovate: datasource=docker depName=docker.io/library/debian
 debian_image = "docker.io/library/debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f"
@@ -11,10 +15,17 @@ debian_image = "docker.io/library/debian:trixie-slim@sha256:a29215f6a35e51e22adf
 # Rust
 rust_version = "1.99.0"
 rust_nightly = "nightly-2026-10-14"
+# renovate: datasource=github-releases depName=rust-lang/rustup
+rustup_version = "1.29.4"
+# static.rust-lang.org/rustup/archive/<version>/<triple>/rustup-init.sha256
+rustup_init_sha256_x86_64 = "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+rustup_init_sha256_aarch64 = "62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
 
 # Cargo tools (installed with cargo-binstall --locked)
 # renovate: datasource=crate depName=cargo-binstall
 cargo_binstall = "1.25.3"
+cargo_binstall_sha256_x86_64 = "1f72931713e9091478538c6c78c3f11f205b4f6f394f35e61835036b23929d2a"
+cargo_binstall_sha256_aarch64 = "19ef7a058397f83d6b2cc83727fb8d38babd8ad657210c921b7771a9e8b3a6fb"
 # renovate: datasource=crate depName=cargo-nextest
 cargo_nextest = "0.9.148"
 # renovate: datasource=crate depName=cargo-llvm-cov
@@ -41,20 +52,32 @@ cargo_dist = "0.32.0"
 # Front-end test tooling
 # renovate: datasource=node-version depName=node
 node_version = "24.22.0"
+node_sha256_x86_64 = "cc2f601cee82d9a5a233302fe307abc600727035fd7d2c3a3571755989e95008"
+node_sha256_aarch64 = "fef00bb4d36e1c50104a9775a10359beee98f162b4104dd12472c75065c6a143"
 # renovate: datasource=golang-version depName=go
 go_version = "1.27.2"
+go_sha256_x86_64 = "ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5"
+go_sha256_aarch64 = "94f3e30b8e374bc285e7dadc11e0865726b9bc6e85b841ccceaabc0214c6b7c8"
 # renovate: datasource=npm depName=@playwright/test
 playwright_version = "1.64.1"
 
 # Other tools
 # renovate: datasource=github-releases depName=protocolbuffers/protobuf
 protoc_version = "36.2"
+protoc_sha256_x86_64 = "121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278"
+protoc_sha256_aarch64 = "8b8f18bd2b30346efbc698dd5a73dd7c805f3ef8380f6dfc95c768f3f1852f6a"
 # renovate: datasource=github-releases depName=bats-core/bats-core
 bats_version = "1.14.0"
+# source tarball, identical on every architecture
+bats_sha256 = "bb537b70b15b732f6d8827dd6578e3d8ce166636ce1f18ea9a074184fcce9177"
 # renovate: datasource=github-releases depName=koalaman/shellcheck
 shellcheck_version = "0.11.0"
+shellcheck_sha256_x86_64 = "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+shellcheck_sha256_aarch64 = "12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588"
 # renovate: datasource=github-releases depName=hadolint/hadolint
 hadolint_version = "2.15.1"
+hadolint_sha256_x86_64 = "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507"
+hadolint_sha256_aarch64 = "f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510aca35b344b5d"
 # renovate: datasource=pypi depName=diff-cover
 diff_cover_version = "10.6.0"
 
