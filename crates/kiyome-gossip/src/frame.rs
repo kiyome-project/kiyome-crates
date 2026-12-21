@@ -136,6 +136,26 @@ pub enum StreamError {
     /// The message is not well-formed msgpack, or a header does not decode.
     #[error("malformed stream message")]
     Malformed,
+    /// A request type other than pushPull, ping or user: logged and closed with no reply
+    /// (§8.6).
+    #[error("unexpected stream message type {0}")]
+    UnknownType(u8),
+}
+
+impl StreamError {
+    /// Whether the listener answers with an `err` reply carrying the text (gossip.md §8.6): yes
+    /// for a request that could not be read (decrypt, decompress, decode, size), no when the
+    /// stream ended or broke, for a label mismatch and for an unexpected type.
+    // ruling: a size refusal (`TooLarge`) counts as a request that could not be read and gets
+    // an `err` reply; a broken stream (`Io`) gets none; §8.6 names only decrypt, decompress
+    // and decode failures.
+    #[must_use]
+    pub fn answered(&self) -> bool {
+        !matches!(
+            self,
+            Self::Closed | Self::BadLabel | Self::Io(_) | Self::UnknownType(_)
+        )
+    }
 }
 
 fn io_error(e: io::Error) -> StreamError {

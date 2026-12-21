@@ -173,11 +173,9 @@ impl Members {
     /// Handles an `alive` (gossip.md §10.6). `bootstrap` marks the local node's own
     /// announcement or update, which is applied instead of refuted.
     ///
-    /// The `Addr` and `Vsn` checks of §8.8 and §10.6 apply here too, because push/pull node
-    /// entries (§10.10) reach this without the `alive` decode.
-    // TODO(Task 10): push/pull decode must drop a node entry whose raw `Vsn` is under six
-    // bytes (gossip.md §8.8) before calling this: `Vsn` pads a short one with zeros, so a
-    // three-byte `[1 5 2]` would pass `Vsn::valid` here.
+    /// The `Addr` and `Vsn` checks of §8.8 and §10.6 apply here too. The raw `Vsn` length is
+    /// not visible here (`Vsn` pads a short one), so the `alive` and push/pull decodes drop a
+    /// `Vsn` under six bytes before this is called (§8.8, §10.10).
     pub fn on_alive(&mut self, m: &Alive, now: Duration, bootstrap: bool) -> Effects {
         let is_local = m.node == self.local.name;
         if is_local && self.left {
@@ -186,22 +184,9 @@ impl Members {
         if !m.vsn.valid() {
             return Effects::default();
         }
-        let ip = if let Ok(b) = <[u8; 4]>::try_from(m.addr.as_slice()) {
-            IpAddr::from(b)
-        } else if let Ok(b) = <[u8; 16]>::try_from(m.addr.as_slice()) {
-            IpAddr::from(b)
-        } else {
-            return Effects::default(); // gossip.md §8.8: 4 or 16 bytes
+        let Some(addr) = self.addr_of(&m.addr, m.port) else {
+            return Effects::default();
         };
-        let [_, _, local_cur, ..] = self.local.vsn.0;
-        // ruling: M4b-Q27 — port 0, or a local protocol below 2, means the receiver's own bind
-        // port (gossip.md §8.1), which is the advertised port.
-        let port = if m.port == 0 || local_cur < 2 {
-            self.local.addr.port()
-        } else {
-            m.port
-        };
-        let addr = SocketAddr::new(ip, port);
 
         let mut fx = Effects::default();
         let mut replaced = false;
@@ -279,6 +264,21 @@ impl Members {
             fx.events.push(MemberEvent::Update(member.clone()));
         }
         fx
+    }
+
+    /// The member address of a wire `Addr` and `Port`; `None` unless `Addr` is 4 or 16 bytes
+    /// (gossip.md §8.8). IPv4-mapped addresses come back as IPv4.
+    pub(crate) fn addr_of(&self, addr: &[u8], port: u16) -> Option<SocketAddr> {
+        let ip = ip_from(addr)?;
+        let [_, _, local_cur, ..] = self.local.vsn.0;
+        // ruling: M4b-Q27 — port 0, or a local protocol below 2, means the receiver's own bind
+        // port (gossip.md §8.1), which is the advertised port.
+        let port = if port == 0 || local_cur < 2 {
+            self.local.addr.port()
+        } else {
+            port
+        };
+        Some(SocketAddr::new(ip, port))
     }
 
     /// Inserts at a random position (gossip.md §10.1): append, then swap with a random slot.
@@ -493,5 +493,17 @@ impl Members {
         let others = &self.others;
         self.order.retain(|n| others.contains_key(n));
         self.timers.retain(|n, _| others.contains_key(n));
+    }
+}
+
+/// A 4- or 16-byte address. IPv4-mapped IPv6 comes back as IPv4, so filters, sends and the
+/// member table all see the canonical address (ruling M4b-Q47).
+pub(crate) fn ip_from(b: &[u8]) -> Option<IpAddr> {
+    if let Ok(v4) = <[u8; 4]>::try_from(b) {
+        Some(IpAddr::from(v4))
+    } else {
+        <[u8; 16]>::try_from(b)
+            .ok()
+            .map(|v6| IpAddr::from(v6).to_canonical())
     }
 }
