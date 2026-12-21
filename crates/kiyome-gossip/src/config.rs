@@ -78,7 +78,8 @@ pub enum ConfigError {
     /// A gossip, probe or push/pull interval of zero, which would tick without end.
     #[error("timer intervals must be above zero")]
     ZeroInterval,
-    /// A stream limit of zero, which would refuse every stream of its kind.
+    /// A stream limit of zero, which would refuse every stream of its kind, or a zero
+    /// `stream_body_grace` with a `stream_body_rate` above 0, which would fail every body.
     #[error("limit {0} must be at least 1")]
     ZeroLimit(&'static str),
 }
@@ -114,7 +115,7 @@ impl MemberlistConfig {
     /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
     /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval, and
     /// [`ConfigError::ZeroLimit`] for a zero `stream_decodes`, `max_inbound_streams` or
-    /// `push_pulls`.
+    /// `push_pulls`, or a zero `stream_body_grace` while `stream_body_rate` is above 0.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let max = self.framing.limits.meta;
         if self.meta.len() > max {
@@ -140,6 +141,11 @@ impl MemberlistConfig {
             if v == 0 {
                 return Err(ConfigError::ZeroLimit(name));
             }
+        }
+        // ruling: M4b-Q60 — with a rate above 0, a zero grace fails a body before its first
+        // byte can arrive.
+        if l.stream_body_rate > 0 && l.stream_body_grace.is_zero() {
+            return Err(ConfigError::ZeroLimit("stream_body_grace"));
         }
         Ok(())
     }

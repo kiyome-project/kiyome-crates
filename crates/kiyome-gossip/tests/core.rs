@@ -97,6 +97,14 @@ fn config_checks_meta_length_and_vsn() {
         let r = MemberlistConfig::new("a".into(), addr(1), test_lan(), f, VSN, Vec::new());
         assert_eq!(r.unwrap_err(), ConfigError::ZeroLimit(name));
     }
+    // ruling M4b-Q60: a zero grace fails a body before its first byte while a rate is set; with
+    // the rate check off (0) no grace is needed.
+    let mut f = plain();
+    f.limits.stream_body_grace = Duration::ZERO;
+    let r = MemberlistConfig::new("a".into(), addr(1), test_lan(), f.clone(), VSN, Vec::new());
+    assert_eq!(r.unwrap_err(), ConfigError::ZeroLimit("stream_body_grace"));
+    f.limits.stream_body_rate = 0;
+    assert!(MemberlistConfig::new("a".into(), addr(1), test_lan(), f, VSN, Vec::new()).is_ok());
 }
 
 // req: WIRE-002, ARC-2
