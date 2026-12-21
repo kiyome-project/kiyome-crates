@@ -109,6 +109,7 @@ impl Router for TestRouter {
                 }
                 "Test.Hang" => std::future::pending().await,
                 "Test.Panic" => panic!("boom"),
+                "Test.PanicAny" => std::panic::panic_any(42_u32),
                 _ => Ok(body),
             }
         }
@@ -763,14 +764,19 @@ async fn out_of_range_config_is_refused() {
             ..CFG
         },
         SessionConfig {
-            max_session_bytes: 2 * 1024 + 8 * 1024 - 1,
+            max_session_bytes: 2 * (1024 + 8 * 1024) - 1,
             ..CFG
         },
     ];
     for cfg in bad {
         let (_a, b) = tokio::io::duplex(64);
-        let end = serve_session(Box::new(b), PEER, TestRouter::default(), cfg).await;
-        assert!(matches!(end, Err(SessionError::Config(_))), "{end:?}");
+        // A config that is accepted would serve until the client goes: time out instead.
+        let end = timeout(
+            Duration::from_secs(1),
+            serve_session(Box::new(b), PEER, TestRouter::default(), cfg),
+        )
+        .await;
+        assert!(matches!(end, Ok(Err(SessionError::Config(_)))), "{end:?}");
     }
     let d = SessionConfig::default();
     assert_eq!(
@@ -784,25 +790,26 @@ async fn out_of_range_config_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn session_budget_closes_the_stream_that_overruns_it() {
     let settle = || sleep(Duration::from_millis(1));
-    // The smallest budget allowed: 2 x 1024 + 8 KiB = 10240 bytes.
+    // The smallest budget allowed: 2 x (1024 + 8 KiB) = 18432 bytes.
     let (cfg, reports) = reporting(SessionConfig {
-        max_session_bytes: 10_240,
+        max_session_bytes: MIN_BUDGET,
+        max_streams: 32,
         ..CFG
     });
     let (client, _server) = session(TestRouter::default(), cfg);
-    // Ten calls each hold 990 bytes of a 1000-byte body: 9900 bytes of the budget.
+    // Eighteen calls each hold 990 bytes of a 1000-byte body: 17820 bytes of the budget.
     let body = str16(997);
     let mut held = Vec::new();
-    for seq in 1..=10 {
+    for seq in 1..=18 {
         let mut s = client.stream().await;
         let call = request(seq, "Test.Echo", &body);
         s.send_raw(&call[..call.len() - 10]).await;
         settle().await;
         held.push((s, call));
     }
-    // The eleventh read overruns the budget and closes only its stream.
+    // The next read overruns the budget and closes only its stream.
     let mut over = client.stream().await;
-    over.send(11, "Test.Echo", &body).await;
+    over.send(19, "Test.Echo", &body).await;
     over.closed().await;
     assert_eq!(
         closes(&reports, 1).await,
@@ -816,11 +823,40 @@ async fn session_budget_closes_the_stream_that_overruns_it() {
         s.0.get_mut().shutdown().await.unwrap();
         s.closed().await;
     }
-    closes(&reports, 10).await;
+    closes(&reports, 18).await;
     first.send_raw(&call[call.len() - 10..]).await;
     assert_eq!(first.recv().await, (ok(1, "Test.Echo"), body.clone()));
     let mut late = client.stream().await;
-    assert_eq!(late.call(12, "Test.Echo", &body).await.0.seq, 12);
+    assert_eq!(late.call(20, "Test.Echo", &body).await.0.seq, 20);
+}
+
+/// The smallest `max_session_bytes` for `CFG.max_value`: 2 x (1024 + 8 KiB).
+const MIN_BUDGET: usize = 2 * (1024 + 8 * 1024);
+
+// req: ARC-6
+#[tokio::test]
+async fn lone_stream_at_the_minimum_budget_is_served() {
+    let (cfg, reports) = reporting(SessionConfig {
+        max_session_bytes: MIN_BUDGET,
+        ..CFG
+    });
+    let (client, _server) = session(TestRouter::default(), cfg);
+    // Nine pipelined calls in one write: the server's first 8 KiB read holds seven whole calls,
+    // returned one by one from the same buffer, plus a value at the cap that straddles reads.
+    let body = str16(997);
+    let mut calls = Vec::new();
+    for seq in 1..=8 {
+        calls.extend(request(seq, "Test.Echo", &body));
+    }
+    let big = str16(1021);
+    calls.extend(request(9, "Test.Echo", &big));
+    let mut s = client.stream().await;
+    s.send_raw(&calls).await;
+    for seq in 1..=8 {
+        assert_eq!(s.recv().await, (ok(seq, "Test.Echo"), body.clone()));
+    }
+    assert_eq!(s.recv().await, (ok(9, "Test.Echo"), big));
+    assert!(reports.lock().unwrap().is_empty());
 }
 
 // req: ARC-6
@@ -853,8 +889,16 @@ async fn stream_reports_name_each_close() {
         closes(&reports, 3).await[2],
         Some("router panicked: boom".to_owned())
     );
+    // A panic whose payload is not a string gets a fixed text.
+    let mut any = client.stream().await;
+    any.send(4, "Test.PanicAny", &EMPTY_MAP).await;
+    any.closed().await;
+    assert_eq!(
+        closes(&reports, 4).await[3],
+        Some("router panicked: non-string panic payload".to_owned())
+    );
     let mut u = client.stream().await;
-    assert_eq!(u.call(4, "Test.Echo", &EMPTY_MAP).await.0.seq, 4);
+    assert_eq!(u.call(5, "Test.Echo", &EMPTY_MAP).await.0.seq, 5);
 }
 
 /// Runs `ValueReader::next` over a slice, which never blocks.
@@ -983,6 +1027,8 @@ proptest! {
             // A size announced past the cap fails before its bytes arrive, whatever follows.
             (Err(ReadError::TooLarge { .. }), Err(_))
             | (Err(ReadError::Truncated), Err(kiyome_codec::Error::Truncated))
+            // The scanner has no depth limit (it keeps one count, not a stack); depth is
+            // enforced where values are decoded: the header here, the body by the product.
             | (_, Err(kiyome_codec::Error::TooDeep(_))) => true,
             (Err(ReadError::Invalid(kiyome_codec::Error::InvalidTag(t))), Err(e)) => {
                 is_ext(*t) || *e == kiyome_codec::Error::InvalidTag(*t)

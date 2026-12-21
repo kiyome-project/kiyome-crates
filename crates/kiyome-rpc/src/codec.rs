@@ -111,7 +111,9 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
 
     /// Counts what this reader buffers against `budget`, one permit per byte: the bytes read and
     /// not yet released, plus each returned value until the next read from the stream (the
-    /// caller is expected to drop it by then). When the budget cannot cover a read, [`next`]
+    /// caller is expected to drop it by then). Until that read, a returned value's bytes are also
+    /// still in the buffer, so both are counted: one reader may hold up to
+    /// `2 × (max_value + 8 KiB)`. When the budget cannot cover a read, [`next`]
     /// fails with [`ReadError::OverBudget`] at once rather than wait, so readers sharing a budget
     /// cannot deadlock on each other. A read takes at most 8 KiB, which may be buffered
     /// before it is counted.
