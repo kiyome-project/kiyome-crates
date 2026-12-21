@@ -810,11 +810,15 @@ fn random_below(rng: &dyn Rng, d: Duration) -> Duration {
     Duration::from_nanos(below(rng, nanos).unwrap_or(0))
 }
 
+/// A 4- or 16-byte address. IPv4-mapped IPv6 comes back as IPv4, so the M4b-Q47 filter and
+/// the send both see the canonical address.
 fn ip_from(b: &[u8]) -> Option<IpAddr> {
     if let Ok(v4) = <[u8; 4]>::try_from(b) {
         Some(IpAddr::from(v4))
     } else {
-        <[u8; 16]>::try_from(b).ok().map(IpAddr::from)
+        <[u8; 16]>::try_from(b)
+            .ok()
+            .map(|v6| IpAddr::from(v6).to_canonical())
     }
 }
 

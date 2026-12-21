@@ -11,7 +11,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -473,15 +473,38 @@ fn probe_tick_during_a_probe_starts_no_second_probe() {
 // req: WIRE-002
 #[test]
 fn missed_ticks_are_skipped() {
-    // ruling M4b-Q40: a late call runs each tick once and schedules the next after `now`.
+    // ruling M4b-Q40: a late call runs each tick once and schedules the next after `now`, so a
+    // shell that calls again while the deadline is due sends one round, not a burst.
     let mut p = Pool::new(2, 25);
     p.join_all();
     p.flush();
     p.clock.advance(10 * S);
     let now = p.now();
     let n = &mut p.nodes[0];
-    n.core.handle_timeout(&n.d, now);
+    let mut calls = 0;
+    while n.core.poll_deadline().is_some_and(|d| d <= now) && calls < 100 {
+        n.core.handle_timeout(&n.d, now);
+        calls += 1;
+    }
     assert!(n.core.poll_deadline().unwrap() > now);
+    p.flush();
+    let sent: Vec<Vec<Msg>> = p
+        .packets()
+        .into_iter()
+        .filter(|(at, from, ..)| *at == now && *from == 0)
+        .map(|(.., ms)| ms)
+        .collect();
+    let probes = sent
+        .iter()
+        .flatten()
+        .filter(|m| matches!(m, Msg::Ping(_)))
+        .count();
+    let gossip = sent.iter().filter(|ms| is_gossip(ms)).count();
+    assert_eq!(
+        (probes, gossip),
+        (1, 1),
+        "one probe and one gossip round (1 peer)"
+    );
 }
 
 // req: WIRE-002
@@ -931,8 +954,9 @@ fn replies_per_datagram_are_capped() {
 #[test]
 fn reply_and_relay_addresses_must_be_usable() {
     // ruling M4b-Q47: unspecified, multicast and broadcast SourceAddr fall back to the datagram
-    // source and such a relay Target is dropped; loopback only for a loopback node.
-    let src = |ip: [u8; 4]| SocketAddr::from((ip, 7000));
+    // source and such a relay Target is dropped; loopback only for a loopback node. IPv4-mapped
+    // IPv6 addresses are checked as the IPv4 address they map.
+    let src = |ip: &str| SocketAddr::new(ip.parse::<IpAddr>().unwrap(), 7000);
     let ping = |source: SocketAddr| {
         Msg::Ping(Ping {
             seq_no: 1,
@@ -943,25 +967,40 @@ fn reply_and_relay_addresses_must_be_usable() {
         })
     };
     for ip in [
-        [0, 0, 0, 0],
-        [224, 0, 0, 1],
-        [255, 255, 255, 255],
-        [127, 0, 0, 1],
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "127.0.0.1",
+        "::",
+        "ff02::1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:0.0.0.0",
+        "::ffff:224.0.0.1",
+        "::ffff:255.255.255.255",
     ] {
         let mut p = Pool::new(1, 27);
         p.send(0, addr(9), &ping(src(ip)));
         p.send(0, addr(9), &indirect(2, src(ip), addr(9)));
         p.flush();
         let to: Vec<SocketAddr> = p.packets().into_iter().map(|(_, _, to, _)| to).collect();
-        assert_eq!(to, vec![addr(9)], "{ip:?}: only the ack, to the source");
+        assert_eq!(to, vec![addr(9)], "{ip}: only the ack, to the source");
     }
-    let lo = SocketAddr::from(([127, 0, 0, 1], 7000));
-    let mut p = Pool::with(1, 27, &plain(), |c| c.advertise = lo);
-    p.send(0, addr(9), &ping(src([127, 0, 0, 2])));
+    let mut p = Pool::new(1, 27);
+    p.send(0, addr(9), &ping(src("::ffff:10.0.0.5")));
     p.flush();
     assert_eq!(
         p.packets()[0].2,
-        src([127, 0, 0, 2]),
+        addr(5),
+        "a mapped address is sent to as IPv4"
+    );
+    let lo = SocketAddr::from(([127, 0, 0, 1], 7000));
+    let mut p = Pool::with(1, 27, &plain(), |c| c.advertise = lo);
+    p.send(0, addr(9), &ping(src("127.0.0.2")));
+    p.flush();
+    assert_eq!(
+        p.packets()[0].2,
+        src("127.0.0.2"),
         "loopback node answers loopback"
     );
 }
