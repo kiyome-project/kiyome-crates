@@ -430,7 +430,7 @@ pub(crate) fn body_of<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, Wi
 pub(crate) fn partial_of<'de, T: Deserialize<'de>>(
     buf: &'de [u8],
 ) -> Result<(T, usize), WireError> {
-    // ruling: M4b-Q?? (ID pending) — the budget is `len`, not `2 · len`: every gossip.md §8.1
+    // ruling: M4b-Q93 — the budget is `len`, not `2 · len`: every gossip.md §8.1
     // body is one flat map of scalars and byte fields, which costs at most one unit per byte
     // (an entry is one unit and at least two bytes; a byte field sent as an array is one unit
     // per byte). Only collections of empty collections cost more, and no §8.1 field holds one,
