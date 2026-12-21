@@ -21,6 +21,12 @@ digest, capture dates, what each file holds and what varies per run. The decodin
     the test key of unsu `config.md` §9.6 (base64 of `unsu-test-key-not-a-secret-00001`);
   - `enc-target-cases.txt`, `plain-target-cases.txt`: the encryption and label cases and the
     agent's replies.
+- M4b task 2, `serf-run1/` (gossip encrypted), copied flat with a `serf-` prefix:
+  - `serf-datagrams.jsonl`: every datagram the probe received and sent, sealed and opened hex
+    (from `serf-run1/serf-datagrams.jsonl`);
+  - `serf-encrypted-pushpull-join-response.plain.hex`: Consul's reply to the sealed `Join` true
+    push/pull, opened and decompressed (from
+    `serf-run1/encrypted-pushpull-join-response.plain.hex`).
 
 The probe scripts are not copied. Keys and ids are test values; the files hold node names,
 addresses and random node ids only, nothing secret.

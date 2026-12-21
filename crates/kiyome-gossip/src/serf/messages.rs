@@ -36,6 +36,15 @@ pub const QUERY_FLAG_ACK: u32 = 1; // gossip.md §12.2
 /// Query flag: do not rebroadcast.
 pub const QUERY_FLAG_NO_BROADCAST: u32 = 2; // gossip.md §12.2
 
+/// ruling: M4b-Q97 — nil in a list or map field decodes as empty; encoding writes `90`/`80`.
+fn nil_as_empty<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// `Filters`: nil when empty (gossip.md §12.2 obs, ruling M4b-Q61), else an array of raw
 /// byte strings; nil elements read as empty (ruling M4b-Q21).
 mod filters {
@@ -206,6 +215,7 @@ pub struct EventSlot {
     #[serde(rename = "LTime")]
     pub ltime: u64,
     /// Its events.
+    #[serde(deserialize_with = "nil_as_empty")]
     pub events: Vec<EventEntry>,
 }
 
@@ -217,14 +227,16 @@ pub struct SerfPushPull {
     #[serde(rename = "LTime")]
     pub ltime: u64,
     /// Status time of every known member.
-    #[serde(rename = "StatusLTimes")]
+    #[serde(rename = "StatusLTimes", deserialize_with = "nil_as_empty")]
     pub status_ltimes: BTreeMap<String, u64>,
     /// Members in the left state.
+    #[serde(deserialize_with = "nil_as_empty")]
     pub left_members: Vec<String>,
     /// Event clock.
     #[serde(rename = "EventLTime")]
     pub event_ltime: u64,
     /// The event buffer, one slot per event time modulo its length; `None` is nil.
+    #[serde(deserialize_with = "nil_as_empty")]
     pub events: Vec<Option<EventSlot>>,
     /// Query clock.
     #[serde(rename = "QueryLTime")]
@@ -244,6 +256,7 @@ pub struct MemberRecord {
     /// Port.
     pub port: u16,
     /// Tags.
+    #[serde(deserialize_with = "nil_as_empty")]
     pub tags: BTreeMap<String, String>,
     /// Status (gossip.md §13.1).
     pub status: i64,
@@ -324,6 +337,9 @@ pub fn encode_serf(m: &SerfMsg) -> Vec<u8> {
 
 /// Decodes one Serf message. Bytes after the body are ignored (ruling M4b-Q18), except for a
 /// relay, whose rest is the wrapped message.
+///
+/// The decode budget is `2 · len` (ruling M4b-Q93); it bounds elements, not memory. The
+/// push/pull user state gets its own budget from `SerfLimits` (ruling M4b-Q98, Task 20).
 ///
 /// # Errors
 /// [`SerfWireError::Empty`] for no bytes, [`SerfWireError::UnknownType`] for a type that is
