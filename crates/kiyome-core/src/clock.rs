@@ -3,7 +3,9 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "tokio")]
+use std::time::Instant;
 
 /// A boxed sleep future returned by [`Clock::sleep`].
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -21,11 +23,13 @@ pub trait Clock: Send + Sync + Debug {
 }
 
 /// The real clock, backed by the OS and the tokio timer.
+#[cfg(feature = "tokio")]
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {
     start: Instant,
 }
 
+#[cfg(feature = "tokio")]
 impl SystemClock {
     /// Creates a clock whose monotonic time starts now.
     #[must_use]
@@ -36,12 +40,14 @@ impl SystemClock {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl Default for SystemClock {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "tokio")]
 impl Clock for SystemClock {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
@@ -56,7 +62,7 @@ impl Clock for SystemClock {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests {
     use super::*;
 

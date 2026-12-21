@@ -8,12 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio", "dep:tokio-util"]
+
 [dependencies]
 getrandom.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
