@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use kiyome_rpc::{
     EMPTY_MAP, ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig,
-    SessionError, ValueReader, serve_session,
+    SessionError, StreamClosed, StreamReport, ValueReader, serve_session,
 };
 use proptest::prelude::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -32,8 +32,36 @@ const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr
 const CFG: SessionConfig = SessionConfig {
     max_value: 1024,
     max_streams: 16,
+    max_session_bytes: 1 << 20,
     header_options: kiyome_codec::Options::consul(),
+    report: None,
 };
+
+type Reports = Arc<Mutex<Vec<StreamReport>>>;
+
+/// `cfg` with a report callback that records every stream report.
+fn reporting(mut cfg: SessionConfig) -> (SessionConfig, Reports) {
+    let reports = Reports::default();
+    let sink = Arc::clone(&reports);
+    cfg.report = Some(Arc::new(move |r| sink.lock().unwrap().push(r)));
+    (cfg, reports)
+}
+
+/// Waits for `n` reports and returns how each stream closed, as text.
+async fn closes(reports: &Reports, n: usize) -> Vec<Option<String>> {
+    timeout(LONG, async {
+        while reports.lock().unwrap().len() < n {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let r = reports.lock().unwrap();
+    assert_eq!(r.len(), n, "{r:?}");
+    r.iter()
+        .map(|r| r.closed.as_ref().map(ToString::to_string))
+        .collect()
+}
 const LONG: Duration = Duration::from_secs(60);
 
 /// Echoes the body, except for a few test methods.
@@ -80,6 +108,7 @@ impl Router for TestRouter {
                     Ok(body)
                 }
                 "Test.Hang" => std::future::pending().await,
+                "Test.Panic" => panic!("boom"),
                 _ => Ok(body),
             }
         }
@@ -449,7 +478,8 @@ async fn streams_are_served_concurrently() {
 // req: ARC-6
 #[tokio::test]
 async fn oversized_value_closes_only_its_stream() {
-    let (client, server) = session(TestRouter::default(), CFG);
+    let (cfg, reports) = reporting(CFG);
+    let (client, server) = session(TestRouter::default(), cfg);
     let mut a = client.stream().await;
     assert_eq!(a.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
     // A body one byte over the cap.
@@ -464,6 +494,8 @@ async fn oversized_value_closes_only_its_stream() {
     let mut items = client.stream().await;
     items.send_raw(&[0xdd, 0x00, 0x01, 0x00, 0x00]).await;
     items.closed().await;
+    let too_large = Some("read: msgpack value larger than 1024 bytes".to_owned());
+    assert_eq!(closes(&reports, 3).await, vec![too_large; 3]);
     // The other stream and new streams keep working; the largest value that fits is served.
     assert_eq!(a.call(3, "Test.Echo", &EMPTY_MAP).await.0.seq, 3);
     let mut c = client.stream().await;
@@ -478,7 +510,8 @@ async fn oversized_value_closes_only_its_stream() {
 // req: ARC-6
 #[tokio::test]
 async fn malformed_header_closes_the_stream() {
-    let (client, _server) = session(TestRouter::default(), CFG);
+    let (cfg, reports) = reporting(CFG);
+    let (client, _server) = session(TestRouter::default(), cfg);
     // 0xc1 is no msgpack value; 0xc7 is an extension, which the wire format does not use.
     for bad in [
         &[0xc1][..],
@@ -494,6 +527,18 @@ async fn malformed_header_closes_the_stream() {
     let mut s = client.stream().await;
     s.send(1, "Test.Echo", &[0x81, 0xc1]).await;
     s.closed().await;
+    closes(&reports, 5).await;
+    let kinds: Vec<_> = reports
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| match &r.closed {
+            Some(StreamClosed::Read(ReadError::Invalid(_))) => "invalid",
+            Some(StreamClosed::Header(_)) => "header",
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(kinds, ["invalid", "invalid", "header", "header", "invalid"]);
     let mut ok_stream = client.stream().await;
     assert_eq!(ok_stream.call(2, "Test.Echo", &EMPTY_MAP).await.0.seq, 2);
 }
@@ -501,12 +546,19 @@ async fn malformed_header_closes_the_stream() {
 // req: WIRE-004
 #[tokio::test]
 async fn header_without_service_method_closes_the_stream() {
-    let (client, _server) = session(TestRouter::default(), CFG);
+    let (cfg, reports) = reporting(CFG);
+    let (client, _server) = session(TestRouter::default(), cfg);
     let mut s = client.stream().await;
     // {"Seq": 1}
     s.send_raw(&[0x81, 0xa3, b'S', b'e', b'q', 0x01, 0x80])
         .await;
     s.closed().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some(
+            "request header: missing field `ServiceMethod`".to_owned()
+        )]
+    );
     // Other keys are ignored, so a header with only Seq and ServiceMethod and one with an extra
     // key both decode.
     let mut t = client.stream().await;
@@ -582,6 +634,7 @@ async fn recorded_session_reaches_the_router() {
 
 const CFG_4M: SessionConfig = SessionConfig {
     max_value: 4 << 20,
+    max_session_bytes: 64 << 20,
     ..CFG
 };
 
@@ -660,8 +713,9 @@ fn response_header_keys_are_sorted() {
 }
 
 // req: ARC-6
+// yamux 0.14.1 answers a stream over `max_streams` with a go-away: the whole session ends.
 #[tokio::test]
-async fn streams_over_the_limit_are_refused() {
+async fn streams_over_the_limit_end_the_session() {
     let cfg = SessionConfig {
         max_streams: 2,
         ..CFG
@@ -670,11 +724,271 @@ async fn streams_over_the_limit_are_refused() {
     let mut a = client.stream().await;
     let mut b = client.stream().await;
     a.send(1, "Test.Hang", &EMPTY_MAP).await;
-    b.send(2, "Test.Hang", &EMPTY_MAP).await;
+    b.send(2, "Test.Echo", &EMPTY_MAP).await;
+    assert_eq!(b.recv().await.0.seq, 2);
     let mut c = client.stream().await;
     c.send(3, "Test.Echo", &EMPTY_MAP).await;
     c.closed().await;
-    drop((a, b, c));
+    a.closed().await;
+    b.closed().await;
+    // yamux ends the session after its own go-away as if the client had closed it.
+    ended(server).await.unwrap();
+    client.kill().await;
+}
+
+// req: ARC-6
+#[tokio::test]
+async fn max_streams_beyond_the_window_default_serves() {
+    let cfg = SessionConfig {
+        max_streams: 5000,
+        ..CFG
+    };
+    let (client, server) = session(TestRouter::default(), cfg);
+    let mut s = client.stream().await;
+    assert_eq!(s.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
     client.close().await;
     ended(server).await.unwrap();
+}
+
+// req: ARC-6
+#[tokio::test]
+async fn out_of_range_config_is_refused() {
+    let bad = [
+        SessionConfig {
+            max_streams: 0,
+            ..CFG
+        },
+        SessionConfig {
+            max_streams: 65_537,
+            ..CFG
+        },
+        SessionConfig {
+            max_session_bytes: 2 * 1024 + 8 * 1024 - 1,
+            ..CFG
+        },
+    ];
+    for cfg in bad {
+        let (_a, b) = tokio::io::duplex(64);
+        let end = serve_session(Box::new(b), PEER, TestRouter::default(), cfg).await;
+        assert!(matches!(end, Err(SessionError::Config(_))), "{end:?}");
+    }
+    let d = SessionConfig::default();
+    assert_eq!(
+        (d.max_value, d.max_streams, d.max_session_bytes),
+        (4 << 20, 256, 64 << 20)
+    );
+    assert!(format!("{d:?}").contains("report: false"));
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn session_budget_closes_the_stream_that_overruns_it() {
+    let settle = || sleep(Duration::from_millis(1));
+    // The smallest budget allowed: 2 x 1024 + 8 KiB = 10240 bytes.
+    let (cfg, reports) = reporting(SessionConfig {
+        max_session_bytes: 10_240,
+        ..CFG
+    });
+    let (client, _server) = session(TestRouter::default(), cfg);
+    // Ten calls each hold 990 bytes of a 1000-byte body: 9900 bytes of the budget.
+    let body = str16(997);
+    let mut held = Vec::new();
+    for seq in 1..=10 {
+        let mut s = client.stream().await;
+        let call = request(seq, "Test.Echo", &body);
+        s.send_raw(&call[..call.len() - 10]).await;
+        settle().await;
+        held.push((s, call));
+    }
+    // The eleventh read overruns the budget and closes only its stream.
+    let mut over = client.stream().await;
+    over.send(11, "Test.Echo", &body).await;
+    over.closed().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some("read: buffer budget exhausted".to_owned())]
+    );
+    // The other held streams end, which releases their budget; then the first call completes
+    // (its body and the copy handed to the router: 2000 bytes) and a new stream is served.
+    let mut held = held.into_iter();
+    let (mut first, call) = held.next().unwrap();
+    for (mut s, _) in held {
+        s.0.get_mut().shutdown().await.unwrap();
+        s.closed().await;
+    }
+    closes(&reports, 10).await;
+    first.send_raw(&call[call.len() - 10..]).await;
+    assert_eq!(first.recv().await, (ok(1, "Test.Echo"), body.clone()));
+    let mut late = client.stream().await;
+    assert_eq!(late.call(12, "Test.Echo", &body).await.0.seq, 12);
+}
+
+// req: ARC-6
+#[tokio::test]
+async fn stream_reports_name_each_close() {
+    let (cfg, reports) = reporting(CFG);
+    let (client, _server) = session(TestRouter::default(), cfg);
+    // The client closes between calls.
+    let mut s = client.stream().await;
+    assert_eq!(s.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
+    s.0.get_mut().shutdown().await.unwrap();
+    s.closed().await;
+    assert_eq!(closes(&reports, 1).await, [None]);
+    assert_eq!(reports.lock().unwrap()[0].stream, 1);
+    assert_eq!(reports.lock().unwrap()[0].peer, PEER);
+    // A header, then EOF.
+    let mut t = client.stream().await;
+    t.send_raw(&request(2, "Test.Echo", &[])).await;
+    t.0.get_mut().shutdown().await.unwrap();
+    t.closed().await;
+    assert_eq!(
+        closes(&reports, 2).await[1],
+        Some("read: stream ended inside a msgpack value".to_owned())
+    );
+    // A router panic ends its stream; the session keeps serving.
+    let mut p = client.stream().await;
+    p.send(3, "Test.Panic", &EMPTY_MAP).await;
+    p.closed().await;
+    assert_eq!(
+        closes(&reports, 3).await[2],
+        Some("router panicked: boom".to_owned())
+    );
+    let mut u = client.stream().await;
+    assert_eq!(u.call(4, "Test.Echo", &EMPTY_MAP).await.0.seq, 4);
+}
+
+/// Runs `ValueReader::next` over a slice, which never blocks.
+fn scan_now(data: &[u8], max: usize) -> Result<Option<Vec<u8>>, ReadError> {
+    let mut r = ValueReader::new(data, max);
+    let mut next = std::pin::pin!(r.next());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    match next.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("a slice never blocks"),
+    }
+}
+
+/// A msgpack length head for `n` in `width` (0 fix, 1 8-bit, 2 16-bit, 3 32-bit); a width that
+/// does not exist for the type or cannot hold `n` falls to the next.
+fn head(
+    width: u8,
+    n: usize,
+    fix: Option<(u8, usize)>,
+    t8: Option<u8>,
+    t16: u8,
+    t32: u8,
+) -> Vec<u8> {
+    match (width, fix, t8) {
+        (0, Some((base, max)), _) if n <= max => vec![base | u8::try_from(n).unwrap()],
+        (0 | 1, _, Some(t)) if n <= 0xff => vec![t, u8::try_from(n).unwrap()],
+        (0..=2, _, _) if n <= 0xffff => {
+            [&[t16][..], &u16::try_from(n).unwrap().to_be_bytes()].concat()
+        }
+        _ => [&[t32][..], &u32::try_from(n).unwrap().to_be_bytes()].concat(),
+    }
+}
+
+/// Valid msgpack of the wire format in every width, nested.
+fn msgpack() -> impl Strategy<Value = Vec<u8>> {
+    let single = any::<u8>().prop_filter(
+        "single-byte forms",
+        |b| matches!(b, 0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff),
+    );
+    let widths = vec![
+        (0xcc, 1),
+        (0xcd, 2),
+        (0xce, 4),
+        (0xcf, 8),
+        (0xd0, 1),
+        (0xd1, 2),
+        (0xd2, 4),
+        (0xd3, 8),
+        (0xca, 4),
+        (0xcb, 8),
+    ];
+    let number = (prop::sample::select(widths), any::<[u8; 8]>())
+        .prop_map(|((tag, n), b): ((u8, usize), [u8; 8])| [&[tag][..], &b[..n]].concat());
+    let raw = (
+        0u8..4,
+        any::<bool>(),
+        proptest::collection::vec(any::<u8>(), 0..40),
+    )
+        .prop_map(|(w, bin, data)| {
+            let mut v = if bin {
+                head(w.max(1), data.len(), None, Some(0xc4), 0xc5, 0xc6)
+            } else {
+                head(w, data.len(), Some((0xa0, 31)), Some(0xd9), 0xda, 0xdb)
+            };
+            v.extend(data);
+            v
+        });
+    let leaf = prop_oneof![single.prop_map(|b| vec![b]), number, raw];
+    leaf.prop_recursive(4, 64, 8, |inner| {
+        prop_oneof![
+            (0u8..4, proptest::collection::vec(inner.clone(), 0..8)).prop_map(|(w, items)| {
+                let h = head(w, items.len(), Some((0x90, 15)), None, 0xdc, 0xdd);
+                [h, items.concat()].concat()
+            }),
+            (0u8..4, proptest::collection::vec(inner, 0..12)).prop_map(|(w, kv)| {
+                let n = kv.len() / 2;
+                let h = head(w, n, Some((0x80, 15)), None, 0xde, 0xdf);
+                [h, kv[..2 * n].concat()].concat()
+            }),
+        ]
+    })
+}
+
+/// An extension tag, which the scanner refuses at once and the codec only once it is whole.
+fn is_ext(tag: u8) -> bool {
+    matches!(tag, 0xc7..=0xc9 | 0xd4..=0xd8)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    // req: ARC-6
+    #[test]
+    fn scanner_agrees_with_the_codec_on_valid_values(
+        v in msgpack(),
+        tail in proptest::collection::vec(any::<u8>(), 0..8),
+    ) {
+        let data = [v.clone(), tail].concat();
+        let (_, used) =
+            kiyome_codec::from_slice_partial::<serde::de::IgnoredAny>(&data).unwrap();
+        prop_assert_eq!(used, v.len());
+        prop_assert_eq!(scan_now(&data, 1 << 20).unwrap(), Some(v.clone()));
+        prop_assert_eq!(scan_now(&v, v.len()).unwrap(), Some(v.clone()));
+        prop_assert!(
+            matches!(scan_now(&v, v.len() - 1), Err(ReadError::TooLarge { .. })),
+            "max = len - 1"
+        );
+        for cut in 1..v.len() {
+            prop_assert!(
+                matches!(scan_now(&v[..cut], 1 << 20), Err(ReadError::Truncated)),
+                "prefix {}", cut
+            );
+        }
+    }
+
+    // req: ARC-6
+    #[test]
+    fn scanner_agrees_with_the_codec_on_random_bytes(
+        bytes in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let codec = kiyome_codec::from_slice_partial::<serde::de::IgnoredAny>(&bytes);
+        let scan = scan_now(&bytes, 1 << 20);
+        let agree = match (&scan, &codec) {
+            (Ok(Some(v)), Ok((_, used))) => v.len() == *used,
+            (Ok(None), _) => bytes.is_empty(),
+            // A size announced past the cap fails before its bytes arrive, whatever follows.
+            (Err(ReadError::TooLarge { .. }), Err(_))
+            | (Err(ReadError::Truncated), Err(kiyome_codec::Error::Truncated))
+            | (_, Err(kiyome_codec::Error::TooDeep(_))) => true,
+            (Err(ReadError::Invalid(kiyome_codec::Error::InvalidTag(t))), Err(e)) => {
+                is_ext(*t) || *e == kiyome_codec::Error::InvalidTag(*t)
+            }
+            _ => false,
+        };
+        prop_assert!(agree, "scanner {:?}, codec {:?}", scan, codec);
+    }
 }

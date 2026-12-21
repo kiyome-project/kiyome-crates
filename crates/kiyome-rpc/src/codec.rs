@@ -2,9 +2,11 @@
 //! byte stream into whole msgpack values under a size cap.
 
 use std::io;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The body of an error reply: an empty map (`rpc.md` §3.1).
 pub const EMPTY_MAP: [u8; 1] = [0x80];
@@ -51,10 +53,13 @@ pub enum ReadError {
     /// The stream failed.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The shared buffer budget cannot cover the bytes read ([`ValueReader::with_budget`]).
+    #[error("buffer budget exhausted")]
+    OverBudget,
 }
 
-/// Bytes asked of the stream per read.
-const READ_CHUNK: usize = 8 * 1024;
+/// The most bytes one read takes from the stream.
+pub(crate) const READ_CHUNK: usize = 8 * 1024;
 
 /// Reads consecutive msgpack values from a stream, each at most `max_value` bytes.
 ///
@@ -65,14 +70,24 @@ const READ_CHUNK: usize = 8 * 1024;
 pub struct ValueReader<R> {
     io: R,
     max_value: usize,
-    /// The current value's prefix, then bytes not scanned yet.
+    /// Values already returned, the current value's prefix, then bytes not scanned yet.
     buf: Vec<u8>,
-    /// Bytes of `buf` scanned as part of the current value.
+    /// Where the current value starts in `buf`.
+    start: usize,
+    /// Where the scan of the current value stands in `buf`.
     pos: usize,
     /// Values still to be scanned: the current one and the items its open arrays and maps owe.
     left: u64,
     /// Payload bytes of the last tag still to be skipped.
     skip: u64,
+    /// The budget, and the part of it this reader holds.
+    budget: Option<Arc<Semaphore>>,
+    held: Option<OwnedSemaphorePermit>,
+    /// Bytes returned since the last read; the caller's copies, counted until then.
+    handed: usize,
+    /// Bytes moved by compaction, for the linear-cost test.
+    #[cfg(test)]
+    moved: usize,
 }
 
 impl<R: AsyncRead + Unpin> ValueReader<R> {
@@ -82,10 +97,30 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
             io,
             max_value,
             buf: Vec::new(),
+            start: 0,
             pos: 0,
             left: 1,
             skip: 0,
+            budget: None,
+            held: None,
+            handed: 0,
+            #[cfg(test)]
+            moved: 0,
         }
+    }
+
+    /// Counts what this reader buffers against `budget`, one permit per byte: the bytes read and
+    /// not yet released, plus each returned value until the next read from the stream (the
+    /// caller is expected to drop it by then). When the budget cannot cover a read, [`next`]
+    /// fails with [`ReadError::OverBudget`] at once rather than wait, so readers sharing a budget
+    /// cannot deadlock on each other. A read takes at most 8 KiB, which may be buffered
+    /// before it is counted.
+    ///
+    /// [`next`]: ValueReader::next
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<Semaphore>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// The stream, for writing replies.
@@ -100,20 +135,75 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
         loop {
             if self.scan()? {
-                let rest = self.buf.split_off(self.pos);
-                let value = std::mem::replace(&mut self.buf, rest);
-                (self.pos, self.left, self.skip) = (0, 1, 0);
+                let value = self
+                    .buf
+                    .get(self.start..self.pos)
+                    .unwrap_or_default()
+                    .to_vec();
+                self.start = self.pos;
+                (self.left, self.skip) = (1, 0);
+                self.handed += value.len();
+                self.charge()?;
                 return Ok(Some(value));
             }
+            self.compact();
+            self.charge()?;
             self.buf.reserve(READ_CHUNK);
-            if self.io.read_buf(&mut self.buf).await? == 0 {
+            let mut read = (&mut self.io).take(READ_CHUNK as u64);
+            if read.read_buf(&mut self.buf).await? == 0 {
                 return if self.buf.is_empty() {
                     Ok(None)
                 } else {
                     Err(ReadError::Truncated)
                 };
             }
+            self.charge()?;
         }
+    }
+
+    /// Drops the returned values from the buffer; called only before a read, so each byte is
+    /// moved at most once per value it belongs to.
+    fn compact(&mut self) {
+        if self.start > 0 {
+            #[cfg(test)]
+            {
+                self.moved += self.buf.len() - self.start;
+            }
+            self.buf.drain(..self.start);
+            self.pos -= self.start;
+            self.start = 0;
+            // After a large value, give its memory back.
+            let keep = self.buf.len() + READ_CHUNK;
+            if self.buf.capacity() > 2 * keep {
+                self.buf.shrink_to(keep);
+            }
+        }
+        self.handed = 0;
+    }
+
+    /// Holds exactly the budget the buffer and the returned values need.
+    fn charge(&mut self) -> Result<(), ReadError> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        let need = self.buf.len() + self.handed;
+        let held = self
+            .held
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        if need > held {
+            let more = u32::try_from(need - held).map_err(|_| ReadError::OverBudget)?;
+            let permit = Arc::clone(budget)
+                .try_acquire_many_owned(more)
+                .map_err(|_| ReadError::OverBudget)?;
+            match &mut self.held {
+                Some(h) => h.merge(permit),
+                None => self.held = Some(permit),
+            }
+        } else if let Some(h) = &mut self.held {
+            drop(h.split(held - need));
+        }
+        Ok(())
     }
 
     /// Scans the buffered bytes; `true` once the current value is complete.
@@ -146,7 +236,7 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
                 Kind::Items(per) => self.left += n * per,
             }
             // Every value owed takes at least one byte, so this bounds the value before it arrives.
-            if self.pos as u64 + self.skip + self.left > self.max_value as u64 {
+            if (self.pos - self.start) as u64 + self.skip + self.left > self.max_value as u64 {
                 return Err(ReadError::TooLarge {
                     limit: self.max_value,
                 });
@@ -185,4 +275,39 @@ fn tag_shape(tag: u8) -> Option<(usize, u64, Kind)> {
         0xdf => (4, 0, Items(2)),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::ValueReader;
+
+    // req: ARC-6
+    #[test]
+    fn pipelined_small_values_move_each_byte_once() {
+        // 20000 three-byte values ([1, 2]) arriving in 8 KiB reads.
+        let data = [0x92, 1, 2].repeat(20_000);
+        let mut r = ValueReader::new(&data[..], 16);
+        let mut values = 0;
+        loop {
+            let mut next = pin!(r.next());
+            let Poll::Ready(v) = next.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("a slice never blocks");
+            };
+            if v.unwrap().is_none() {
+                break;
+            }
+            values += 1;
+        }
+        assert_eq!(values, 20_000);
+        // Compaction moves only the partial value at the end of a read: at most 2 bytes per
+        // read. Copying the unread tail after every value would move about 600 MB here.
+        assert!(
+            r.moved <= 2 * data.len().div_ceil(super::READ_CHUNK),
+            "{}",
+            r.moved
+        );
+    }
 }
