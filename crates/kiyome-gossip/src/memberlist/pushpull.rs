@@ -168,6 +168,7 @@ pub struct Merge {
 
 /// A request read from a stream (gossip.md §8.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamRequest {
     /// pushPull (§10.10).
     PushPull(PushPull),

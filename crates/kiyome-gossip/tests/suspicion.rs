@@ -9,8 +9,8 @@
 
 use std::time::Duration;
 
-use kiyome_gossip::awareness::Awareness;
-use kiyome_gossip::suspicion::{Suspicion, SuspicionParams, bounds};
+use kiyome_gossip::internals::awareness::Awareness;
+use kiyome_gossip::internals::suspicion::{Suspicion, SuspicionParams, bounds};
 use proptest::prelude::*;
 
 const S: Duration = Duration::from_secs(1);

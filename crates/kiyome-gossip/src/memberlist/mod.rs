@@ -1,6 +1,6 @@
 //! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3), the
 //! push/pull and stream messages (`pushpull`), and the async [`Memberlist`] shell that runs the
-//! core over a [`Transport`].
+//! core over a [`Transport`](crate::Transport).
 
 mod core;
 mod pushpull;
@@ -15,10 +15,8 @@ pub use self::pushpull::{
     decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull, merge_peers,
     parse_join_addr, stream_reply_for_error, verify_push_pull,
 };
-pub use self::shell::{JoinError, KeyringHandle, LeaveError, Memberlist, MetaError, StartError};
-pub use crate::config::{ConfigError, MemberlistConfig, Timings};
+pub use self::shell::{JoinError, LeaveError, Memberlist, MetaError, StartError};
 use crate::members::{Member, MemberEvent};
-pub use crate::transport::{TokioTransport, Transport};
 
 /// What the layer above memberlist (Serf, M4b-2) plugs in. Synchronous, called under the
 /// core's lock, except [`Delegate::local_state`] and [`Delegate::notify_merge`], which the

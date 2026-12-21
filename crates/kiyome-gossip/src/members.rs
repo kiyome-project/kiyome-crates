@@ -40,6 +40,7 @@ pub struct Member {
 
 /// A member event (gossip.md §10.6 "Events").
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MemberEvent {
     /// The member became alive from dead, left or unknown.
     Join(Member),

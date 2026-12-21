@@ -13,19 +13,17 @@ mod support;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use kiyome_core::Env;
-use kiyome_gossip::frame::{Framing, Label};
-use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::memberlist::{
-    Delegate, JoinError, Memberlist, MemberlistConfig, PushPull, TokioTransport, Transport,
-    encode_push_pull,
-};
-use kiyome_gossip::members::{Member, MemberEvent, MemberState};
-use kiyome_gossip::suspicion::{SuspicionParams, bounds};
-use kiyome_gossip::wire;
+use kiyome_gossip::internals::frame::{Framing, Label};
+use kiyome_gossip::internals::members::{Member, MemberEvent, MemberState};
+use kiyome_gossip::internals::suspicion::{SuspicionParams, bounds};
+use kiyome_gossip::internals::wire;
+use kiyome_gossip::internals::{PushPull, encode_push_pull};
+use kiyome_gossip::{Delegate, JoinError, Memberlist, MemberlistConfig, TokioTransport, Transport};
+use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use support::{Cluster, PORT, Recorder, S, Spec, TICK, VSN, addr, alive_msg, plain, test_lan};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -60,10 +58,7 @@ fn key(b: u8) -> SecretKey {
 
 /// Its own keyring per member, so a rotation on one does not reach the others.
 fn encrypted(k: &SecretKey) -> Framing {
-    Framing {
-        keyring: Some(Arc::new(RwLock::new(Keyring::new(Vec::new(), k.clone())))),
-        ..plain()
-    }
+    plain().with_keyring(KeyringHandle::new(Keyring::new(Vec::new(), k.clone())))
 }
 
 // req: WIRE-002
@@ -346,11 +341,7 @@ fn encrypted_pool_rejects_plaintext() {
         ..Spec::new("n3")
     });
     c.add(Spec {
-        framing: Framing {
-            verify_incoming: false,
-            verify_outgoing: false,
-            ..encrypted(&k1)
-        },
+        framing: encrypted(&k1).with_verify(false, false),
         seed: 4,
         ..Spec::new("n4")
     });
@@ -435,10 +426,7 @@ fn keyring_rotation_keeps_membership() {
 // req: WIRE-006
 #[test]
 fn labelled_pool_ignores_unlabelled_member() {
-    let labelled = Framing {
-        label: Some(Label::new("pool-a").unwrap()),
-        ..plain()
-    };
+    let labelled = plain().with_label(Label::new("pool-a").unwrap());
     let mut c = Cluster::new(TICK);
     for i in 0..3 {
         c.add(Spec {
@@ -995,7 +983,7 @@ fn leave_reports_a_stop_while_waiting() {
         };
         tokio::join!(ml.leave(3600 * S), cancel).0
     });
-    assert_eq!(r, Err(kiyome_gossip::memberlist::LeaveError::Stopped));
+    assert_eq!(r, Err(kiyome_gossip::LeaveError::Stopped));
 }
 
 /// A ping request on a stream, sealed plain.
@@ -1088,10 +1076,7 @@ fn send_large_body(chunk: usize) -> usize {
             ..PushPull::default()
         };
         // Uncompressed, so the body really is 3 MiB on the wire.
-        let raw = Framing {
-            compression: false,
-            ..plain()
-        };
+        let raw = plain().with_compression(false);
         let body = raw.seal_stream(&encode_push_pull(&pp)).unwrap();
         let mut s = turmoil::net::TcpStream::connect(to).await?;
         for part in body.chunks(chunk) {

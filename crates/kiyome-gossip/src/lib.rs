@@ -58,18 +58,71 @@
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.
 
-pub mod awareness;
-pub mod config;
-pub mod frame;
-pub mod keyring;
-pub mod limits;
-pub mod lzw;
-pub mod memberlist;
-pub mod members;
-pub mod queue;
-pub mod suspicion;
-pub mod transport;
-pub mod wire;
+mod awareness;
+mod config;
+mod frame;
+mod keyring;
+mod limits;
+mod lzw;
+mod memberlist;
+mod members;
+mod queue;
+mod suspicion;
+mod transport;
+mod wire;
 
+pub use config::{ConfigError, MemberlistConfig, Timings};
+pub use frame::{Framing, Label, LabelError};
+pub use keyring::{
+    KeyError, Keyring, KeyringError, KeyringFileError, KeyringHandle, SecretKey, read_keyring_file,
+    write_keyring_file,
+};
 pub use limits::Limits;
-pub use wire::{Msg, Vsn, WireError};
+pub use memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, StartError};
+pub use members::{Member, MemberEvent};
+pub use transport::{TokioTransport, Transport};
+pub use wire::{MemberState, Vsn};
+
+/// The sans-I/O core, the wire and the framing, for this crate's tests and fuzzing. Not part of
+/// the stable API: anything here may change in any release (ruling M4b-Q85).
+#[doc(hidden)]
+pub mod internals {
+    pub use crate::memberlist::{
+        AddrError, Core, Merge, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest,
+        Transmit, decode_push_pull, decode_push_pull_reply, decode_stream_request,
+        encode_push_pull, merge_peers, parse_join_addr, stream_reply_for_error, verify_push_pull,
+    };
+
+    /// Awareness (gossip.md §10.4).
+    pub mod awareness {
+        pub use crate::awareness::*;
+    }
+    /// Packet and stream framing (gossip.md §8.2–§8.6).
+    pub mod frame {
+        pub use crate::frame::*;
+    }
+    /// The keyring and AES-GCM (gossip.md §8.5).
+    pub mod keyring {
+        pub use crate::keyring::*;
+    }
+    /// LZW (gossip.md §8.4).
+    pub mod lzw {
+        pub use crate::lzw::*;
+    }
+    /// The member table (gossip.md §10).
+    pub mod members {
+        pub use crate::members::*;
+    }
+    /// The broadcast queue (gossip.md §11).
+    pub mod queue {
+        pub use crate::queue::*;
+    }
+    /// Suspicion timers (gossip.md §10.5).
+    pub mod suspicion {
+        pub use crate::suspicion::*;
+    }
+    /// The wire messages (gossip.md §8.1).
+    pub mod wire {
+        pub use crate::wire::*;
+    }
+}

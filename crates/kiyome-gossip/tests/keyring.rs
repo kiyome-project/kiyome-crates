@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use kiyome_gossip::keyring::{
+use kiyome_gossip::internals::keyring::{
     KeyError, Keyring, KeyringError, KeyringFileError, OpenError, SecretKey, overhead,
     read_keyring_file, write_keyring_file,
 };

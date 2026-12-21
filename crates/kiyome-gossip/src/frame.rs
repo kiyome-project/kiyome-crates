@@ -7,11 +7,11 @@
 //! which carries the label header, and the `_reply` forms, which do not.
 
 use std::io;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::RwLockReadGuard;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::keyring::{Keyring, OpenError, SealError, overhead};
+use crate::keyring::{Keyring, KeyringHandle, OpenError, SealError, overhead};
 use crate::limits::Limits;
 use crate::lzw::{DecompressError, lzw_compress, lzw_decompress};
 use crate::wire::{
@@ -56,13 +56,14 @@ impl Label {
 #[error("a label is 1 to 255 bytes, not {0}")]
 pub struct LabelError(pub usize);
 
-/// The framing settings of one pool.
+/// The framing settings of one pool. Build it with [`Framing::new`] and the `with_` setters.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Framing {
     /// The label; `None` accepts only unlabelled packets and streams (gossip.md §8.2 step 1).
     pub label: Option<Label>,
     /// The keyring; encryption is on while it holds a key (gossip.md §8.2 step 2).
-    pub keyring: Option<Arc<RwLock<Keyring>>>,
+    pub keyring: Option<KeyringHandle>,
     /// Drop what does not decrypt (gossip.md §8.2 step 2, §8.5).
     pub verify_incoming: bool,
     /// Encrypt what is sent; off sends plaintext (gossip.md §8.5).
@@ -76,7 +77,7 @@ pub struct Framing {
 /// Why a datagram was dropped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum Drop {
+pub enum PacketDrop {
     /// A label header of length 0, a truncated one, or a label that is not ours (§8.2 step 1).
     #[error("unacceptable packet label")]
     BadLabel,
@@ -169,7 +170,63 @@ fn io_error(e: io::Error) -> StreamError {
     }
 }
 
+impl Default for Framing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Framing {
+    /// No label and no keyring, both verification flags on and compression on (gossip.md
+    /// §9.1), and the default [`Limits`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            label: None,
+            keyring: None,
+            verify_incoming: true, // gossip.md §9.1 Verify incoming
+            verify_outgoing: true, // gossip.md §9.1 Verify outgoing
+            compression: true,     // gossip.md §9.1 Compression
+            limits: Limits::default(),
+        }
+    }
+
+    /// With `label`.
+    #[must_use]
+    pub fn with_label(mut self, label: Label) -> Self {
+        self.label = Some(label);
+        self
+    }
+
+    /// With `keyring`.
+    #[must_use]
+    pub fn with_keyring(mut self, keyring: KeyringHandle) -> Self {
+        self.keyring = Some(keyring);
+        self
+    }
+
+    /// With the incoming and outgoing verification flags.
+    #[must_use]
+    pub fn with_verify(mut self, incoming: bool, outgoing: bool) -> Self {
+        self.verify_incoming = incoming;
+        self.verify_outgoing = outgoing;
+        self
+    }
+
+    /// With compression on or off.
+    #[must_use]
+    pub fn with_compression(mut self, compression: bool) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// With `limits`.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     fn label_bytes(&self) -> &[u8] {
         self.label.as_ref().map_or(&[], Label::as_bytes)
     }
@@ -183,14 +240,9 @@ impl Framing {
         }
     }
 
-    /// The keyring while it holds a key (gossip.md §8.2 step 2). A poisoned lock still holds a
-    /// whole keyring, since its writers only add, move or remove keys.
+    /// The keyring while it holds a key (gossip.md §8.2 step 2).
     fn ring(&self) -> Option<RwLockReadGuard<'_, Keyring>> {
-        let ring = self
-            .keyring
-            .as_ref()?
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let ring = self.keyring.as_ref()?.read();
         (!ring.keys().is_empty()).then_some(ring)
     }
 
@@ -223,11 +275,11 @@ impl Framing {
     /// or compound (§8.2 step 3).
     ///
     /// # Errors
-    /// [`Drop`] for a packet that is dropped whole.
-    pub fn open_packet(&self, buf: &[u8]) -> Result<Vec<Vec<u8>>, Drop> {
-        let (label, rest) = split_label(buf).ok_or(Drop::BadLabel)?;
+    /// [`PacketDrop`] for a packet that is dropped whole.
+    pub fn open_packet(&self, buf: &[u8]) -> Result<Vec<Vec<u8>>, PacketDrop> {
+        let (label, rest) = split_label(buf).ok_or(PacketDrop::BadLabel)?;
         if label != self.label_bytes() {
-            return Err(Drop::BadLabel);
+            return Err(PacketDrop::BadLabel);
         }
         let opened: Vec<u8>;
         let mut msg = rest;
@@ -242,9 +294,9 @@ impl Framing {
                 // than 0 or 1 are `Plaintext`, a failed open is `Decrypt`; §8.2 step 2 drops
                 // both alike.
                 Err(OpenError::TooShort | OpenError::UnknownVersion(_)) => {
-                    return Err(Drop::Plaintext);
+                    return Err(PacketDrop::Plaintext);
                 }
-                Err(_) => return Err(Drop::Decrypt),
+                Err(_) => return Err(PacketDrop::Decrypt),
             }
         }
         // gossip.md §8.2 step 3: `[12][crc32 BE]` when at least 5 bytes follow the 12.
@@ -252,7 +304,7 @@ impl Framing {
             && !body.is_empty()
         {
             if crc32(body) != u32::from_be_bytes([*a, *b, *c, *d]) {
-                return Err(Drop::BadCrc);
+                return Err(PacketDrop::BadCrc);
             }
             msg = body;
         }
@@ -274,22 +326,22 @@ impl Framing {
         depth: usize,
         budget: &mut usize,
         leaves: &mut Vec<Vec<u8>>,
-    ) -> Result<(), Drop> {
-        let &kind = msg.first().ok_or(Drop::Truncated)?;
+    ) -> Result<(), PacketDrop> {
+        let &kind = msg.first().ok_or(PacketDrop::Truncated)?;
         if kind != COMPOUND && kind != COMPRESS {
             leaves.push(msg.to_vec());
             return Ok(());
         }
         // ruling: M4b-Q5 — at most `max_nesting` levels of compress and compound.
         if depth >= self.limits.max_nesting {
-            return Err(Drop::TooDeep);
+            return Err(PacketDrop::TooDeep);
         }
         if kind == COMPOUND {
             for part in split_compound(msg)? {
                 self.unpack(part, depth + 1, budget, leaves)?;
             }
         } else {
-            let inner = decompress(msg, *budget, Drop::BadAlgo, Drop::Decompress)?;
+            let inner = decompress(msg, *budget, PacketDrop::BadAlgo, PacketDrop::Decompress)?;
             *budget = budget.saturating_sub(inner.len());
             self.unpack(&inner, depth + 1, budget, leaves)?;
         }
@@ -499,13 +551,13 @@ fn split_label(buf: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// The parts of `[7][n u8][n × length u16 BE][bodies...]` (gossip.md §8.2 step 4). A short tail
 /// keeps the complete leading parts.
-fn split_compound(msg: &[u8]) -> Result<Vec<&[u8]>, Drop> {
+fn split_compound(msg: &[u8]) -> Result<Vec<&[u8]>, PacketDrop> {
     let [_, n, rest @ ..] = msg else {
-        return Err(Drop::Truncated);
+        return Err(PacketDrop::Truncated);
     };
     let (lens, mut bodies) = rest
         .split_at_checked(2 * usize::from(*n))
-        .ok_or(Drop::Truncated)?;
+        .ok_or(PacketDrop::Truncated)?;
     let mut parts = Vec::with_capacity(usize::from(*n));
     for len in lens.as_chunks::<2>().0 {
         let len = usize::from(u16::from_be_bytes(*len));

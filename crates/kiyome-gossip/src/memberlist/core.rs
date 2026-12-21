@@ -27,6 +27,7 @@ use crate::wire::{self, Ack, Alive, IndirectPing, Msg, Nack, Ping, Suspect, USER
 
 /// Work for the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transmit {
     /// Send a datagram.
     Packet {

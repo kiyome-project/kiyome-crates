@@ -9,13 +9,10 @@
     clippy::indexing_slicing
 )] // test-only crate
 
-use std::sync::{Arc, RwLock};
-
-use kiyome_gossip::Limits;
-use kiyome_gossip::frame::{Drop, Framing, Label, StreamError, compound};
-use kiyome_gossip::keyring::{Keyring, SecretKey};
-use kiyome_gossip::lzw::{DecompressError, lzw_compress, lzw_decompress};
-use kiyome_gossip::wire::{self, Compress, Msg, Ping, decode, encode};
+use kiyome_gossip::internals::frame::{Framing, Label, PacketDrop, StreamError, compound};
+use kiyome_gossip::internals::lzw::{DecompressError, lzw_compress, lzw_decompress};
+use kiyome_gossip::internals::wire::{self, Compress, Msg, Ping, decode, encode};
+use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use proptest::prelude::*;
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -84,13 +81,16 @@ fn framing(
     verify: bool,
     compression: bool,
 ) -> Framing {
-    Framing {
-        label: label.map(|l| Label::new(l.to_vec()).unwrap()),
-        keyring: key.map(|k| Arc::new(RwLock::new(Keyring::new(vec![], k.clone())))),
-        verify_incoming: verify,
-        verify_outgoing: verify,
-        compression,
-        limits: Limits::default(),
+    let f = Framing::new()
+        .with_verify(verify, verify)
+        .with_compression(compression);
+    let f = match label {
+        Some(l) => f.with_label(Label::new(l.to_vec()).unwrap()),
+        None => f,
+    };
+    match key {
+        Some(k) => f.with_keyring(KeyringHandle::new(Keyring::new(vec![], k.clone()))),
+        None => f,
     }
 }
 
@@ -163,7 +163,7 @@ fn opens_each_captured_framing_case() {
     }
     assert_eq!(
         plain().open_packet(&udp_request("crc_bad")),
-        Err(Drop::BadCrc)
+        Err(PacketDrop::BadCrc)
     );
 }
 
@@ -303,7 +303,7 @@ fn lzw_bomb_stops_at_the_limit() {
     let packet = compress_msg(&[&[wire::USER][..], &vec![0u8; 1 << 20]].concat());
     assert_eq!(
         plain().open_packet(&packet),
-        Err(Drop::Decompress(DecompressError::TooLarge))
+        Err(PacketDrop::Decompress(DecompressError::TooLarge))
     );
     // Garbage is a typed error, not a panic.
     assert_eq!(
@@ -322,9 +322,12 @@ fn truncated_compound_keeps_complete_parts() {
     let leaves = plain().open_packet(cut).unwrap();
     assert_eq!(leaves, parts[..2]);
     // No room for the length table, or not even the count: nothing to keep.
-    assert_eq!(plain().open_packet(&whole[..5]), Err(Drop::Truncated));
-    assert_eq!(plain().open_packet(&[wire::COMPOUND]), Err(Drop::Truncated));
-    assert_eq!(plain().open_packet(&[]), Err(Drop::Truncated));
+    assert_eq!(plain().open_packet(&whole[..5]), Err(PacketDrop::Truncated));
+    assert_eq!(
+        plain().open_packet(&[wire::COMPOUND]),
+        Err(PacketDrop::Truncated)
+    );
+    assert_eq!(plain().open_packet(&[]), Err(PacketDrop::Truncated));
 }
 
 // req: WIRE-002
@@ -361,7 +364,7 @@ fn deeply_nested_packet_is_dropped() {
         if level <= 4 {
             assert_eq!(opened, Ok(vec![msg.clone()]), "level {level}");
         } else {
-            assert_eq!(opened, Err(Drop::TooDeep), "level {level}");
+            assert_eq!(opened, Err(PacketDrop::TooDeep), "level {level}");
         }
     }
 }
@@ -390,7 +393,7 @@ fn crc_inside_compress_is_unsupported() {
     .unwrap();
     assert_eq!(
         plain().open_packet(&[&[wire::COMPRESS][..], &body].concat()),
-        Err(Drop::BadAlgo(1))
+        Err(PacketDrop::BadAlgo(1))
     );
 }
 
@@ -411,7 +414,11 @@ fn label_rules_drop_mismatches() {
         (&unlabelled, with(&[244, 1, b'x'])), // a label to an unlabelled node
         (&labelled, msg.clone()),             // no label to a labelled node
     ] {
-        assert_eq!(f.open_packet(&bytes), Err(Drop::BadLabel), "{bytes:?}");
+        assert_eq!(
+            f.open_packet(&bytes),
+            Err(PacketDrop::BadLabel),
+            "{bytes:?}"
+        );
         assert!(
             matches!(read(f, &bytes), Err(StreamError::BadLabel)),
             "{bytes:?}"
@@ -453,16 +460,16 @@ fn verify_incoming_drops_plaintext() {
     // A ping starts with 0, which reads as encryption version 0 that no key opens.
     assert_eq!(
         f.open_packet(&ping(1, "a-node-of-twenty-bytes")),
-        Err(Drop::Decrypt)
+        Err(PacketDrop::Decrypt)
     );
     // Shorter than version, nonce and tag (29 bytes, §8.5): not an encrypted message.
-    assert_eq!(f.open_packet(&ping(1, "a")), Err(Drop::Plaintext));
+    assert_eq!(f.open_packet(&ping(1, "a")), Err(PacketDrop::Plaintext));
     // A compound starts with 7, which is no encryption version at all.
     let packet = compound(&[ping(1, "a")]).remove(0);
-    assert_eq!(f.open_packet(&packet), Err(Drop::Plaintext));
+    assert_eq!(f.open_packet(&packet), Err(PacketDrop::Plaintext));
     let stranger = framing(None, Some(&key(32)), true, false);
     let sealed = stranger.seal_packet(&ping(1, "a")).unwrap();
-    assert_eq!(f.open_packet(&sealed), Err(Drop::Decrypt));
+    assert_eq!(f.open_packet(&sealed), Err(PacketDrop::Decrypt));
     assert_eq!(
         f.open_packet(&f.seal_packet(&ping(1, "a")).unwrap()),
         Ok(vec![ping(1, "a")])
