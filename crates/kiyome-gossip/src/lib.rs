@@ -4,6 +4,15 @@
 //! The product passes every product value (node name, timings, tags, label, keys); this crate
 //! holds no product constant. [`Limits`] defaults to the library limits of §8.7,
 //! which both products share.
+//!
+//! # Accepted risks
+//!
+//! - **Incarnation wrap** (rulings M4b-Q12, M4b-Q33). Incarnations wrap as Go's `uint32`. A
+//!   forged `alive`, `suspect` or `dead` at `u32::MAX` leaves its victim unable to refute (the
+//!   refute wraps to 0, which peers ignore) until peers reap it, and a `set_meta` at
+//!   `u32::MAX` is lost the same way. Wrap-aware comparison would diverge from the reference.
+//!   A sender that can inject gossip can already declare any node dead; gossip encryption
+//!   with `verify_incoming` is the defence.
 
 pub mod awareness;
 pub mod frame;
