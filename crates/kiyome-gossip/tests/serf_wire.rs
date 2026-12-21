@@ -320,8 +320,16 @@ fn decodes_captured_push_pull_state() {
         })
     );
     assert_eq!(s.events.iter().filter(|e| e.is_some()).count(), 1);
-    // Not byte-exact: Go writes `StatusLTimes` in random order.
+    // Byte-exact up to `StatusLTimes`, the last key, whose map Go writes in random order.
     let again = encode_serf(&msg);
+    let status_key = key("StatusLTimes");
+    let at = pp
+        .user_state
+        .windows(status_key.len())
+        .position(|w| w == status_key)
+        .unwrap()
+        + status_key.len();
+    assert_eq!(again[..at], pp.user_state[..at]);
     assert_eq!(again.len(), pp.user_state.len());
     assert_eq!(decode_serf(&again).unwrap(), msg);
 }
@@ -355,20 +363,96 @@ fn decodes_captured_encrypted_join_state() {
     );
 }
 
+fn string_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// Consul writes its tag map in random order (Go map), so a re-encoding has the captured
+/// length and the same tags, not the same bytes.
+fn assert_tags_re_encode(meta: &[u8], want: &BTreeMap<String, String>) {
+    let tags = decode_tags(meta);
+    assert_eq!(&tags, want);
+    let again = encode_tags(&tags, 512).unwrap();
+    assert_eq!(again.len(), meta.len());
+    assert_eq!(decode_tags(&again), tags);
+}
+
 // req: WIRE-002
 #[test]
 fn captured_client_tags_round_trip() {
     // gossip.md §4: a client carries only role, dc, segment, id, vsn, vsn_min, vsn_max, build.
+    // client4's own alive, as Consul encoded it.
     let meta = RX
         .iter()
         .find_map(|m| match m {
-            Msg::Alive(a) => Some(a.meta.clone()),
+            Msg::Alive(a) if a.node == "client4" => Some(a.meta.clone()),
             _ => None,
         })
         .unwrap();
-    assert_eq!(meta[0], 0xff);
-    let tags = decode_tags(&meta);
-    let want: BTreeMap<String, String> = [
+    assert_eq!((meta.len(), &meta[..2]), (117, &[0xff, 0x88][..]));
+    let want = string_map(&[
+        ("build", "2.1.1:294ca169"),
+        ("dc", "dc1"),
+        ("id", "1a7edda5-527f-04d0-5c23-b70dd9188d9b"),
+        ("role", "node"),
+        ("segment", ""),
+        ("vsn", "2"),
+        ("vsn_max", "3"),
+        ("vsn_min", "2"),
+    ]);
+    assert_tags_re_encode(&meta, &want);
+}
+
+// req: WIRE-002
+#[test]
+fn captured_server_tags_round_trip() {
+    // gossip.md §4: the 16 LAN server tags, from server1's node entry of the join reply.
+    let pp = decode_push_pull(
+        &unhex(&data("serf-encrypted-pushpull-join-response.plain.hex")),
+        &Limits::default(),
+    )
+    .unwrap();
+    let meta = &pp.nodes.iter().find(|n| n.name == "server1").unwrap().meta;
+    assert_eq!(
+        (meta.len(), &meta[..4]),
+        (215, &[0xff, 0xde, 0x00, 0x10][..])
+    );
+    let want = string_map(&[
+        ("acls", "0"),
+        ("bootstrap", "1"),
+        ("build", "2.1.1:294ca169"),
+        ("dc", "dc1"),
+        ("ft_fs", "1"),
+        ("ft_si", "1"),
+        ("grpc_tls_port", "8503"),
+        ("id", "7d38d5e6-ad15-132f-a847-de94c474e685"),
+        ("port", "8300"),
+        ("raft_vsn", "3"),
+        ("role", "consul"),
+        ("segment", ""),
+        ("vsn", "2"),
+        ("vsn_max", "3"),
+        ("vsn_min", "2"),
+        ("wan_join_port", "8302"),
+    ]);
+    assert_tags_re_encode(meta, &want);
+}
+
+// req: WIRE-002
+#[test]
+fn probe_tags_re_encode_byte_exact() {
+    // The probe's own alive (relayed by server1), whose tags it wrote in key order.
+    let meta = RX
+        .iter()
+        .find_map(|m| match m {
+            Msg::Alive(a) if a.node == "probe" => Some(a.meta.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let want = string_map(&[
         ("build", "2.1.1:294ca169"),
         ("dc", "dc1"),
         ("id", "00000000-0000-4000-8000-000000000020"),
@@ -377,11 +461,86 @@ fn captured_client_tags_round_trip() {
         ("vsn", "2"),
         ("vsn_max", "3"),
         ("vsn_min", "2"),
-    ]
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .into();
-    assert_eq!(tags, want);
-    assert_eq!(encode_tags(&tags, 512).unwrap(), meta);
+    ]);
+    assert_eq!(decode_tags(&meta), want);
+    assert_eq!(encode_tags(&want, 512).unwrap(), meta);
+}
+
+// req: WIRE-002
+#[test]
+fn decodes_captured_intents_and_key_response() {
+    // gossip.md §12.2, §12.5: client4's join and leave intents (28 and 35 bytes opened, so 22
+    // and 29 after `[12][crc]` and `[8]`) and the 177-byte `_serf_list-keys` response.
+    let (join, raw) = first(|m| matches!(m, SerfMsg::Join(_)));
+    assert_eq!(
+        join,
+        SerfMsg::Join(JoinIntent {
+            ltime: 3,
+            node: "client4".into(),
+        })
+    );
+    assert_eq!(raw.len(), 22);
+    assert_eq!(encode_serf(&join), raw);
+
+    let (leave, raw) = first(|m| matches!(m, SerfMsg::Leave(_)));
+    assert_eq!(
+        leave,
+        SerfMsg::Leave(LeaveIntent {
+            ltime: 4,
+            node: "client4".into(),
+            prune: false,
+        })
+    );
+    assert_eq!(raw.len(), 29);
+    assert!(contains(&raw, &[&key("Prune")[..], &[0xc2]].concat()));
+    assert_eq!(encode_serf(&leave), raw);
+
+    let (resp, raw) =
+        first(|m| matches!(m, SerfMsg::QueryResponse(r) if r.id == 7004 && r.flags == 0));
+    let SerfMsg::QueryResponse(r) = &resp else {
+        unreachable!()
+    };
+    assert_eq!((r.ltime, r.from.as_str(), r.flags), (6, "server1", 0));
+    assert_eq!((r.payload.len(), r.payload[0]), (130, 8));
+    assert_eq!(raw.len(), 176);
+    assert!(contains(
+        &raw,
+        &[&key("Payload")[..], &[0xda, 0x00, 0x82]].concat()
+    ));
+    assert_eq!(encode_serf(&resp), raw);
+}
+
+// req: WIRE-002
+#[test]
+fn nil_lists_and_maps_decode_as_empty() {
+    // ruling: M4b-Q97 — nil in a list or map field is empty; the crate writes `90`/`80`.
+    let nil_at = |k: &str| [&[0x81][..], &key(k), &[0xc0]].concat();
+    for k in ["StatusLTimes", "LeftMembers", "Events"] {
+        let bytes = [&[2][..], &nil_at(k)].concat();
+        assert_eq!(
+            decode_serf(&bytes).unwrap(),
+            SerfMsg::PushPull(SerfPushPull::default()),
+            "{k}"
+        );
+    }
+    let slot = [&[2, 0x81][..], &key("Events"), &[0x91], &nil_at("Events")].concat();
+    let SerfMsg::PushPull(s) = decode_serf(&slot).unwrap() else {
+        panic!("not a push/pull state")
+    };
+    assert_eq!(s.events, vec![Some(EventSlot::default())]);
+    let record: MemberRecord = kiyome_codec::from_slice(&nil_at("Tags")).unwrap();
+    assert_eq!(record, MemberRecord::default());
+
+    let empty = encode_serf(&SerfMsg::PushPull(SerfPushPull::default()));
+    assert!(contains(
+        &empty,
+        &[&key("LeftMembers")[..], &[0x90]].concat()
+    ));
+    assert!(contains(&empty, &[&key("Events")[..], &[0x90]].concat()));
+    assert!(contains(
+        &empty,
+        &[&key("StatusLTimes")[..], &[0x80]].concat()
+    ));
 }
 
 // req: WIRE-002
@@ -555,7 +714,7 @@ fn decode_serf_refuses_what_it_cannot_read() {
     assert!(matches!(decode_serf(&[9]), Err(SerfWireError::Decode(_))));
 }
 
-// req: ARC-6
+// req: WIRE-002
 #[test]
 fn a_dense_valid_state_fits_the_decode_budget() {
     // ruling: M4b-Q93 — 512 empty slots (`80`) cost two units per byte: a `len` budget would
