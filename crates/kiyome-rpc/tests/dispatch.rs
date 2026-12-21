@@ -306,7 +306,7 @@ async fn on_tokio(
 // req: WIRE-005
 #[tokio::test]
 async fn tokio_net_serves_plain_and_closes_tls_without_config() {
-    // The inner and ALPN rows take effect with TLS (Task 6); here they must not disturb plain bytes.
+    // Without TLS configured, the inner and ALPN rows must not disturb plain bytes.
     let table = DispatchTable::default()
         .byte(0x04, Action::Serve(R::A))
         .byte(0x03, Action::Tls)
