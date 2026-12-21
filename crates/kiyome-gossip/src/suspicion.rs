@@ -36,11 +36,13 @@ pub fn bounds(p: &SuspicionParams) -> (Duration, Duration, u32) {
         .saturating_mul(scale_milli)
         .saturating_mul(p.probe_interval.as_nanos())
         / 1000;
-    // ruling: a product too large for Duration saturates to Duration::MAX; no protocol fact involved
+    // ruling: M4b-Q67 — a product too large for Duration saturates to Duration::MAX; no
+    // protocol fact involved
     let min = u64::try_from(nanos / 1_000_000_000).map_or(Duration::MAX, |s| {
         Duration::new(s, (nanos % 1_000_000_000) as u32)
     });
-    // ruling: a max multiplier of 0 would put max below min; treat it as 1; no protocol fact involved
+    // ruling: M4b-Q67 — a max multiplier of 0 would put max below min; treat it as 1; no
+    // protocol fact involved
     let max = min
         .checked_mul(p.suspicion_max_mult.max(1))
         .unwrap_or(Duration::MAX);

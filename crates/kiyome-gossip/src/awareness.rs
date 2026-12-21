@@ -14,7 +14,8 @@ impl Awareness {
     /// (gossip.md §10.4). A `max_mult` of 0 is treated as 1.
     #[must_use]
     pub fn new(max_mult: u32) -> Self {
-        // ruling: max_mult 0 would leave no valid score; pin it to 0; no protocol fact involved
+        // ruling: M4b-Q66 — max_mult 0 would leave no valid score; pin it to 0; no protocol
+        // fact involved
         Self {
             max: max_mult.saturating_sub(1),
             score: 0,

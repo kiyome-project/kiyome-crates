@@ -227,8 +227,9 @@ impl Framing {
                     msg = &opened;
                 }
                 Err(_) if !self.verify_incoming => {}
-                // ruling: bytes too short to be sealed or with a version byte other than 0 or 1
-                // are `Plaintext`, a failed open is `Decrypt`; §8.2 step 2 drops both alike.
+                // ruling: M4b-Q68 — bytes too short to be sealed or with a version byte other
+                // than 0 or 1 are `Plaintext`, a failed open is `Decrypt`; §8.2 step 2 drops
+                // both alike.
                 Err(OpenError::TooShort | OpenError::UnknownVersion(_)) => {
                     return Err(Drop::Plaintext);
                 }
@@ -245,16 +246,17 @@ impl Framing {
             msg = body;
         }
         let mut leaves = Vec::new();
-        // ruling: M4b-Q5 — the datagram decompression bound applies to the sum of every
-        // compress message in one datagram, so nesting cannot multiply it.
+        // ruling: M4b-Q23 — the datagram decompression bound (M4b-Q5) applies to the sum of
+        // every compress message in one datagram, so nesting cannot multiply it.
         let mut budget = self.limits.datagram_decompressed;
         self.unpack(msg, 0, &mut budget, &mut leaves)?;
         Ok(leaves)
     }
 
-    // ruling: an empty, malformed or too deep part drops the whole datagram; §8.2 step 4
-    // dispatches each compound part on its own, so the reference may still handle the sibling
-    // parts — interop risk: only for malformed input, which no observed sender produced.
+    // ruling: M4b-Q24 — an empty, malformed or too deep part drops the whole datagram; §8.2
+    // step 4 dispatches each compound part on its own, so the reference may still handle the
+    // sibling parts — interop risk: only for malformed input, which no observed sender
+    // produced.
     fn unpack(
         &self,
         msg: &[u8],
@@ -510,7 +512,8 @@ fn split_compound(msg: &[u8]) -> Result<Vec<&[u8]>, Drop> {
 /// callers pack parts to the UDP budget (§11.2).
 #[must_use]
 pub fn compound(parts: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    // ruling: a part over 65 535 bytes is left out, as the u16 length of §8.2 cannot frame it.
+    // ruling: M4b-Q69 — a part over 65 535 bytes is left out, as the u16 length of §8.2
+    // cannot frame it.
     // shortcut: it is dropped without an error, since the signature has none; return a Result
     // if a caller ever builds parts that are not bounded by the UDP budget.
     let framed: Vec<(u16, &[u8])> = parts
@@ -571,8 +574,9 @@ fn crc32(buf: &[u8]) -> u32 {
 /// Reads the rest of a plaintext stream message after its type byte. msgpack has no outer
 /// length, so the body is read value by value: one value, except for push/pull (a header, its
 /// nodes, then the raw user state, §10.10) and user (a header, then the raw bytes, §8.6).
-// ruling: a plaintext stream message is capped at `limits.stream_decompressed` (40 MiB), the
-// largest message a compressed stream can carry (§8.4); no protocol fact bounds it otherwise.
+// ruling: M4b-Q25 — a plaintext stream message is capped at `limits.stream_decompressed`
+// (40 MiB), the largest message a compressed stream can carry (§8.4); no protocol fact bounds
+// it otherwise.
 async fn read_plain<R: AsyncRead + Unpin>(
     r: &mut R,
     kind: u8,
