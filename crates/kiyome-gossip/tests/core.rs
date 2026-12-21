@@ -1348,18 +1348,24 @@ fn send_user_over_the_budget_is_dropped() {
 #[test]
 fn send_user_to_a_filtered_address_is_dropped() {
     // ruling: M4b-Q47 — unspecified, broadcast and multicast targets, an IPv4-mapped one
-    // included, get nothing.
+    // included, get nothing, and loopback does while the advertise address (10.0.0.1) is not
+    // loopback; ruling: M4b-Q41 — neither does port 0.
     let mut p = Pool::new(1, 1);
-    for ip in [
-        "0.0.0.0",
-        "255.255.255.255",
-        "224.0.0.1",
-        "::ffff:255.255.255.255",
+    for (ip, port) in [
+        ("0.0.0.0", support::PORT),
+        ("255.255.255.255", support::PORT),
+        ("224.0.0.1", support::PORT),
+        ("::ffff:255.255.255.255", support::PORT),
+        ("127.0.0.1", support::PORT),
+        ("10.0.0.2", 0),
     ] {
-        let to = SocketAddr::new(ip.parse().unwrap(), support::PORT);
+        let to = SocketAddr::new(ip.parse().unwrap(), port);
         p.nodes[0].core.send_user(to, &[5]);
-        assert_eq!(queued(&mut p).len(), 0, "{ip}");
+        assert_eq!(queued(&mut p).len(), 0, "{ip}:{port}");
     }
+    // A usable address on a real port is sent to.
+    p.nodes[0].core.send_user(addr(2), &[5]);
+    assert_eq!(queued(&mut p).len(), 1);
 }
 
 /// Queues `(to, [5])` on every `user` message, as Serf answers a query.

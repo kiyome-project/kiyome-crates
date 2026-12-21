@@ -1102,22 +1102,80 @@ fn stream_ping_names_the_canonical_advertise_address() {
     assert_eq!(source, Some(x));
 }
 
+/// Member `name` whose probe, gossip and push/pull timers are 1000 s apart, so its first
+/// timer deadline (a random offset within each interval, gossip.md §10.2) is far off and only a
+/// wake sends what it queued in the first moments.
+fn quiet(name: &str, seed: u64) -> Spec {
+    let mut timings = test_lan();
+    timings.probe_interval = 1000 * S;
+    timings.gossip_interval = 1000 * S;
+    timings.push_pull_interval = 1000 * S;
+    Spec {
+        timings,
+        seed,
+        ..Spec::new(name)
+    }
+}
+
+/// A cluster of two quiet members, run until their timer loops have made their first pass
+/// (the local join event) and sleep.
+fn quiet_pair() -> Cluster<'static> {
+    let mut c = Cluster::new(TICK);
+    c.add(quiet("n0", 0));
+    c.add(quiet("n1", 1));
+    c.run_for(10 * TICK);
+    c
+}
+
+/// Bounds the wait for a wake-driven datagram: far below any timer deadline of [`quiet`].
+const WOKEN: Duration = Duration::from_millis(50);
+
+fn got(c: &Cluster, i: usize, msg: &[u8]) -> bool {
+    c.peers[i]
+        .delegate
+        .msgs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m == msg)
+}
+
 // req: WIRE-002
 #[test]
 fn best_effort_datagram_reaches_the_peer_delegate() {
-    // gossip.md §12.1: a query response travels as a bare best-effort `user` datagram.
-    let mut c = Cluster::plain(2, TICK);
+    // gossip.md §12.1: a query response travels as a bare best-effort `user` datagram. It
+    // arrives long before the sender's first timer deadline, so the wake sent it.
+    let mut c = quiet_pair();
     c.call(0, |ml| async move {
         let to = SocketAddr::new(turmoil::lookup("n1"), PORT);
         ml.send_best_effort(to, &[5, 1, 2]);
     });
-    let got = |c: &Cluster| {
-        c.peers[1]
-            .delegate
-            .msgs
-            .lock()
-            .unwrap()
-            .contains(&vec![5, 1, 2])
-    };
-    c.run_until(S, got).expect("the peer's delegate gets it");
+    c.run_until(WOKEN, |c| got(c, 1, &[5, 1, 2]))
+        .expect("the peer's delegate gets it at once");
+}
+
+// req: WIRE-002
+#[test]
+fn delegate_send_after_a_stream_user_message_goes_out_at_once() {
+    // ruling: M4b-Q73 — a stream `user` message (gossip.md §8.6) whose delegate queues a
+    // datagram has it sent before the receiver's next timer deadline.
+    let mut c = quiet_pair();
+    let n0 = c.call(1, |_| async {
+        SocketAddr::new(turmoil::lookup("n0"), PORT)
+    });
+    *c.peers[1].delegate.echo_to.lock().unwrap() = Some(n0);
+    let h = kiyome_codec::to_vec(&wire::UserMsgHeader { user_msg_len: 3 }).unwrap();
+    let req = plain()
+        .seal_stream(&[&[wire::USER][..], &h, &[5, 1, 2]].concat())
+        .unwrap();
+    c.sim.client("x", async move {
+        let mut s = turmoil::net::TcpStream::connect((turmoil::lookup("n1"), PORT)).await?;
+        s.write_all(&req).await?;
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+    c.run_until(WOKEN, |c| got(c, 1, &[5, 1, 2]))
+        .expect("n1 reads the stream message");
+    c.run_until(WOKEN, |c| got(c, 0, &[5, 1, 2]))
+        .expect("n1 sends the queued datagram at once");
 }
