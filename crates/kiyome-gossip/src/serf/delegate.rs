@@ -1,0 +1,63 @@
+//! The memberlist [`Delegate`] that runs [`Serf`] (gossip.md §11.2, §12.1, §13.2).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use kiyome_core::Clock;
+
+use super::state::Serf;
+use crate::memberlist::Delegate;
+use crate::members::MemberEvent;
+
+/// Connects a [`Serf`] to memberlist. Memberlist callbacks carry no time, so it reads `now`
+/// from `clock`, the clock the shell gives the core (ruling M4b-Q87).
+///
+/// Lock order (ruling M4b-Q92): the core calls in under its lock and this takes the Serf
+/// lock, so code holding the Serf lock (inside [`SerfDelegate::with`]) never calls into
+/// memberlist.
+#[derive(Debug)]
+pub struct SerfDelegate {
+    serf: Mutex<Serf>,
+    clock: Arc<dyn Clock>,
+    #[expect(dead_code, reason = "bounds stashed state merges (Task 20)")]
+    max_stashed: usize,
+}
+
+impl SerfDelegate {
+    /// Runs `serf`, reading time from `clock`; at most `max_stashed` push/pull states wait
+    /// for the pool loop (ruling M4b-Q84).
+    #[must_use]
+    pub fn new(serf: Serf, clock: Arc<dyn Clock>, max_stashed: usize) -> Self {
+        Self {
+            serf: Mutex::new(serf),
+            clock,
+            max_stashed,
+        }
+    }
+
+    /// Runs `f` under the Serf lock. `f` must not call into memberlist (ruling M4b-Q92).
+    pub fn with<R>(&self, f: impl FnOnce(&mut Serf) -> R) -> R {
+        // A panic under the lock leaves Serf as consistent as any single call does.
+        f(&mut self.serf.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Delegate for SerfDelegate {
+    fn notify_msg(&self, msg: &[u8]) {
+        let now = self.clock.monotonic();
+        self.with(|s| s.on_message(msg, now));
+    }
+
+    fn broadcasts(&self, overhead: usize, limit: usize) -> Vec<Vec<u8>> {
+        self.with(|s| s.broadcasts(overhead, limit))
+    }
+
+    fn notify_event(&self, ev: &MemberEvent) {
+        let now = self.clock.monotonic();
+        self.with(|s| s.on_member_event(ev, now));
+    }
+
+    fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.with(Serf::take_sends)
+    }
+}

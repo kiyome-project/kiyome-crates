@@ -17,6 +17,7 @@ use std::time::Duration;
 use kiyome_core::{Clock, Env, SystemClock};
 use kiyome_gossip::internals::frame::Framing;
 use kiyome_gossip::internals::members::{Member, MemberEvent, MemberState};
+use kiyome_gossip::internals::serf::SerfTimings;
 use kiyome_gossip::internals::wire::{self, Ack, Alive, Msg, Vsn};
 use kiyome_gossip::internals::{Core, Transmit};
 use kiyome_gossip::{Delegate, Memberlist, MemberlistConfig, Timings, Transport};
@@ -50,6 +51,24 @@ pub fn test_lan() -> Timings {
         dead_node_reclaim: Duration::from_secs(30),  // §9.1 Dead node reclaim time (c1.16)
         tcp_fallback_ping: true,                     // §9.1 TCP fallback ping (lib)
         handoff_queue_depth: 1024,                   // §9.1 Hand-off queue depth (lib)
+    }
+}
+
+/// The Serf column of gossip.md §9.2, row by row.
+#[must_use]
+pub fn test_serf() -> SerfTimings {
+    const MIN: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(3600);
+    SerfTimings {
+        broadcast_timeout: 5 * S,       // §9.2 Broadcast timeout (lib)
+        leave_propagate_delay: 3 * S,   // §9.2 Leave propagate delay (c1.16)
+        reap_interval: 15 * S,          // §9.2 Reap interval (lib)
+        reconnect_interval: 30 * S,     // §9.2 Reconnect interval (obs)
+        reconnect_timeout: 72 * HOUR,   // §9.2 Reconnect timeout (c1.16)
+        tombstone_timeout: 24 * HOUR,   // §9.2 Tombstone timeout (lib)
+        recent_intent_timeout: 5 * MIN, // §9.2 Recent intent timeout (lib)
+        queue_check_interval: 30 * S,   // §9.2 Queue check interval (lib)
+        query_timeout_mult: 16,         // §9.2 Query timeout multiplier (lib)
     }
 }
 
@@ -170,9 +189,9 @@ pub fn alive_msg(name: &str, a: SocketAddr, vsn: Vsn, meta: &[u8]) -> Msg {
     })
 }
 
-pub struct Node {
+pub struct Node<D: Delegate = Recorder> {
     pub core: Core,
-    pub d: Recorder,
+    pub d: D,
 }
 
 /// One transmit, when and by which node.
@@ -185,16 +204,16 @@ pub struct Sent {
 
 /// A switchboard. Packets between cores arrive at once; a packet to an address in `fakes`
 /// has every ping in it acked with an empty payload; other packets vanish.
-pub struct Pool {
+pub struct Pool<D: Delegate = Recorder> {
     pub clock: FakeClock,
     pub framing: Framing,
-    pub nodes: Vec<Node>,
+    pub nodes: Vec<Node<D>>,
     pub down: BTreeSet<usize>,
     pub fakes: BTreeSet<SocketAddr>,
     pub log: Vec<Sent>,
 }
 
-impl Pool {
+impl Pool<Recorder> {
     /// `n` cores named `n0`, `n1`, … at `addr(1)`, `addr(2)`, …
     #[must_use]
     pub fn new(n: u8, seed: u64) -> Self {
@@ -207,7 +226,21 @@ impl Pool {
         n: u8,
         seed: u64,
         framing: &Framing,
+        tweak: impl FnMut(&mut MemberlistConfig),
+    ) -> Self {
+        Self::build(n, seed, framing, tweak, |_, _| Recorder::default())
+    }
+}
+
+impl<D: Delegate> Pool<D> {
+    /// As [`Pool::with`], with node `i`'s delegate from `make(i, clock)`.
+    #[must_use]
+    pub fn build(
+        n: u8,
+        seed: u64,
+        framing: &Framing,
         mut tweak: impl FnMut(&mut MemberlistConfig),
+        mut make: impl FnMut(u8, &FakeClock) -> D,
     ) -> Self {
         let clock = FakeClock::default();
         let nodes = (0..n)
@@ -217,7 +250,7 @@ impl Pool {
                 let rng = Arc::new(SeededRng::new(seed.wrapping_add(u64::from(i))));
                 Node {
                     core: Core::new(cfg, rng, clock.monotonic()).unwrap(),
-                    d: Recorder::default(),
+                    d: make(i, &clock),
                 }
             })
             .collect();
