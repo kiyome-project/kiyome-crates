@@ -1,5 +1,5 @@
-//! The decode budget (`Options::max_elements`): a bound on what one decode
-//! call may build, for input from untrusted peers and snapshots.
+//! The decode budget (`Options::max_elements`, `Budget`): a bound on what decoding
+//! may build, for input from untrusted peers and snapshots.
 //!
 //! One unit is counted per map, array or enum map entered and per map entry
 //! or array element read.
@@ -7,7 +7,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test-only
 
 use kiyome_codec::{
-    Deserializer, Error, Options, Value, from_slice_partial_with, from_slice_with, to_vec,
+    Budget, Deserializer, Error, Options, Value, from_slice_partial_budget,
+    from_slice_partial_with, from_slice_with, to_vec,
 };
 use proptest::prelude::*;
 use serde::Deserialize;
@@ -136,6 +137,39 @@ fn the_budget_is_per_call() {
     assert_eq!((first.len(), second.len(), used + rest), (3, 3, two.len()));
 }
 
+/// The units decoding `bytes` into `T` uses, measured with a shared budget.
+fn used<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> u64 {
+    let mut b = Budget::new(u64::MAX);
+    from_slice_partial_budget::<T>(bytes, &mut b).unwrap();
+    u64::MAX - b.remaining()
+}
+
+#[test]
+fn shared_budget_spans_calls() {
+    let one = to_vec(&[1u64, 2, 3]).unwrap();
+    let u = used::<Vec<u64>>(&one);
+    assert_eq!(u, 4);
+    let two = [one.clone(), one].concat();
+
+    let mut b = Budget::new(2 * u - 1);
+    let (_, n) = from_slice_partial_budget::<Vec<u64>>(&two, &mut b).unwrap();
+    assert_eq!(b.remaining(), u - 1);
+    assert_eq!(
+        from_slice_partial_budget::<Vec<u64>>(&two[n..], &mut b).unwrap_err(),
+        Error::Budget { limit: 2 * u - 1 }
+    );
+    assert_eq!(b.remaining(), 0);
+
+    let mut b = Budget::new(2 * u);
+    let (first, n) = from_slice_partial_budget::<Vec<u64>>(&two, &mut b).unwrap();
+    let (second, m) = from_slice_partial_budget::<Vec<u64>>(&two[n..], &mut b).unwrap();
+    assert_eq!(
+        (first, second, n + m),
+        (vec![1, 2, 3], vec![1, 2, 3], two.len())
+    );
+    assert_eq!(b.remaining(), 0);
+}
+
 #[test]
 fn the_deserializer_takes_the_budget_from_its_options() {
     let bytes = to_vec(&[1u64, 2, 3]).unwrap(); // 4 units
@@ -256,5 +290,15 @@ proptest! {
         // Ignoring the value counts the same.
         let ignored = from_slice_with::<serde::de::IgnoredAny>(&bytes, budget(limit));
         prop_assert_eq!(ignored.is_ok(), counted <= limit);
+    }
+}
+
+proptest! {
+    #[test]
+    fn units_never_exceed_two_per_byte(v in value_strategy()) {
+        let bytes = to_vec(&v).unwrap();
+        let u = used::<Value>(&bytes);
+        prop_assert_eq!(u, units(&v));
+        prop_assert!(u <= 2 * bytes.len() as u64, "{u} units from {} bytes", bytes.len());
     }
 }
