@@ -26,6 +26,7 @@ kiyome-rpc = { path = "crates/kiyome-rpc" }
 # runtime
 anyhow = "1.0.104"
 arc-swap = "1.9.2"
+aws-lc-rs = "1.20.0"
 imbl = "7.0.2"
 base64 = "0.22.1"
 indexmap = { version = "2.14.2", features = ["serde"] }
@@ -53,6 +54,7 @@ ureq = { version = "3.4.2", default-features = false }
 uuid = { version = "1.28.0", features = ["v4"] }
 walkdir = "2.5.0"
 yamux = "0.14.1"
+zeroize = "1.9.2"
 
 # test
 assert_cmd = "2.2.2"
