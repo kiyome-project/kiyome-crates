@@ -84,7 +84,9 @@ pub use transport::{TokioTransport, Transport};
 pub use wire::{MemberState, Vsn};
 
 /// The sans-I/O core, the wire and the framing, for this crate's tests and fuzzing. Not part of
-/// the stable API: anything here may change in any release (ruling M4b-Q85).
+/// the stable API: anything here may change in any release (ruling M4b-Q85). The
+/// `#[doc(hidden)]` methods of root types (the framing and sealing primitives) are internals
+/// too (ruling M4b-Q95).
 #[doc(hidden)]
 pub mod internals {
     pub use crate::memberlist::{

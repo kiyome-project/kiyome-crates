@@ -92,8 +92,13 @@ pub enum LeaveError {
 #[non_exhaustive]
 pub enum MetaError {
     /// The meta is over the limit (gossip.md §8.7); nothing changed.
-    #[error(transparent)]
-    Invalid(#[from] MembersError),
+    #[error("meta has {len} bytes, at most {max} are allowed")]
+    TooLong {
+        /// Its length.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
     /// The update was applied, and its broadcast was still queued at the timeout (§10.8).
     #[error("timed out waiting for the meta update broadcast")]
     Timeout,
@@ -329,10 +334,13 @@ impl<T: Transport> Memberlist<T> {
     /// [`Memberlist::leave`] does (gossip.md §10.8).
     ///
     /// # Errors
-    /// [`MetaError::Invalid`] for `meta` over the limit; [`MetaError::Timeout`] and
+    /// [`MetaError::TooLong`] for `meta` over the limit; [`MetaError::Timeout`] and
     /// [`MetaError::Stopped`] as for leave.
     pub async fn update_meta(&self, meta: Vec<u8>, timeout: Duration) -> Result<(), MetaError> {
-        let id = self.s.update(|c, d, now| c.set_meta(d, meta, now))?;
+        let id = self
+            .s
+            .update(|c, d, now| c.set_meta(d, meta, now))
+            .map_err(|MembersError::MetaTooLong { len, max }| MetaError::TooLong { len, max })?;
         match self.s.wait_broadcast(id, timeout).await {
             Waited::Done => Ok(()),
             Waited::Timeout => Err(MetaError::Timeout),
@@ -353,8 +361,8 @@ impl<T: Transport> Memberlist<T> {
         self.s.core(|c, _, _| c.local().clone())
     }
 
-    /// Sends `msg` to `to` as one bare best-effort `user` datagram, as [`Core::send_user`]
-    /// does (gossip.md §12.1); a filtered address or an oversized datagram is dropped silently.
+    /// Sends `msg` to `to` as one bare best-effort `user` datagram, `[8]` + `msg`, sealed alone
+    /// (gossip.md §12.1); a filtered address or an oversized datagram is dropped silently.
     pub fn send_best_effort(&self, to: SocketAddr, msg: &[u8]) {
         self.s.update(|c, _, _| c.send_user(to, msg));
     }
