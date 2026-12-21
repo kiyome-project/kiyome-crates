@@ -30,8 +30,12 @@ pub struct ListenerConfig {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Refuse plain bytes the table does not allow when TLS is required.
     pub require_tls: bool,
-    /// Most open connections from one IP address.
+    /// Most open connections from one IP address; more close with [`Closed::TooManyConns`].
     pub max_conns_per_ip: Option<NonZeroUsize>,
+    /// Most open connections in all; more close with [`Closed::AtCapacity`]. Both caps are checked
+    /// before a connection gets a task. A product should set at least one: without a cap, every
+    /// peer can hold a task and a socket per connection until the handshake deadline.
+    pub max_conns: Option<NonZeroUsize>,
 }
 
 /// A routed connection, handed to the [`Handler`].
@@ -98,6 +102,9 @@ pub enum Closed {
     /// The peer's IP already holds the most connections allowed.
     #[error("too many connections from this address")]
     TooManyConns,
+    /// The listener already holds the most connections allowed in all.
+    #[error("too many connections")]
+    AtCapacity,
     /// `accept` failed; the listener backs off and keeps listening.
     #[error("accept failed: {0}")]
     Accept(io::ErrorKind),
@@ -136,7 +143,12 @@ struct Ctx<R, H, F> {
 /// Accepts on `listener` until `stop`, serving each connection on its own task.
 ///
 /// Accept errors are reported, then the loop backs off (5 ms, doubling to 1 s) and keeps
-/// listening. Stopping ends every connection task before this returns.
+/// listening. Stopping ends every connection task before this returns; dropping the future (or a
+/// panic in `report`) cancels them too.
+///
+/// `report` is called inline: in the accept loop for accept errors and cap refusals, and on the
+/// connection's task otherwise. It must be cheap and must not block (hand the report to a channel
+/// or a non-blocking logger), or it stalls accepting.
 pub async fn serve<N: Net, R, H: Handler<R>>(
     net: N,
     listener: N::Listener,
@@ -148,7 +160,7 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
 ) where
     R: Copy + Debug + Send + Sync + 'static,
 {
-    let cap = cfg.max_conns_per_ip;
+    let caps = (cfg.max_conns_per_ip, cfg.max_conns);
     let tls = cfg.tls.as_ref().map(|c| Tls::new(c, &table));
     let ctx = Arc::new(Ctx {
         table,
@@ -157,7 +169,11 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
         handler,
         report,
     });
-    let per_ip = PerIp::default();
+    // A child token cancelled on drop: dropping `serve`, or unwinding from a panic in `report`,
+    // ends every connection task. The caller's `stop` is left alone.
+    let stop = stop.child_token();
+    let _cancel_on_drop = stop.clone().drop_guard();
+    let open = Open::default();
     let tracker = TaskTracker::new();
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -185,14 +201,13 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
                 continue;
             }
         };
-        let Some(slot) = per_ip.take(peer.ip(), cap) else {
-            drop(stream);
-            (ctx.report)(closed_report(
-                Some(peer),
-                Closed::TooManyConns,
-                Duration::ZERO,
-            ));
-            continue;
+        let slot = match open.take(peer.ip(), caps) {
+            Ok(slot) => slot,
+            Err(closed) => {
+                drop(stream);
+                (ctx.report)(closed_report(Some(peer), closed, Duration::ZERO));
+                continue;
+            }
         };
         let (ctx, stop) = (Arc::clone(&ctx), stop.clone());
         tracker.spawn(async move {
@@ -288,27 +303,43 @@ pub(crate) async fn first_byte<S: AsyncRead + Unpin>(stream: &mut S) -> Result<u
     }
 }
 
-/// Open connections per IP address, for the cap.
+/// Open connections, in all and per IP address.
 #[derive(Default)]
-struct PerIp(Arc<Mutex<HashMap<IpAddr, usize>>>);
+struct Counts {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// The open-connection counts, for the caps.
+#[derive(Default)]
+struct Open(Arc<Mutex<Counts>>);
 
 /// One counted connection; dropping it frees the slot.
 struct Slot {
-    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    counts: Arc<Mutex<Counts>>,
     ip: IpAddr,
 }
 
-impl PerIp {
-    /// A slot for `ip`, or `None` when `ip` already holds `cap` connections.
-    fn take(&self, ip: IpAddr, cap: Option<NonZeroUsize>) -> Option<Slot> {
-        let mut map = lock(&self.0);
-        let n = map.entry(ip).or_insert(0);
-        if cap.is_some_and(|cap| *n >= cap.get()) {
-            return None;
+impl Open {
+    /// A slot for `ip`, or the reason it is refused under `(per_ip, total)` caps.
+    fn take(
+        &self,
+        ip: IpAddr,
+        caps: (Option<NonZeroUsize>, Option<NonZeroUsize>),
+    ) -> Result<Slot, Closed> {
+        let (per_ip, total) = caps;
+        let mut c = lock(&self.0);
+        if total.is_some_and(|cap| c.total >= cap.get()) {
+            return Err(Closed::AtCapacity);
+        }
+        let n = c.per_ip.entry(ip).or_insert(0);
+        if per_ip.is_some_and(|cap| *n >= cap.get()) {
+            return Err(Closed::TooManyConns);
         }
         *n += 1;
-        Some(Slot {
-            map: Arc::clone(&self.0),
+        c.total += 1;
+        Ok(Slot {
+            counts: Arc::clone(&self.0),
             ip,
         })
     }
@@ -316,11 +347,12 @@ impl PerIp {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut map = lock(&self.map);
-        if let Some(n) = map.get_mut(&self.ip) {
+        let mut c = lock(&self.counts);
+        c.total -= 1;
+        if let Some(n) = c.per_ip.get_mut(&self.ip) {
             *n -= 1;
             if *n == 0 {
-                map.remove(&self.ip);
+                c.per_ip.remove(&self.ip);
             }
         }
     }
