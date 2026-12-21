@@ -5,8 +5,10 @@
 //! holds no product constant. [`Limits`] defaults to the library limits of §8.7,
 //! which both products share.
 
+pub mod frame;
 pub mod keyring;
 pub mod limits;
+pub mod lzw;
 pub mod wire;
 
 pub use limits::Limits;

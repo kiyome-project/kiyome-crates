@@ -112,6 +112,10 @@ pub enum SealError {
     /// The cipher refused the input.
     #[error("AES-GCM sealing failed")]
     Cipher,
+    /// A sealed stream message over the encrypted stream limit, which no receiver accepts
+    /// (gossip.md §8.5).
+    #[error("sealed stream message over the size limit")]
+    TooLarge,
 }
 
 /// Opening failed.
