@@ -4,11 +4,15 @@
 //! The product passes the [`DispatchTable`]; this crate holds no Consul or Nomad byte (M4-Q2).
 //! Every connection that ends ends in a [`Report`] to the product's callback (M4-Q5).
 
+pub mod codec;
 pub mod dispatch;
 pub mod listener;
 pub mod net;
+pub mod server;
 mod tls;
 
+pub use codec::{EMPTY_MAP, ReadError, RequestHeader, ResponseHeader, ValueReader};
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};
 pub use net::{BoxIo, Io, Net, TokioNet};
+pub use server::{Reply, Router, SessionConfig, SessionError, serve_session};
