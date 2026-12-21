@@ -380,6 +380,12 @@ impl<T: Transport> Memberlist<T> {
         self.s.core(|c, _, _| c.local().clone())
     }
 
+    /// Sends `msg` to `to` as one bare best-effort `user` datagram, as [`Core::send_user`]
+    /// does (gossip.md §12.1); a filtered address or an oversized datagram is dropped silently.
+    pub fn send_best_effort(&self, to: SocketAddr, msg: &[u8]) {
+        self.s.update(|c, _, _| c.send_user(to, msg));
+    }
+
     /// The live keyring (gossip.md §8.5).
     #[must_use]
     pub fn keyring(&self) -> KeyringHandle {
@@ -610,7 +616,13 @@ impl<T: Transport> Shared<T> {
             }
             _ => None,
         };
-        if let Some(reply) = self.core(|c, d, _| c.stream_reply(d, &req)) {
+        // ruling: M4b-Q73 — what a stream `user` message made the delegate queue goes out now.
+        let reply = self.update(|c, d, _| {
+            let reply = c.stream_reply(d, &req);
+            c.flush_sends(d);
+            reply
+        });
+        if let Some(reply) = reply {
             self.write(r, &reply).await;
         }
         match (req, permit) {

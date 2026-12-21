@@ -195,9 +195,19 @@ impl Core {
         // to the source itself is recognised as one.
         let from = canonical(from);
         self.deliver_events(d);
-        let Ok(parts) = self.cfg.framing.open_packet(buf) else {
-            return;
-        };
+        if let Ok(parts) = self.cfg.framing.open_packet(buf) {
+            self.handle_parts(d, from, parts, now);
+        }
+        self.flush_sends(d);
+    }
+
+    fn handle_parts(
+        &mut self,
+        d: &dyn Delegate,
+        from: SocketAddr,
+        parts: Vec<Vec<u8>>,
+        now: Duration,
+    ) {
         let depth = self.cfg.timings.handoff_queue_depth;
         let mut replies = 0usize;
         for part in parts {
@@ -259,6 +269,25 @@ impl Core {
             // gossip.md §10.10: the next interval is scaled by the member count now.
             self.next_push_pull = now.saturating_add(self.push_pull_interval());
             self.push_pull();
+        }
+        self.flush_sends(d);
+    }
+
+    /// Sends `msg` to `to` as a bare `user` datagram, `[8]` + `msg`, sealed alone without
+    /// compound or piggybacked broadcasts (gossip.md §12.1, §12.5 obs). Dropped when `to` is
+    /// unusable (ruling M4b-Q47) or the sealed datagram exceeds the budget (ruling M4b-Q62).
+    pub fn send_user(&mut self, to: SocketAddr, msg: &[u8]) {
+        let to = canonical(to);
+        if self.usable(to.ip()) {
+            self.push_packet(to, &[&[USER][..], msg].concat());
+        }
+    }
+
+    /// Sends what the delegate queued with [`Delegate::take_sends`], each as
+    /// [`Core::send_user`] does (ruling M4b-Q73).
+    pub fn flush_sends(&mut self, d: &dyn Delegate) {
+        for (to, msg) in d.take_sends() {
+            self.send_user(to, &msg);
         }
     }
 

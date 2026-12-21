@@ -1101,3 +1101,23 @@ fn stream_ping_names_the_canonical_advertise_address() {
     assert_eq!(x.len(), 4);
     assert_eq!(source, Some(x));
 }
+
+// req: WIRE-002
+#[test]
+fn best_effort_datagram_reaches_the_peer_delegate() {
+    // gossip.md §12.1: a query response travels as a bare best-effort `user` datagram.
+    let mut c = Cluster::plain(2, TICK);
+    c.call(0, |ml| async move {
+        let to = SocketAddr::new(turmoil::lookup("n1"), PORT);
+        ml.send_best_effort(to, &[5, 1, 2]);
+    });
+    let got = |c: &Cluster| {
+        c.peers[1]
+            .delegate
+            .msgs
+            .lock()
+            .unwrap()
+            .contains(&vec![5, 1, 2])
+    };
+    c.run_until(S, got).expect("the peer's delegate gets it");
+}

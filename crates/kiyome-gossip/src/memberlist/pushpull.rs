@@ -486,13 +486,12 @@ impl Core {
             }
             self.apply(d, fx);
         }
-        if merge.nodes.len() > 0 {
-            return false;
-        }
-        if let Some(state) = merge.user_state.take() {
+        let done = merge.nodes.len() == 0;
+        if done && let Some(state) = merge.user_state.take() {
             d.merge_remote_state(&state, merge.join);
         }
-        true
+        self.flush_sends(d);
+        done
     }
 
     /// gossip.md §10.10 "Protocol verification" over the local members, then the remote node

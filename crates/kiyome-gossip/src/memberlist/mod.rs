@@ -6,6 +6,7 @@ mod core;
 mod pushpull;
 mod shell;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use self::core::{Core, Transmit};
@@ -75,5 +76,14 @@ pub trait Delegate: Send + Sync {
     /// A member joined, left or changed its meta (gossip.md §10.6).
     fn notify_event(&self, ev: &MemberEvent) {
         let _ = ev;
+    }
+
+    /// Best-effort datagrams `(to, message)` queued during a callback (for Serf, query acks,
+    /// responses and relays; gossip.md §12.1, §13.5). The core drains them with
+    /// [`Core::flush_sends`] before `handle_packet`, `handle_timeout` and `merge_step` return,
+    /// and the shell after a stream `user` message; each goes as [`Core::send_user`] sends it.
+    /// Called under the core's lock, like every method here (ruling M4b-Q73).
+    fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        Vec::new()
     }
 }

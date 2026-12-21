@@ -15,6 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use kiyome_core::Rng;
 use kiyome_gossip::Limits;
 use kiyome_gossip::frame::compound;
 use kiyome_gossip::frame::{Framing, Label};
@@ -22,6 +23,7 @@ use kiyome_gossip::keyring::{Keyring, SecretKey};
 use kiyome_gossip::memberlist::{ConfigError, Core, MemberlistConfig, Transmit};
 use kiyome_gossip::members::MemberState;
 use kiyome_gossip::wire::{Ack, Dead, IndirectPing, Msg, Ping, Suspect, Vsn, encode};
+use kiyome_testkit::SeededRng;
 use support::{MS, Pool, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
 
 fn ping_to(name: &str, seq_no: u32) -> Msg {
@@ -1283,4 +1285,137 @@ fn config_refuses_limits_that_stop_the_node() {
         check(plain(), t),
         Err(ConfigError::ZeroLimit("tcp_timeout"))
     );
+}
+
+/// The datagrams node 0 has queued: `(to, sealed bytes)`.
+fn queued(p: &mut Pool) -> Vec<(SocketAddr, Vec<u8>)> {
+    std::iter::from_fn(|| p.nodes[0].core.poll_transmit())
+        .filter_map(|t| match t {
+            Transmit::Packet { to, bytes } => Some((to, bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+// req: WIRE-002
+#[test]
+fn send_user_goes_bare_and_alone() {
+    // gossip.md §12.1, §12.5 obs: a best-effort user datagram is `[8]` + the message, alone,
+    // with no compound and no piggybacked broadcast.
+    let mut p = Pool::new(2, 1);
+    p.join_all();
+    p.flush();
+    p.log.clear();
+    // Node 0's own `alive` is queued (§10.1) and not yet gossiped.
+    p.nodes[0].core.send_user(addr(2), &[5, 1, 2]);
+    let sent = queued(&mut p);
+    assert_eq!(sent.len(), 1);
+    let (to, bytes) = &sent[0];
+    assert_eq!(*to, addr(2));
+    assert_eq!(
+        p.framing.open_packet(bytes).unwrap(),
+        vec![vec![8, 5, 1, 2]]
+    );
+    // The `alive` stays queued: the next gossip tick carries it.
+    p.run_for(S);
+    let gossiped = p.packets().into_iter().any(|(_, from, _, ms)| {
+        from == 0
+            && ms
+                .iter()
+                .any(|m| matches!(m, Msg::Alive(a) if a.node == "n0"))
+    });
+    assert!(gossiped);
+}
+
+// req: WIRE-002
+#[test]
+fn send_user_over_the_budget_is_dropped() {
+    // ruling: M4b-Q62 — no datagram over the 1400-byte budget (gossip.md §11.2). Random bytes
+    // do not compress, so `[8]` + 1400 bytes stays at 1401.
+    let rng = SeededRng::new(7);
+    let random: Vec<u8> = (0..1400).map(|_| rng.next_u64().to_le_bytes()[0]).collect();
+    let mut p = Pool::new(1, 1);
+    p.nodes[0].core.send_user(addr(2), &random);
+    assert_eq!(queued(&mut p).len(), 0);
+    // One byte less fits exactly.
+    p.nodes[0].core.send_user(addr(2), &random[1..]);
+    let sent = queued(&mut p);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1.len(), 1400);
+}
+
+// req: WIRE-002
+#[test]
+fn send_user_to_a_filtered_address_is_dropped() {
+    // ruling: M4b-Q47 — unspecified, broadcast and multicast targets, an IPv4-mapped one
+    // included, get nothing.
+    let mut p = Pool::new(1, 1);
+    for ip in [
+        "0.0.0.0",
+        "255.255.255.255",
+        "224.0.0.1",
+        "::ffff:255.255.255.255",
+    ] {
+        let to = SocketAddr::new(ip.parse().unwrap(), support::PORT);
+        p.nodes[0].core.send_user(to, &[5]);
+        assert_eq!(queued(&mut p).len(), 0, "{ip}");
+    }
+}
+
+/// Queues `(to, [5])` on every `user` message, as Serf answers a query.
+#[derive(Debug, Default)]
+struct Answering {
+    to: Option<SocketAddr>,
+    sends: std::sync::Mutex<Vec<(SocketAddr, Vec<u8>)>>,
+}
+
+impl kiyome_gossip::memberlist::Delegate for Answering {
+    fn notify_msg(&self, _msg: &[u8]) {
+        if let Some(to) = self.to {
+            self.sends.lock().unwrap().push((to, vec![5]));
+        }
+    }
+    fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        std::mem::take(&mut self.sends.lock().unwrap())
+    }
+}
+
+fn users_to(p: &mut Pool, to: SocketAddr) -> Vec<Vec<Msg>> {
+    let f = p.framing.clone();
+    queued(p)
+        .into_iter()
+        .filter(|(t, _)| *t == to)
+        .map(|(_, b)| support::leaves(&f, &b))
+        .filter(|ms| ms.iter().all(|m| matches!(m, Msg::User(_))))
+        .collect()
+}
+
+// req: WIRE-002
+#[test]
+fn delegate_sends_are_flushed_after_each_callback() {
+    // ruling: M4b-Q73 — sends a delegate queued go out before the core call returns.
+    let peer = addr(9);
+    let mut p = Pool::new(2, 1);
+    let d = Answering {
+        to: Some(peer),
+        ..Answering::default()
+    };
+    let now = p.now();
+    // gossip.md §8.2 step 4: a `user` waits in the low queue for the handler (handle_timeout).
+    let user = support::packet(&p.framing, &Msg::User(vec![5]));
+    p.nodes[0].core.handle_packet(&d, addr(2), &user, now);
+    assert_eq!(users_to(&mut p, peer).len(), 0);
+    p.nodes[0].core.handle_timeout(&d, now);
+    assert_eq!(users_to(&mut p, peer), vec![vec![Msg::User(vec![5])]]);
+    // handle_packet and merge_step flush too.
+    d.sends.lock().unwrap().push((peer, vec![5]));
+    p.nodes[0].core.handle_packet(&d, addr(2), &[], now);
+    assert_eq!(users_to(&mut p, peer).len(), 1);
+    d.sends.lock().unwrap().push((peer, vec![5]));
+    let remote = p.nodes[1].core.local_push_pull(&p.nodes[1].d, false);
+    p.nodes[0]
+        .core
+        .merge_push_pull(&d, remote, false, now)
+        .unwrap();
+    assert_eq!(users_to(&mut p, peer).len(), 1);
 }
