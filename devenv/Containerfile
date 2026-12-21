@@ -27,8 +27,13 @@ FROM base AS rust
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG RUST_VERSION
 ARG RUST_NIGHTLY
+ARG RUSTUP_VERSION
+ARG RUSTUP_INIT_SHA256_X86_64
+ARG RUSTUP_INIT_SHA256_AARCH64
 RUN arch="$(uname -m)" \
- && curl -fsSL "https://static.rust-lang.org/rustup/dist/${arch}-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \
+ && case "${arch}" in x86_64) sum="${RUSTUP_INIT_SHA256_X86_64}" ;; aarch64) sum="${RUSTUP_INIT_SHA256_AARCH64}" ;; *) echo "unsupported arch" >&2; exit 1 ;; esac \
+ && curl -fsSL "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${arch}-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \
+ && echo "${sum}  /tmp/rustup-init" | sha256sum -c - \
  && chmod +x /tmp/rustup-init \
  && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
       --component rustfmt,clippy,llvm-tools,rust-src \
@@ -41,6 +46,8 @@ RUN arch="$(uname -m)" \
 FROM rust AS cargo-tools
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG CARGO_BINSTALL
+ARG CARGO_BINSTALL_SHA256_X86_64
+ARG CARGO_BINSTALL_SHA256_AARCH64
 ARG CARGO_NEXTEST
 ARG CARGO_LLVM_COV
 ARG CARGO_MUTANTS
@@ -52,8 +59,10 @@ ARG CARGO_HACK
 ARG CARGO_FUZZ
 ARG TYPOS_CLI
 ARG CARGO_DIST
-RUN curl -fsSL "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL}/cargo-binstall-$(uname -m)-unknown-linux-musl.tgz" \
-      | tar -xz -C "${CARGO_HOME}/bin" \
+RUN case "$(uname -m)" in x86_64) sum="${CARGO_BINSTALL_SHA256_X86_64}" ;; aarch64) sum="${CARGO_BINSTALL_SHA256_AARCH64}" ;; *) echo "unsupported arch" >&2; exit 1 ;; esac \
+ && curl -fsSL -o /tmp/cargo-binstall.tgz "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL}/cargo-binstall-$(uname -m)-unknown-linux-musl.tgz" \
+ && echo "${sum}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
+ && tar -xz -C "${CARGO_HOME}/bin" -f /tmp/cargo-binstall.tgz && rm /tmp/cargo-binstall.tgz \
  && cargo binstall --no-confirm --locked --disable-telemetry \
       "cargo-nextest@${CARGO_NEXTEST}" \
       "cargo-llvm-cov@${CARGO_LLVM_COV}" \
@@ -77,21 +86,40 @@ ARG BATS_VERSION
 ARG SHELLCHECK_VERSION
 ARG HADOLINT_VERSION
 ARG DIFF_COVER_VERSION
+ARG NODE_SHA256_X86_64
+ARG NODE_SHA256_AARCH64
+ARG PROTOC_SHA256_X86_64
+ARG PROTOC_SHA256_AARCH64
+ARG BATS_SHA256
+ARG SHELLCHECK_SHA256_X86_64
+ARG SHELLCHECK_SHA256_AARCH64
+ARG HADOLINT_SHA256_X86_64
+ARG HADOLINT_SHA256_AARCH64
 RUN mkdir -p /opt/tools/bin /opt/node \
  && case "$(uname -m)" in \
-      x86_64)  node_arch=x64;   protoc_arch=x86_64;  sc_arch=x86_64;  hl_arch=x86_64 ;; \
-      aarch64) node_arch=arm64; protoc_arch=aarch_64; sc_arch=aarch64; hl_arch=arm64 ;; \
+      x86_64)  node_arch=x64;   protoc_arch=x86_64;  sc_arch=x86_64;  hl_arch=x86_64; \
+               node_sum="${NODE_SHA256_X86_64}"; protoc_sum="${PROTOC_SHA256_X86_64}"; \
+               sc_sum="${SHELLCHECK_SHA256_X86_64}"; hl_sum="${HADOLINT_SHA256_X86_64}" ;; \
+      aarch64) node_arch=arm64; protoc_arch=aarch_64; sc_arch=aarch64; hl_arch=arm64; \
+               node_sum="${NODE_SHA256_AARCH64}"; protoc_sum="${PROTOC_SHA256_AARCH64}"; \
+               sc_sum="${SHELLCHECK_SHA256_AARCH64}"; hl_sum="${HADOLINT_SHA256_AARCH64}" ;; \
       *) echo "unsupported arch" >&2; exit 1 ;; \
     esac \
- && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-      | tar -xJ -C /opt/node --strip-components=1 \
+ && curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+ && echo "${node_sum}  /tmp/node.tar.xz" | sha256sum -c - \
+ && tar -xJ -C /opt/node --strip-components=1 -f /tmp/node.tar.xz && rm /tmp/node.tar.xz \
  && curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${protoc_arch}.zip" \
+ && echo "${protoc_sum}  /tmp/protoc.zip" | sha256sum -c - \
  && unzip -q /tmp/protoc.zip -d /opt/tools bin/protoc 'include/*' && rm /tmp/protoc.zip \
- && curl -fsSL "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" | tar -xz -C /tmp \
+ && curl -fsSL -o /tmp/bats.tar.gz "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" \
+ && echo "${BATS_SHA256}  /tmp/bats.tar.gz" | sha256sum -c - \
+ && tar -xz -C /tmp -f /tmp/bats.tar.gz && rm /tmp/bats.tar.gz \
  && "/tmp/bats-core-${BATS_VERSION}/install.sh" /opt/tools && rm -rf "/tmp/bats-core-${BATS_VERSION}" \
- && curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${sc_arch}.tar.xz" \
-      | tar -xJ -C /tmp && mv "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /opt/tools/bin/ && rm -rf /tmp/shellcheck-* \
+ && curl -fsSL -o /tmp/shellcheck.tar.xz "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${sc_arch}.tar.xz" \
+ && echo "${sc_sum}  /tmp/shellcheck.tar.xz" | sha256sum -c - \
+ && tar -xJ -C /tmp -f /tmp/shellcheck.tar.xz && mv "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /opt/tools/bin/ && rm -rf /tmp/shellcheck* \
  && curl -fsSL -o /opt/tools/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-${hl_arch}" \
+ && echo "${hl_sum}  /opt/tools/bin/hadolint" | sha256sum -c - \
  && chmod +x /opt/tools/bin/hadolint \
  && python3 -m venv /opt/tools/venv \
  && /opt/tools/venv/bin/pip install --no-cache-dir "diff-cover==${DIFF_COVER_VERSION}" \
@@ -101,9 +129,13 @@ RUN mkdir -p /opt/tools/bin /opt/node \
 FROM base AS go
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG GO_VERSION
-RUN case "$(uname -m)" in x86_64) go_arch=amd64 ;; aarch64) go_arch=arm64 ;; *) exit 1 ;; esac \
+ARG GO_SHA256_X86_64
+ARG GO_SHA256_AARCH64
+RUN case "$(uname -m)" in x86_64) go_arch=amd64; sum="${GO_SHA256_X86_64}" ;; aarch64) go_arch=arm64; sum="${GO_SHA256_AARCH64}" ;; *) exit 1 ;; esac \
  && mkdir -p /opt/go \
- && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" | tar -xz -C /opt/go --strip-components=1
+ && curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" \
+ && echo "${sum}  /tmp/go.tar.gz" | sha256sum -c - \
+ && tar -xz -C /opt/go --strip-components=1 -f /tmp/go.tar.gz && rm /tmp/go.tar.gz
 
 # ---------------------------------------------------------------- Final image
 FROM base AS final
