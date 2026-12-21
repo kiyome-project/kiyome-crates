@@ -38,6 +38,7 @@ pub mod memberlist;
 pub mod members;
 pub mod queue;
 pub mod suspicion;
+pub mod transport;
 pub mod wire;
 
 pub use limits::Limits;

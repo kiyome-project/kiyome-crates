@@ -19,9 +19,10 @@ use crate::awareness::Awareness;
 use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::compound;
 use crate::members::{
-    Effects, Member, MemberEvent, MemberState, Members, MembersConfig, canonical, ip_from,
+    Effects, Member, MemberEvent, MemberState, Members, MembersConfig, MembersError, canonical,
+    ip_from,
 };
-use crate::queue::BroadcastQueue;
+use crate::queue::{BroadcastId, BroadcastQueue};
 use crate::wire::{self, Ack, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
 
 /// Per-message cost when packing: the 2-byte compound part length (gossip.md §11.2).
@@ -294,6 +295,44 @@ impl Core {
         }
     }
 
+    /// Leaves the pool (gossip.md §10.8): marks the local node left and queues its own `dead`.
+    /// Returns that broadcast for the caller to wait on with [`Core::broadcast_done`], or `None`
+    /// when no other member is alive and there is nothing to wait for.
+    pub fn leave(&mut self, d: &dyn Delegate, now: Duration) -> Option<BroadcastId> {
+        self.now = now;
+        let fx = self.members.leave(now);
+        self.apply(d, fx).filter(|_| self.others_alive())
+    }
+
+    /// Re-announces the local node with `meta` at the next incarnation (gossip.md §10.8).
+    /// Returns the `alive` broadcast to wait on, as [`Core::leave`] does.
+    ///
+    /// # Errors
+    /// [`MembersError::MetaTooLong`] for `meta` over the limit (§8.7).
+    pub fn set_meta(
+        &mut self,
+        d: &dyn Delegate,
+        meta: Vec<u8>,
+        now: Duration,
+    ) -> Result<Option<BroadcastId>, MembersError> {
+        self.now = now;
+        let fx = self.members.set_meta(meta, now)?;
+        Ok(self.apply(d, fx).filter(|_| self.others_alive()))
+    }
+
+    /// Whether a broadcast left the queue: sent the retransmit limit times, or replaced by a
+    /// newer message about the same member (gossip.md §11.1).
+    #[must_use]
+    pub fn broadcast_done(&self, id: BroadcastId) -> bool {
+        self.queue.is_done(id)
+    }
+
+    fn others_alive(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.name != self.cfg.name && m.state == MemberState::Alive)
+    }
+
     pub(super) fn deliver_events(&mut self, d: &dyn Delegate) {
         for ev in std::mem::take(&mut self.events) {
             d.notify_event(&ev);
@@ -301,20 +340,22 @@ impl Core {
     }
 
     /// Queues the broadcast and applies the awareness change; events wait.
-    fn apply_queued(&mut self, fx: Effects) {
-        if let Some((name, msg)) = fx.broadcast {
-            self.queue.push(Some(name), msg);
-        }
+    fn apply_queued(&mut self, fx: Effects) -> Option<BroadcastId> {
+        let id = fx
+            .broadcast
+            .map(|(name, msg)| self.queue.push(Some(name), msg));
         self.awareness.apply(fx.awareness);
         self.events.extend(fx.events);
+        id
     }
 
-    pub(super) fn apply(&mut self, d: &dyn Delegate, mut fx: Effects) {
+    pub(super) fn apply(&mut self, d: &dyn Delegate, mut fx: Effects) -> Option<BroadcastId> {
         if let Some((existing, other)) = fx.conflict.take() {
             d.notify_conflict(&existing, &other);
         }
-        self.apply_queued(fx);
+        let id = self.apply_queued(fx);
         self.deliver_events(d);
+        id
     }
 
     /// gossip.md §8.2 step 4: the high queue first, newest first within a queue.
