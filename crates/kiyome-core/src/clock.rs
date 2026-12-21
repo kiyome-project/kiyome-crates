@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 #[cfg(feature = "tokio")]
-use std::time::Instant;
+use tokio::time::Instant;
 
 /// A boxed sleep future returned by [`Clock::sleep`].
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -23,6 +23,9 @@ pub trait Clock: Send + Sync + Debug {
 }
 
 /// The real clock, backed by the OS and the tokio timer.
+///
+/// Monotonic time is tokio's, so it follows paused time and simulated time (turmoil) like
+/// [`Clock::sleep`] does; outside those it is the OS monotonic clock.
 #[cfg(feature = "tokio")]
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {
@@ -73,6 +76,16 @@ mod tests {
         let before = tokio::time::Instant::now();
         clock.sleep(Duration::from_secs(30)).await;
         assert!(before.elapsed() >= Duration::from_secs(30));
+    }
+
+    // req: ARC-7
+    #[tokio::test(start_paused = true)]
+    async fn system_clock_monotonic_follows_paused_time() {
+        let clock = SystemClock::new();
+        let before = clock.monotonic();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let moved = clock.monotonic().saturating_sub(before);
+        assert!(moved.abs_diff(Duration::from_secs(10)) <= Duration::from_millis(1));
     }
 
     #[test]
