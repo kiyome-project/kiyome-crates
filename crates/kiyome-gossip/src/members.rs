@@ -7,6 +7,7 @@
 //! (§10.6); the core polls [`Members::next_suspicion_deadline`] and calls
 //! [`Members::expire_suspicions`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -107,8 +108,8 @@ pub struct Members {
     timers: BTreeMap<String, Suspicion>,
     cfg: MembersConfig,
     rng: Arc<dyn Rng>,
-    /// Entries examined or moved, for [`Members::work`].
-    work: u64,
+    /// Entries examined or moved, for [`Members::work`]; a `Cell` so `iter` can charge it.
+    work: Cell<u64>,
 }
 
 impl Members {
@@ -126,7 +127,7 @@ impl Members {
             timers: BTreeMap::new(),
             cfg,
             rng,
-            work: 0,
+            work: Cell::new(0),
         };
         let fx = Effects {
             broadcast: Some(members.alive_broadcast()),
@@ -153,7 +154,9 @@ impl Members {
 
     /// Every member: the local one, then the others in table order.
     pub fn iter(&self) -> impl Iterator<Item = &Member> {
-        std::iter::once(&self.local).chain(self.order.iter().filter_map(|n| self.others.get(n)))
+        std::iter::once(&self.local)
+            .chain(self.order.iter().filter_map(|n| self.others.get(n)))
+            .inspect(|_| self.charge(1))
     }
 
     /// The member count `n` of gossip.md §10.1, dead and left members included.
@@ -182,7 +185,7 @@ impl Members {
     /// not visible here (`Vsn` pads a short one), so the `alive` and push/pull decodes drop a
     /// `Vsn` under six bytes before this is called (§8.8, §10.10).
     pub fn on_alive(&mut self, m: &Alive, now: Duration, bootstrap: bool) -> Effects {
-        self.work = self.work.saturating_add(1);
+        self.charge(1);
         let is_local = m.node == self.local.name;
         if is_local && self.left {
             return Effects::default();
@@ -294,7 +297,7 @@ impl Members {
 
     /// Inserts at a random position (gossip.md §10.1): append, then swap with a random slot.
     fn insert(&mut self, member: Member) {
-        self.work = self.work.saturating_add(2); // the append and the swap
+        self.charge(2); // the append and the swap
         self.order.push(member.name.clone());
         self.others.insert(member.name.clone(), member);
         let len = u64::try_from(self.order.len()).unwrap_or(u64::MAX);
@@ -308,7 +311,7 @@ impl Members {
 
     /// Handles a `suspect` (gossip.md §10.6, §10.5).
     pub fn on_suspect(&mut self, m: &Suspect, now: Duration) -> Effects {
-        self.work = self.work.saturating_add(1);
+        self.charge(1);
         let mut fx = Effects::default();
         let Some(old) = self.get(&m.node) else {
             return fx;
@@ -349,7 +352,7 @@ impl Members {
 
     /// Handles a `dead`; `From` equal to `Node` means the node left (gossip.md §10.6).
     pub fn on_dead(&mut self, m: &Dead, now: Duration) -> Effects {
-        self.work = self.work.saturating_add(1);
+        self.charge(1);
         let mut fx = Effects::default();
         let Some(old) = self.get(&m.node) else {
             return fx;
@@ -459,12 +462,19 @@ impl Members {
         Ok(self.on_alive(&alive, now, true))
     }
 
-    /// The entries `on_alive`, `on_suspect`, `on_dead` and `reap` examined or moved, for
-    /// linearity tests.
+    /// The entries examined or moved, for linearity tests: by `on_alive`, `on_suspect`,
+    /// `on_dead` and `reap`, and every member [`Members::iter`] yields. Contract: any loop over
+    /// the table (or the queue, [`crate::queue::BroadcastQueue::work`]) in these paths charges
+    /// it, so a scan per entry shows as quadratic work.
     #[doc(hidden)]
     #[must_use]
     pub fn work(&self) -> u64 {
-        self.work
+        self.work.get()
+    }
+
+    fn charge(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.work.set(self.work.get().saturating_add(n));
     }
 
     /// The earliest running suspicion deadline. A confirmation (`on_suspect`) can shorten it
@@ -508,10 +518,7 @@ impl Members {
     /// Drops dead and left members whose last state change is older than
     /// `gossip_to_the_dead` (gossip.md §10.2). The local member stays.
     pub fn reap(&mut self, now: Duration, gossip_to_the_dead: Duration) {
-        let examined = self.others.len() + self.order.len() + self.timers.len();
-        self.work = self
-            .work
-            .saturating_add(u64::try_from(examined).unwrap_or(u64::MAX));
+        self.charge(self.others.len() + self.order.len() + self.timers.len());
         self.others.retain(|_, m| {
             !(matches!(m.state, MemberState::Dead | MemberState::Left)
                 && now.saturating_sub(m.state_change) > gossip_to_the_dead)

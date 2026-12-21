@@ -17,18 +17,13 @@ use kiyome_core::rng::{below, shuffle};
 use super::Delegate;
 use crate::awareness::Awareness;
 use crate::config::{ConfigError, MemberlistConfig, Timings};
-use crate::frame::compound;
+use crate::frame::{COMPOUND_HEADER, OVERHEAD, compound};
 use crate::members::{
     Effects, Member, MemberEvent, MemberState, Members, MembersConfig, MembersError, canonical,
     ip_from,
 };
 use crate::queue::{BroadcastId, BroadcastQueue};
 use crate::wire::{self, Ack, Alive, IndirectPing, Msg, Nack, Ping, Suspect, USER, encode};
-
-/// Per-message cost when packing: the 2-byte compound part length (gossip.md §11.2).
-const OVERHEAD: usize = 2;
-/// The compound header: type and count (gossip.md §11.2).
-const COMPOUND_HEADER: usize = 2;
 
 /// Work for the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,7 +312,9 @@ impl Core {
         .min()
     }
 
-    /// The entries the queue and the member table examined or moved, for linearity tests.
+    /// The entries the queue and the member table examined or moved, for linearity tests. Any
+    /// loop over either in the handler and merge paths must charge it (see
+    /// [`crate::members::Members::work`]).
     #[doc(hidden)]
     #[must_use]
     pub fn work(&self) -> u64 {

@@ -166,7 +166,8 @@ impl BroadcastQueue {
     }
 
     /// The entries `pick` examined and push, replacement and `pick` moved, for linearity
-    /// tests.
+    /// tests. Contract: any loop over the queue in these paths charges it, so a scan per entry
+    /// shows as quadratic work.
     #[doc(hidden)]
     #[must_use]
     pub fn work(&self) -> u64 {
