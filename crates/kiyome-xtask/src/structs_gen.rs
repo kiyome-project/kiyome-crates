@@ -297,11 +297,42 @@ fn write_condition(ident: &str, f: &Field) -> Option<String> {
     }
 }
 
+/// Encoder the generated `go` helper uses to re-encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    /// `kiyome_codec::to_vec`: Nomad's (ronin's) rules.
+    Plain,
+    /// `Options::consul()`: Consul's rules.
+    Consul,
+}
+
+impl Codec {
+    /// The `[schema] codec` value: absent for plain, or `"consul"`.
+    ///
+    /// # Errors
+    /// Fails on any other value, naming the key and the value.
+    pub fn from_config(value: Option<&str>) -> Result<Self> {
+        match value {
+            None => Ok(Self::Plain),
+            Some("consul") => Ok(Self::Consul),
+            Some(other) => bail!("[schema] codec must be \"consul\" or absent, not {other:?}"),
+        }
+    }
+
+    /// The expression that encodes `value` in the generated `go` helper.
+    const fn encode(self) -> &'static str {
+        match self {
+            Self::Plain => "kiyome_codec::to_vec(&value)\n",
+            Self::Consul => "kiyome_codec::to_vec_with(&value, kiyome_codec::Options::consul())\n",
+        }
+    }
+}
+
 /// Renders the generated module (unformatted).
 ///
 /// # Errors
 /// Fails on unmappable types or field name clashes.
-pub fn render(schema: &Schema, title: &str) -> Result<String> {
+pub fn render(schema: &Schema, title: &str, codec: Codec) -> Result<String> {
     let mapper = Mapper::new(schema);
     let mut out = String::new();
     let _ = write!(
@@ -335,11 +366,10 @@ pub fn render(schema: &Schema, title: &str) -> Result<String> {
          #[must_use]\n\
          pub fn reencode_msgpack(type_name: &str, bytes: &[u8]) -> Option<Result<Vec<u8>, kiyome_codec::Error>> {\n\
          fn go<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Vec<u8>, kiyome_codec::Error> {\n\
-         let value: T = kiyome_codec::from_slice(bytes)?;\n\
-         kiyome_codec::to_vec(&value)\n\
-         }\n\
-         Some(match type_name {\n",
+         let value: T = kiyome_codec::from_slice(bytes)?;\n",
     );
+    out.push_str(codec.encode());
+    out.push_str("}\nSome(match type_name {\n");
     for (name, def) in &schema.types {
         if def.fields.is_some() {
             w!(out, "{name:?} => go::<{name}>(bytes),");
@@ -382,8 +412,9 @@ pub fn rustfmt(source: &str) -> Result<String> {
 /// # Errors
 /// Fails on schema errors, rustfmt errors, or (with `check`) a stale file.
 pub fn run(root: &Path, config: &crate::config::Schema, check: bool) -> Result<String> {
+    let codec = Codec::from_config(config.codec.as_deref())?;
     let schema = Schema::from_config(root, config)?;
-    let source = rustfmt(&render(&schema, &config.title)?)?;
+    let source = rustfmt(&render(&schema, &config.title, codec)?)?;
     let output = config.output.display();
     let path = root.join(&config.output);
     if check {
@@ -589,6 +620,36 @@ mod tests {
         }
         assert!(m.rust("map[string").is_err());
         assert!(m.rust("func()").is_err());
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn codec_defaults_to_plain_encoding() {
+        let codec = Codec::from_config(None).unwrap();
+        let code = render(&Schema::default(), "T", codec).unwrap();
+        assert!(code.contains("kiyome_codec::to_vec(&value)"), "{code}");
+        assert!(!code.contains("to_vec_with"), "{code}");
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn consul_codec_encodes_with_consul_options() {
+        let codec = Codec::from_config(Some("consul")).unwrap();
+        let code = render(&Schema::default(), "T", codec).unwrap();
+        assert!(
+            code.contains("kiyome_codec::to_vec_with(&value, kiyome_codec::Options::consul())"),
+            "{code}"
+        );
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn unknown_codec_is_a_config_error() {
+        let err = Codec::from_config(Some("nomad")).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "[schema] codec must be \"consul\" or absent, not \"nomad\""
+        );
     }
 
     #[test]
