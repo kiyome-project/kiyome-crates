@@ -1139,6 +1139,7 @@ version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "flate2",
  "getrandom 0.4.4",
  "kiyome-codec",
  "proptest",
@@ -1147,6 +1148,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zeroize",
 ]
 

@@ -396,7 +396,7 @@ struct AliveLengths {
 // ruling: M4b-Q19 — every body struct is `#[serde(default)]`: a missing field is zero, empty
 // or `None` — interop risk: a message the reference would reject is accepted with zeros; a
 // zero `Vsn` still fails `Vsn::valid` (§10.6).
-fn body_of<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, WireError> {
+pub(crate) fn body_of<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T, WireError> {
     let mut opts = Options::default();
     opts.max_elements = Some(u64::try_from(body.len()).unwrap_or(u64::MAX));
     // ruling: M4b-Q18 — bytes after a complete body are ignored; compound and stream lengths
