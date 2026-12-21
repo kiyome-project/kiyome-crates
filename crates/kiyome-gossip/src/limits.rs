@@ -45,7 +45,8 @@ pub struct Limits {
     /// Least average rate, bytes per second, at which a stream body must arrive while it holds
     /// a decode permit; 0 turns the check off.
     pub stream_body_rate: usize,
-    /// Time a stream body may take before [`Limits::stream_body_rate`] applies.
+    /// Time a stream body may take before [`Limits::stream_body_rate`] applies; above zero
+    /// while the rate is.
     pub stream_body_grace: Duration,
 }
 
