@@ -193,6 +193,11 @@ impl<T: Transport> Memberlist<T> {
     /// M4b-Q27), and spawns the UDP receive loop, the accept loop and the timer loop. They run
     /// until [`Memberlist::shutdown`], `stop`, or the member is dropped.
     ///
+    /// Bind both sockets in the advertise address's family; an IPv4-mapped advertise address
+    /// counts as IPv4. The core stores and announces every address canonically (ruling
+    /// M4b-Q47), so it sends to IPv4 peers at IPv4 addresses, which an IPv6-only socket cannot
+    /// reach.
+    ///
     /// Set the UDP socket's receive buffer (`SO_RCVBUF`) to 2 MiB before passing it, as the
     /// reference requests (gossip.md §8.7): the receive loop sends each datagram's replies
     /// before it reads the next (ruling M4b-Q58), so a burst waits in that buffer.
@@ -234,8 +239,11 @@ impl<T: Transport> Memberlist<T> {
             framing.limits.stream_decodes,
             framing.limits.push_pulls,
         );
-        let (timings, advertise, name) = (cfg.timings, cfg.advertise, cfg.name.clone());
+        let (timings, name) = (cfg.timings, cfg.name.clone());
         let core = Core::new(cfg, env.rng().clone(), env.clock().monotonic())?;
+        // ruling: M4b-Q47 — canonical, as the core announces it, so the stream ping's
+        // SourceAddr is the UDP ping's.
+        let advertise = core.local().addr;
         let stop = stop.child_token();
         let s = Arc::new(Shared {
             t,

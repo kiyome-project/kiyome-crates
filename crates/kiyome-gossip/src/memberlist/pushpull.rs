@@ -453,6 +453,10 @@ impl Core {
                         meta: n.meta,
                         vsn: n.vsn,
                     };
+                    // ruling: M4b-Q62 — as for an alive datagram.
+                    if !self.alive_fits(&alive) {
+                        continue;
+                    }
                     self.members.on_alive(&alive, now, false)
                 }
                 Some(MemberState::Left) => {

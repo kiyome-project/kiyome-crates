@@ -78,10 +78,21 @@ pub enum ConfigError {
     /// A gossip, probe or push/pull interval of zero, which would tick without end.
     #[error("timer intervals must be above zero")]
     ZeroInterval,
-    /// A stream limit of zero, which would refuse every stream of its kind, or a zero
+    /// A limit of zero that would stop the node: a stream limit (every stream of its kind
+    /// refused), `max_replies_per_packet` (every ping), `max_nesting` (every datagram),
+    /// `handoff_queue_depth` (every gossip message) or `tcp_timeout` (every stream); or a zero
     /// `stream_body_grace` with a `stream_body_rate` above 0, which would fail every body.
     #[error("limit {0} must be at least 1")]
     ZeroLimit(&'static str),
+    /// `udp_receive_buffer` below `udp_budget`, which would drop the largest datagrams a peer
+    /// with the same settings sends (gossip.md §8.7).
+    #[error("UDP receive buffer of {buffer} bytes is below the {budget}-byte send budget")]
+    ReceiveBufferBelowBudget {
+        /// `udp_receive_buffer`.
+        buffer: usize,
+        /// `udp_budget`.
+        budget: usize,
+    },
 }
 
 impl MemberlistConfig {
@@ -113,9 +124,11 @@ impl MemberlistConfig {
     /// # Errors
     /// [`ConfigError::MetaTooLong`] for `meta` over `framing.limits.meta` (512, §8.7),
     /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
-    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval, and
-    /// [`ConfigError::ZeroLimit`] for a zero `stream_decodes`, `max_inbound_streams` or
-    /// `push_pulls`, or a zero `stream_body_grace` while `stream_body_rate` is above 0.
+    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval,
+    /// [`ConfigError::ZeroLimit`] for a zero `stream_decodes`, `max_inbound_streams`,
+    /// `push_pulls`, `max_replies_per_packet`, `max_nesting`, `handoff_queue_depth` or
+    /// `tcp_timeout`, or a zero `stream_body_grace` while `stream_body_rate` is above 0, and
+    /// [`ConfigError::ReceiveBufferBelowBudget`] for `udp_receive_buffer` below `udp_budget`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let max = self.framing.limits.meta;
         if self.meta.len() > max {
@@ -137,10 +150,20 @@ impl MemberlistConfig {
             ("stream_decodes", l.stream_decodes),
             ("max_inbound_streams", l.max_inbound_streams),
             ("push_pulls", l.push_pulls),
+            ("max_replies_per_packet", l.max_replies_per_packet),
+            ("max_nesting", l.max_nesting),
+            ("handoff_queue_depth", t.handoff_queue_depth),
+            ("tcp_timeout", usize::from(!t.tcp_timeout.is_zero())),
         ] {
             if v == 0 {
                 return Err(ConfigError::ZeroLimit(name));
             }
+        }
+        if l.udp_receive_buffer < l.udp_budget {
+            return Err(ConfigError::ReceiveBufferBelowBudget {
+                buffer: l.udp_receive_buffer,
+                budget: l.udp_budget,
+            });
         }
         // ruling: M4b-Q60 — with a rate above 0, a zero grace fails a body before its first
         // byte can arrive.

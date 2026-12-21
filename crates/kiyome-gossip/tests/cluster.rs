@@ -1034,3 +1034,70 @@ fn large_body_above_the_rate_is_unaffected() {
     // At about 0.5 MiB/s the same body falls behind and the stream closes without a reply.
     assert_eq!(send_large_body(16 << 10), 0);
 }
+
+// req: ARC-7
+#[test]
+fn stream_ping_names_the_canonical_advertise_address() {
+    // The core stores an IPv4-mapped advertise address as IPv4 (ruling M4b-Q47), so its UDP
+    // pings carry a 4-byte SourceAddr; the shell's stream ping (gossip.md §10.3 step 5) must
+    // carry the same.
+    // (the stream ping's SourceAddr, the 4 bytes of x's address)
+    type Seen = (Option<Vec<u8>>, Vec<u8>);
+    let mut c = Cluster::new(TICK);
+    let seen: Arc<Mutex<Option<Seen>>> = Arc::default();
+    let out = seen.clone();
+    // The probe target: announces itself, ignores UDP pings and records the stream ping.
+    c.sim.host("t", move || {
+        let out = out.clone();
+        async move {
+            let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+            let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+            tokio::time::sleep(10 * TICK).await;
+            let me = SocketAddr::new(turmoil::lookup("t"), PORT);
+            let alive = plain()
+                .seal_packet(&wire::encode(&alive_msg("t", me, VSN, b"")))
+                .unwrap();
+            udp.send_to(&alive, (turmoil::lookup("x"), PORT)).await?;
+            loop {
+                let (mut s, _) = listener.accept().await?;
+                let msg = plain().read_stream(&mut s).await.unwrap();
+                if let Ok(wire::Msg::Ping(p)) = wire::decode(&msg) {
+                    let x = support::ip_bytes(SocketAddr::new(turmoil::lookup("x"), PORT));
+                    *out.lock().unwrap() = Some((p.source_addr, x));
+                }
+            }
+        }
+    });
+    c.sim.client("x", async move {
+        let std::net::IpAddr::V4(ip) = turmoil::lookup("x") else {
+            unreachable!("turmoil hosts are IPv4")
+        };
+        let advertise = SocketAddr::new(ip.to_ipv6_mapped().into(), PORT);
+        let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+        let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+        let cfg =
+            MemberlistConfig::new("x".into(), advertise, test_lan(), plain(), VSN, Vec::new())?;
+        let env = Env::new(
+            Arc::new(kiyome_core::SystemClock::new()),
+            Arc::new(kiyome_testkit::SeededRng::new(1)),
+            Arc::new(kiyome_testkit::SeqIdGen::default()),
+        );
+        let _ml = Memberlist::start(
+            support::TurmoilTransport::default(),
+            udp,
+            listener,
+            cfg,
+            env,
+            Arc::new(Recorder::default()),
+            CancellationToken::new(),
+        )
+        .await?;
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+    c.run_until(10 * S, |_| seen.lock().unwrap().is_some())
+        .expect("the probe falls back to a stream ping");
+    let (source, x) = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(x.len(), 4);
+    assert_eq!(source, Some(x));
+}
