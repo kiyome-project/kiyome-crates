@@ -20,13 +20,17 @@
       "line": 98.73,
       "branch": 100.0
     },
+    "kiyome-state": {
+      "line": 98.8,
+      "branch": 100.0
+    },
     "kiyome-testkit": {
       "line": 100.0,
       "branch": 100.0
     },
     "kiyome-xtask": {
-      "line": 99.6,
-      "branch": 97.58
+      "line": 99.55,
+      "branch": 97.65
     },
     "xtask": {
       "line": 100.0,
