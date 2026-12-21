@@ -516,3 +516,35 @@ fn lying_header_is_bounded() {
         "{e}"
     );
 }
+
+#[test]
+fn long_name_entry_is_capped() {
+    // req: SNAP-001
+    // A GNU long-name entry is buffered by the tar reader before any member
+    // check; the cap on the whole stream stops it.
+    let mut tar = Vec::new();
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::GNULongName);
+    h.set_size(200_000);
+    h.set_cksum();
+    tar.extend_from_slice(h.as_bytes());
+    tar.extend(std::iter::repeat_n(b'a', 200_000));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let archive = gz.finish().unwrap();
+    let limits = Limits {
+        state_bin: 10,
+        small_member: 10,
+    };
+    let e = read_archive_with_limits(archive.as_slice(), limits).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ArchiveError::TooLarge {
+                member: "archive",
+                ..
+            }
+        ),
+        "{e}"
+    );
+}
