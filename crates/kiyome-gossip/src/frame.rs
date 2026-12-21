@@ -24,6 +24,10 @@ use crate::wire::{
 const SEAL_VERSION: u8 = 1;
 /// gossip.md §8.4: `Algo` 0 is LZW.
 const LZW: u8 = 0;
+/// Per-message cost when packing: the 2-byte compound part length (gossip.md §11.2).
+pub(crate) const OVERHEAD: usize = 2;
+/// The compound header: type and count (gossip.md §11.2).
+pub(crate) const COMPOUND_HEADER: usize = 2;
 
 /// A packet and stream label of 1 to 255 bytes (gossip.md §8.3 step 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +206,13 @@ impl Framing {
     pub fn packet_overhead(&self) -> usize {
         let keys = self.ring().map_or(0, |_| overhead(SEAL_VERSION));
         self.label_header().len() + keys
+    }
+
+    /// [`Framing::packet_overhead`] once a key is installed: the label header and the
+    /// version-1 encryption overhead, keys or not (ruling M4b-Q62).
+    #[must_use]
+    pub fn max_packet_overhead(&self) -> usize {
+        self.label_header().len() + overhead(SEAL_VERSION)
     }
 
     /// Opens a datagram in the order of gossip.md §8.2: label, decryption, the outermost CRC,

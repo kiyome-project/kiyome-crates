@@ -4,7 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use crate::frame::Framing;
+use crate::frame::{COMPOUND_HEADER, Framing, OVERHEAD};
 use crate::wire::{Alive, Msg, Ping, Vsn, encode};
 
 /// The memberlist timings of one pool; the gossip.md §9.1 rows give their meaning.
@@ -93,8 +93,8 @@ pub enum ConfigError {
         /// `udp_budget`.
         budget: usize,
     },
-    /// A node name of this many bytes whose `alive` or ping cannot fit one datagram (gossip.md
-    /// §11.2, ruling M4b-Q62).
+    /// A node name of this many bytes whose `alive` (at the meta limit) or ping cannot fit one
+    /// datagram once a key is installed (gossip.md §11.2, ruling M4b-Q62).
     #[error("node name of {0} bytes does not fit one datagram")]
     NameTooLong(usize),
 }
@@ -133,8 +133,8 @@ impl MemberlistConfig {
     /// `push_pulls`, `max_replies_per_packet`, `max_nesting`, `handoff_queue_depth` or
     /// `tcp_timeout`, or a zero `stream_body_grace` while `stream_body_rate` is above 0, and
     /// [`ConfigError::ReceiveBufferBelowBudget`] for `udp_receive_buffer` below `udp_budget`,
-    /// and [`ConfigError::NameTooLong`] for a name whose `alive` or ping cannot fit one
-    /// datagram.
+    /// and [`ConfigError::NameTooLong`] for a name whose `alive` (at the meta limit) or ping
+    /// cannot fit one datagram once a key is installed.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let max = self.framing.limits.meta;
         if self.meta.len() > max {
@@ -176,16 +176,19 @@ impl MemberlistConfig {
         if l.stream_body_rate > 0 && l.stream_body_grace.is_zero() {
             return Err(ConfigError::ZeroLimit("stream_body_grace"));
         }
+        // ruling: M4b-Q62 — checked at the worst case, so no later `set_meta` or key install
+        // makes the local alive or ping unsendable.
         if !self.name_fits() {
             return Err(ConfigError::NameTooLong(self.name.len()));
         }
         Ok(())
     }
 
-    /// ruling: M4b-Q62 — whether the local `alive` at the highest incarnation fits one datagram
-    /// as a compound part (gossip.md §11.2 gossip tick: 2-byte header and part length), and a
-    /// ping naming a peer of the same name length, with a 16-byte `SourceAddr` and the highest
-    /// `SeqNo`, fits alone.
+    /// ruling: M4b-Q62 — whether the local `alive` at the highest incarnation and the meta limit
+    /// fits one datagram as a compound part (gossip.md §11.2 gossip tick: header and part
+    /// length), and a ping naming a peer of the same name length, with a 16-byte `SourceAddr`
+    /// and the highest `SeqNo`, fits alone; both with the label and the version-1 encryption
+    /// overhead, keys or not.
     fn name_fits(&self) -> bool {
         let addr = match self.advertise.ip() {
             IpAddr::V4(v4) => v4.octets().to_vec(),
@@ -196,7 +199,7 @@ impl MemberlistConfig {
             node: self.name.clone(),
             addr,
             port: self.advertise.port(),
-            meta: self.meta.clone(),
+            meta: vec![0; self.framing.limits.meta],
             vsn: self.vsn,
         }));
         let ping = encode(&Msg::Ping(Ping {
@@ -210,7 +213,7 @@ impl MemberlistConfig {
             .framing
             .limits
             .udp_budget
-            .saturating_sub(self.framing.packet_overhead());
-        alive.len().saturating_add(2 + 2) <= room && ping.len() <= room
+            .saturating_sub(self.framing.max_packet_overhead());
+        alive.len().saturating_add(COMPOUND_HEADER + OVERHEAD) <= room && ping.len() <= room
     }
 }

@@ -1151,6 +1151,8 @@ fn a_datagram_over_the_budget_is_not_sent() {
         .unwrap();
     let mut p = Pool::with(1, 31, &f, |c| c.name = "n".repeat(200));
     p.introduce(0, &target, addr(5), VSN, true);
+    assert!(p.step(p.now()), "the hand-off queue is due");
+    assert_eq!(p.state(0, &target), Some(MemberState::Alive));
     p.run_for(3 * S);
     let sizes = packet_sizes(&p);
     assert!(sizes.iter().all(|n| *n <= 1400), "{sizes:?}");
@@ -1422,7 +1424,7 @@ fn delegate_sends_are_flushed_after_each_callback() {
 fn oversized_ping_suspect_compound_falls_back_to_the_ping_alone() {
     // ruling: M4b-Q89, M4b-Q62 — the ping plus suspect compound (gossip.md §10.3 step 2) is
     // judged uncompressed (§11.2 packs before compressing); over the 1400-byte budget, the
-    // probe sends the ping alone. A random name keeps compression from hiding the size.
+    // probe sends the ping alone, even though this compound would fit once compressed.
     let rng = SeededRng::new(14);
     let name: String = (0..700)
         .map(|_| char::from(b'a' + u8::try_from(rng.next_u64() % 26).unwrap()))
@@ -1448,12 +1450,29 @@ fn oversized_ping_suspect_compound_falls_back_to_the_ping_alone() {
         .iter()
         .find(|(.., ms)| ms.iter().any(|m| matches!(m, Msg::Ping(_))))
         .expect("a probe");
-    assert!(
-        matches!(ms.as_slice(), [Msg::Ping(p)] if p.node == name),
-        "{ms:?}"
-    );
+    let [Msg::Ping(ping)] = ms.as_slice() else {
+        panic!("{ms:?}");
+    };
+    assert_eq!(ping.node, name);
     let probe: Vec<_> = to_target.iter().filter(|(t, ..)| t == at).collect();
     assert_eq!(probe.len(), 1, "one datagram");
+    // The compound it replaced: over the budget packed, within it sealed (compressed).
+    let suspect = Msg::Suspect(Suspect {
+        incarnation: 1,
+        node: name.clone(),
+        from: "n0".into(),
+    });
+    let parts = [encode(&Msg::Ping(ping.clone())), encode(&suspect)];
+    let c = compound(&parts).remove(0);
+    assert!(c.len() > 1400, "{}", c.len());
+    assert!(p.framing.seal_packet(&c).unwrap().len() <= 1400);
+    // The suspect still reaches the target, by gossip.
+    assert!(to_target.iter().any(|(t, .., ms)| {
+        t > at
+            && ms
+                .iter()
+                .any(|m| matches!(m, Msg::Suspect(s) if s.node == name))
+    }));
 }
 
 // req: ARC-6
@@ -1487,6 +1506,82 @@ fn local_name_too_long_for_a_ping_is_refused() {
     };
     assert_eq!(new(700).unwrap_err(), ConfigError::NameTooLong(700));
     assert!(new(64).is_ok());
+}
+
+/// The longest local name `new` accepts with `plain` framing.
+fn longest_name() -> usize {
+    (1..700)
+        .take_while(|n| {
+            MemberlistConfig::new(
+                "a".repeat(*n),
+                addr(1),
+                test_lan(),
+                plain(),
+                VSN,
+                Vec::new(),
+            )
+            .is_ok()
+        })
+        .last()
+        .unwrap()
+}
+
+// req: ARC-6
+#[test]
+fn local_name_is_checked_at_the_worst_case() {
+    // ruling: M4b-Q62 — the name is checked with meta at its limit (512, gossip.md §8.7) and
+    // the version-1 encryption overhead (29, §8.5, §11.2) even without keys, so a name whose
+    // ping fits only a keyless pool is refused.
+    let ping = |n: usize| {
+        encode(&Msg::Ping(Ping {
+            seq_no: u32::MAX,
+            node: "a".repeat(n),
+            source_addr: Some(vec![0; 16]),
+            source_port: Some(addr(1).port()),
+            source_node: Some("a".repeat(n)),
+        }))
+        .len()
+    };
+    let keyless = (1..700).take_while(|n| ping(*n) <= 1400).last().unwrap();
+    let r = MemberlistConfig::new(
+        "a".repeat(keyless),
+        addr(1),
+        test_lan(),
+        plain(),
+        VSN,
+        vec![],
+    );
+    assert_eq!(r.unwrap_err(), ConfigError::NameTooLong(keyless));
+    assert!(longest_name() < keyless);
+}
+
+// req: ARC-6
+#[test]
+fn pings_still_fit_after_a_key_install() {
+    // ruling: M4b-Q62 — a pool started keyless with the longest name, meta at its limit and a
+    // peer of the same name length still sends its pings once a key is installed (§8.5).
+    let ring = Arc::new(RwLock::new(Keyring::default()));
+    let f = Framing {
+        keyring: Some(ring.clone()),
+        compression: false,
+        ..plain()
+    };
+    let n = longest_name();
+    let mut p = Pool::with(1, 34, &f, |c| {
+        c.name = "a".repeat(n);
+        c.meta = vec![0; 512];
+    });
+    let target = "t".repeat(n);
+    p.introduce(0, &target, addr(5), VSN, true);
+    assert!(p.step(p.now()), "the hand-off queue is due");
+    assert_eq!(p.state(0, &target), Some(MemberState::Alive));
+    ring.write()
+        .unwrap()
+        .add(SecretKey::try_from(vec![7u8; 16]).unwrap());
+    p.run_for(3 * S);
+    let sizes = packet_sizes(&p);
+    assert!(sizes.iter().all(|s| *s <= 1400), "{sizes:?}");
+    assert!(pings(&p, 0).iter().any(|(.., ping)| ping.node == target));
 }
 
 /// The core's work to merge `n` new alive entries (gossip.md §10.10).
