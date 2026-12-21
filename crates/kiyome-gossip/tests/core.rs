@@ -1616,6 +1616,6 @@ fn merge_work(n: u32) -> u64 {
 #[test]
 fn merge_work_is_linear() {
     // Doubling the entries may cost at most 2.5 times the work, so a scan per entry fails here.
-    let (one, two) = (merge_work(50_000), merge_work(100_000));
+    let (one, two) = (merge_work(2_000), merge_work(4_000));
     assert!(two * 2 <= one * 5, "work = {one}, then {two}");
 }

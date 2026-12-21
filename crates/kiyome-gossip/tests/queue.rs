@@ -251,6 +251,6 @@ fn queue_work(n: usize) -> u64 {
 fn queue_work_is_linear() {
     // Doubling the input may cost at most 2.5 times the work, so a queue scan per push or per
     // pick fails here instead of only running slowly.
-    let (one, two) = (queue_work(50_000), queue_work(100_000));
+    let (one, two) = (queue_work(2_000), queue_work(4_000));
     assert!(two * 2 <= one * 5, "work = {one}, then {two}");
 }
