@@ -288,24 +288,18 @@ fn re_encodes_captured_memberlist_bodies_byte_exact() {
     // The 121 messages of gossip-summary.txt's received counts, the ack, and the opened
     // encrypted ack's two parts.
     assert_eq!(leaves.len(), 121 + 1 + 2);
-    let differ: Vec<_> = leaves
-        .into_iter()
-        .filter(|leaf| encode(&decode(leaf).unwrap()) != *leaf)
-        .collect();
-    // Finding F1 (Task 12 report), awaiting a ruling: Consul's relay ack writes an empty
-    // `Payload` as msgpack nil `c0` (gossip.md §10.3 obs; line 137 of gossip-datagrams.jsonl).
-    // `Vec<u8>` cannot keep nil apart from empty (ruling M4b-Q21), so it re-encodes as `a0`.
-    // Consul took the probe's `a0` acks to its own pings without complaint (same capture).
-    let relay_ack = unhex("0282a75061796c6f6164c0a55365714e6f6a");
-    assert_eq!(differ, std::slice::from_ref(&relay_ack));
-    let mut ours = relay_ack;
-    ours[10] = 0xa0;
+    for leaf in leaves {
+        let msg = decode(&leaf).unwrap();
+        assert_eq!(encode(&msg), leaf, "{msg:?}");
+    }
+    // ruling M4b-Q61: Consul's relay ack writes its empty `Payload` as nil `c0` (gossip.md §10.3
+    // obs; line 137), the only empty byte field in these bodies; so do we.
     assert_eq!(
         encode(&Msg::Ack(Ack {
             seq_no: 106,
             payload: Vec::new()
         })),
-        ours
+        rx(137)
     );
 }
 
@@ -738,7 +732,7 @@ async fn read_all(f: &Framing, bytes: &[u8]) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     // req: ARC-6
     #[test]
