@@ -19,7 +19,9 @@ use crate::members::MemberEvent;
 pub struct SerfDelegate {
     serf: Mutex<Serf>,
     clock: Arc<dyn Clock>,
-    #[expect(dead_code, reason = "bounds stashed state merges (Task 20)")]
+    /// `(state, join, ignore_old)` for the pool loop (ruling M4b-Q84). Never held with the
+    /// Serf lock.
+    stash: Mutex<Vec<(Vec<u8>, bool, bool)>>,
     max_stashed: usize,
 }
 
@@ -31,6 +33,7 @@ impl SerfDelegate {
         Self {
             serf: Mutex::new(serf),
             clock,
+            stash: Mutex::new(Vec::new()),
             max_stashed,
         }
     }
@@ -39,6 +42,13 @@ impl SerfDelegate {
     pub fn with<R>(&self, f: impl FnOnce(&mut Serf) -> R) -> R {
         // A panic under the lock leaves Serf as consistent as any single call does.
         f(&mut self.serf.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The push/pull states stashed by `merge_remote_state`, as `(state, join, ignore_old)`,
+    /// drained. The pool loop merges each with [`begin_state_merge`](super::begin_state_merge)
+    /// and [`Serf::state_merge_step`] under the Serf lock only (ruling M4b-Q84).
+    pub fn take_state_merges(&self) -> Vec<(Vec<u8>, bool, bool)> {
+        std::mem::take(&mut *self.stash.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -50,6 +60,20 @@ impl Delegate for SerfDelegate {
 
     fn broadcasts(&self, overhead: usize, limit: usize) -> Vec<Vec<u8>> {
         self.with(|s| s.broadcasts(overhead, limit))
+    }
+
+    fn local_state(&self, _join: bool) -> Vec<u8> {
+        self.with(|s| s.local_state())
+    }
+
+    /// Stashes the state with the running join's ignore-old mark, at most `max_stashed`;
+    /// when full, the state is dropped (ruling M4b-Q84).
+    fn merge_remote_state(&self, state: &[u8], join: bool) {
+        let ignore_old = self.with(|s| s.join_ignore_old());
+        let mut stash = self.stash.lock().unwrap_or_else(PoisonError::into_inner);
+        if stash.len() < self.max_stashed {
+            stash.push((state.to_vec(), join, ignore_old));
+        }
     }
 
     fn notify_event(&self, ev: &MemberEvent) {

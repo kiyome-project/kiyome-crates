@@ -17,8 +17,9 @@ use kiyome_gossip::internals::decode_push_pull;
 use kiyome_gossip::internals::frame::Framing;
 use kiyome_gossip::internals::serf::{
     EventEntry, EventSlot, Filter, JoinIntent, LamportClock, LeaveIntent, MemberRecord, Query,
-    QueryResponse, RelayAddr, RelayHeader, SerfMsg, SerfPushPull, SerfWireError, TagsError,
-    UserEvent, decode_filter, decode_serf, decode_tags, encode_filter, encode_serf, encode_tags,
+    QueryResponse, RelayAddr, RelayHeader, SerfLimits, SerfMsg, SerfPushPull, SerfWireError,
+    TagsError, UserEvent, decode_filter, decode_serf, decode_state, decode_tags, encode_filter,
+    encode_serf, encode_tags,
 };
 use kiyome_gossip::internals::wire::{Msg, decode};
 use proptest::prelude::*;
@@ -155,6 +156,7 @@ proptest! {
     #[test]
     fn arbitrary_bytes_never_panic_in_decode_serf(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
         let _ = decode_serf(&bytes);
+        let _ = decode_state(&[&[2][..], &bytes].concat(), &SerfLimits::default());
         let _ = decode_filter(&bytes);
         let _ = decode_tags(&bytes);
     }
@@ -298,10 +300,8 @@ fn decodes_captured_push_pull_state() {
     )
     .unwrap();
     assert_eq!(pp.user_state.len(), 656);
-    let msg = decode_serf(&pp.user_state).unwrap();
-    let SerfMsg::PushPull(s) = &msg else {
-        panic!("{msg:?}")
-    };
+    let s = &decode_state(&pp.user_state, &SerfLimits::default()).unwrap();
+    let msg = SerfMsg::PushPull(s.clone());
     assert_eq!((s.event_ltime, s.ltime, s.query_ltime), (2, 3, 1));
     let status: BTreeMap<String, u64> = [("gobs1", 0), ("gobs2", 1), ("gobs3", 2)]
         .map(|(n, t)| (n.to_owned(), t))
@@ -331,7 +331,10 @@ fn decodes_captured_push_pull_state() {
         + status_key.len();
     assert_eq!(again[..at], pp.user_state[..at]);
     assert_eq!(again.len(), pp.user_state.len());
-    assert_eq!(decode_serf(&again).unwrap(), msg);
+    assert_eq!(
+        decode_state(&again, &SerfLimits::default()).unwrap(),
+        s.clone()
+    );
 }
 
 // req: WIRE-002
@@ -343,9 +346,7 @@ fn decodes_captured_encrypted_join_state() {
         &Limits::default(),
     )
     .unwrap();
-    let SerfMsg::PushPull(s) = decode_serf(&pp.user_state).unwrap() else {
-        panic!("not a push/pull state")
-    };
+    let s = decode_state(&pp.user_state, &SerfLimits::default()).unwrap();
     assert_eq!(s.events.len(), 512);
     let alive: BTreeSet<&str> = pp
         .nodes
@@ -518,15 +519,13 @@ fn nil_lists_and_maps_decode_as_empty() {
     for k in ["StatusLTimes", "LeftMembers", "Events"] {
         let bytes = [&[2][..], &nil_at(k)].concat();
         assert_eq!(
-            decode_serf(&bytes).unwrap(),
-            SerfMsg::PushPull(SerfPushPull::default()),
+            decode_state(&bytes, &SerfLimits::default()).unwrap(),
+            SerfPushPull::default(),
             "{k}"
         );
     }
     let slot = [&[2, 0x81][..], &key("Events"), &[0x91], &nil_at("Events")].concat();
-    let SerfMsg::PushPull(s) = decode_serf(&slot).unwrap() else {
-        panic!("not a push/pull state")
-    };
+    let s = decode_state(&slot, &SerfLimits::default()).unwrap();
     assert_eq!(s.events, vec![Some(EventSlot::default())]);
     let record: MemberRecord = kiyome_codec::from_slice(&nil_at("Tags")).unwrap();
     assert_eq!(record, MemberRecord::default());
@@ -662,7 +661,14 @@ fn every_message_type_round_trips() {
     for (kind, msg) in msgs {
         let bytes = encode_serf(&msg);
         assert_eq!(bytes[0], kind);
-        assert_eq!(decode_serf(&bytes).unwrap(), msg);
+        // ruling: M4b-Q98 — only the state decoder reads type 2.
+        match msg {
+            SerfMsg::PushPull(s) => {
+                assert_eq!(decode_state(&bytes, &SerfLimits::default()).unwrap(), s);
+                assert_eq!(decode_serf(&bytes), Err(SerfWireError::UnknownType(2)));
+            }
+            msg => assert_eq!(decode_serf(&bytes).unwrap(), msg),
+        }
     }
     // ruling: M4b-Q61 — an empty `Payload` is nil.
     let empty = encode_serf(&SerfMsg::UserEvent(UserEvent::default()));
@@ -723,8 +729,6 @@ fn a_dense_valid_state_fits_the_decode_budget() {
     bytes.extend(key("Events"));
     bytes.extend([0xdc, 0x02, 0x00]);
     bytes.extend([0x80; 512]);
-    let SerfMsg::PushPull(s) = decode_serf(&bytes).unwrap() else {
-        panic!("not a push/pull state")
-    };
+    let s = decode_state(&bytes, &SerfLimits::default()).unwrap();
     assert_eq!(s.events, vec![Some(EventSlot::default()); 512]);
 }

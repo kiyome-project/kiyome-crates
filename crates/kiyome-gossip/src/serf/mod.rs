@@ -11,5 +11,8 @@ pub use clock::LamportClock;
 pub use config::{SerfConfig, SerfConfigError, SerfLimits, SerfTimings};
 pub use delegate::SerfDelegate;
 pub use messages::*;
-pub use state::{MemberStatus, Serf, SerfError, SerfEvent, SerfMember};
+pub use state::{
+    MemberStatus, Serf, SerfError, SerfEvent, SerfMember, StateMerge, UserEventInfo,
+    begin_state_merge,
+};
 pub use tags::{TagsError, decode_tags, encode_tags};

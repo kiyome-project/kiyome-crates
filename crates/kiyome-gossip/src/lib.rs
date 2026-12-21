@@ -71,6 +71,23 @@
 //!   intents look old. A forged leave naming
 //!   the local node is refuted while it has not begun to leave, and never prunes it (ruling
 //!   M4b-Q103). Gossip encryption with `verify_incoming` is the defence.
+//! - **Serf user events** (gossip.md §13.4, rulings M4b-Q74, M4b-Q75, M4b-Q77). A received
+//!   event over `SerfLimits::user_event_size` (512) bytes, as received or as name plus
+//!   payload, is dropped; the buffer has `event_buffer` (512) slots of at most
+//!   `slot_entries` (64) events, so it can hold about 512 x 64 x 512 B, 16 MiB. At most
+//!   `event_rate` (512) new events per second are accepted from gossip and rebroadcast;
+//!   events over the rate are dropped unrecorded, so a flood also crowds out legitimate
+//!   events. Event times pass the M4b-Q102 check as intents do.
+//! - **Serf push/pull state** (gossip.md §12.4, rulings M4b-Q75, M4b-Q84, M4b-Q98, M4b-Q102).
+//!   A state is decoded with the budget `min(2 x len, 2 x max_state_entries + event_buffer x
+//!   (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries` (1 048 576)
+//!   `StatusLTimes` plus `LeftMembers`, and slots past `event_buffer` are ignored; a decode
+//!   at that budget can still build a few million slots before they are dropped. The
+//!   delegate stashes up to `max_stashed` raw states (each up to the 20 MiB `UserStateLen`
+//!   of §8.7) for the pool loop. Its clocks are only checked against `u64::MAX - 2^32`, so
+//!   that a fresh node catches up: one forged state can move all three clocks that far, after
+//!   which the local node's own intents, events and queries carry times that peers applying
+//!   M4b-Q102 drop as jumps. Gossip encryption with `verify_incoming` is the defence.
 
 mod awareness;
 mod config;
