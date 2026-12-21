@@ -52,6 +52,16 @@ fn hundred_members_give_8_and_48_seconds() {
 
 // req: WIRE-002
 #[test]
+fn fractional_log_is_truncated_to_thousandths() {
+    // gossip.md §10.5 worked values, mult 4, interval 1 s.
+    let ms = Duration::from_millis;
+    assert_eq!(bounds(&lan(11)).0, ms(4_164));
+    assert_eq!(bounds(&lan(50)).0, ms(6_792));
+    assert_eq!(bounds(&lan(999)).0, ms(11_996));
+}
+
+// req: WIRE-002
+#[test]
 fn thousand_members_give_12_seconds() {
     // log10 1000 = 3 exactly: pins log10 at a power of 10.
     assert_eq!(bounds(&lan(1000)), (12 * S, 72 * S, 2));
