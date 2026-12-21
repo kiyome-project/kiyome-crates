@@ -18,9 +18,9 @@ use kiyome_core::Clock;
 use kiyome_gossip::MemberEvent;
 use kiyome_gossip::internals::members::{Member, MemberState};
 use kiyome_gossip::internals::serf::{
-    JoinIntent, LeaveIntent, MemberStatus, Serf, SerfConfig, SerfConfigError, SerfDelegate,
-    SerfError, SerfEvent, SerfLimits, SerfMember, SerfMsg, SerfPushPull, SerfTimings, TagsError,
-    decode_serf, decode_tags, encode_serf, encode_tags,
+    JoinIntent, LamportClock, LeaveIntent, MemberStatus, Serf, SerfConfig, SerfConfigError,
+    SerfDelegate, SerfError, SerfEvent, SerfLimits, SerfMember, SerfMsg, SerfPushPull, SerfTimings,
+    TagsError, decode_serf, decode_tags, encode_serf, encode_tags,
 };
 use kiyome_testkit::SeededRng;
 use support::{Pool, S, VSN, addr, plain, test_lan, test_serf};
@@ -465,6 +465,15 @@ fn lamport_jump_past_2_pow_32_or_max_is_dropped() {
     assert_eq!(queued(&mut s), vec![leave(1 + jump, "c", false)]);
     s.join_intent(S);
     assert!(queued(&mut s).contains(&join(jump + 2, LOCAL)));
+
+    // The top edge: nothing above `u64::MAX - 2^32`, however close the clock is.
+    let top = u64::MAX - jump;
+    let mut c = LamportClock::new();
+    c.witness(top - 1);
+    assert_eq!(c.time(), top);
+    assert!(c.plausible(top));
+    assert!(!c.plausible(top + 1));
+    assert!(!c.plausible(u64::MAX));
 }
 
 // req: WIRE-002

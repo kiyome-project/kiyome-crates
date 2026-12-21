@@ -418,14 +418,13 @@ fn answers_a_captured_encrypted_ping_with_a_sealed_ack_of_the_same_seq() {
     let [(to, bytes)] = &sent[..] else {
         panic!("{sent:?}")
     };
-    // gossip.md §8.3: the reply goes to SourceAddr:SourcePort; §8.5: sealed with version 1.
+    // gossip.md §8.3: the reply goes to SourceAddr:SourcePort; §8.5: sealed with version 1
+    // under the test key (no label, so no additional data), 29 bytes over the plaintext.
     assert_eq!(*to, reply_to);
     assert_eq!(bytes[0], 1);
-    assert!(
-        plain()
-            .open_packet(bytes)
-            .is_ok_and(|l| decode(&l[0]).is_err())
-    );
+    let key = SecretKey::try_from(TEST_KEY.to_vec()).unwrap();
+    let opened = Keyring::new(Vec::new(), key).open(bytes, &[]).unwrap();
+    assert_eq!(bytes.len(), opened.len() + 29);
     // The ack leads; our own alive may ride along (§11.2).
     assert!(matches!(&msgs(&f, bytes)[0], Msg::Ack(a) if a.seq_no == ping.seq_no));
 }
