@@ -33,7 +33,9 @@ impl<'de> Deserializer<'de> {
     }
 
     /// A deserializer at the start of `input` with the decode budget of
-    /// `opts` ([`Options::max_elements`]).
+    /// `opts` ([`Options::max_elements`]). The budget belongs to the
+    /// deserializer and covers every value decoded through it, not one
+    /// value each.
     #[must_use]
     pub fn with_options(input: &'de [u8], opts: Options) -> Self {
         Deserializer {
@@ -110,6 +112,13 @@ impl<'de> Deserializer<'de> {
         self.take(n).map(Some)
     }
 
+    /// Units left of the budget, as a pre-allocation cap.
+    fn budget_left(&self) -> usize {
+        self.budget.map_or(usize::MAX, |(left, _)| {
+            usize::try_from(left).unwrap_or(usize::MAX)
+        })
+    }
+
     /// Counts one unit against the budget.
     fn charge(&mut self) -> Result<()> {
         if let Some((left, limit)) = &mut self.budget {
@@ -177,10 +186,12 @@ impl<'de> de::SeqAccess<'de> for Access<'_, 'de> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        // Each element needs at least one byte: bound pre-allocation by the input.
+        // Each element needs at least one byte and one unit: bound
+        // pre-allocation by the input and the budget.
         Some(
             self.remaining
-                .min(self.de.input.len().saturating_sub(self.de.pos)),
+                .min(self.de.input.len().saturating_sub(self.de.pos))
+                .min(self.de.budget_left()),
         )
     }
 }
@@ -204,7 +215,8 @@ impl<'de> de::MapAccess<'de> for Access<'_, 'de> {
     fn size_hint(&self) -> Option<usize> {
         Some(
             self.remaining
-                .min(self.de.input.len().saturating_sub(self.de.pos) / 2),
+                .min(self.de.input.len().saturating_sub(self.de.pos) / 2)
+                .min(self.de.budget_left()),
         )
     }
 }

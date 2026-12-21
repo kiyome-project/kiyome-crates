@@ -70,6 +70,10 @@ impl<D, T: Copy + Ord> State<D, T> {
 
     /// The highest index of `tables` (0 if none was written): the index a
     /// read over them reports. Takes tables or references to them.
+    /// Deliberately raw, like [`table_index`](Self::table_index): a table
+    /// never written reads 0, and unlike [`key_index`](Self::key_index) it
+    /// is not floored at [`restored_at`](Self::restored_at), as an install
+    /// restores each table's real index.
     #[must_use]
     pub fn max_index(&self, tables: impl IntoIterator<Item = impl Borrow<T>>) -> u64 {
         tables

@@ -4,7 +4,7 @@
 //! One unit is counted per map, array or enum map entered and per map entry
 //! or array element read.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test-only
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test-only
 
 use kiyome_codec::{
     Deserializer, Error, Options, Value, from_slice_partial_with, from_slice_with, to_vec,
@@ -147,6 +147,52 @@ fn the_deserializer_takes_the_budget_from_its_options() {
     let mut d = Deserializer::from_slice(&bytes);
     assert_eq!(Vec::<u64>::deserialize(&mut d).unwrap(), [1, 2, 3]);
     assert_eq!(d.position(), bytes.len());
+}
+
+/// The `size_hint` a collection reports to its visitor.
+#[derive(Debug)]
+struct Hint;
+
+impl<'de> Deserialize<'de> for Hint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<usize>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a collection")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                a: A,
+            ) -> Result<Self::Value, A::Error> {
+                Ok(a.size_hint())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                a: A,
+            ) -> Result<Self::Value, A::Error> {
+                Ok(a.size_hint())
+            }
+        }
+        // Report the hint through an error, so the unread elements do not
+        // turn into trailing bytes.
+        let hint = d.deserialize_any(V)?;
+        Err(serde::de::Error::custom(format!("{hint:?}")))
+    }
+}
+
+#[test]
+fn pre_allocation_is_capped_by_the_budget() {
+    let hint = |bytes: &[u8], opts| match from_slice_with::<Hint>(bytes, opts) {
+        Err(Error::Message(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    let array = to_vec(&[0u8; 10]).unwrap();
+    let map = to_vec(&Value::Map(vec![(Value::Nil, Value::Nil); 10])).unwrap();
+    assert_eq!(hint(&array, Options::default()), "Some(10)");
+    assert_eq!(hint(&array, budget(4)), "Some(3)"); // one unit to enter
+    assert_eq!(hint(&map, Options::default()), "Some(10)");
+    assert_eq!(hint(&map, budget(4)), "Some(3)");
 }
 
 #[test]

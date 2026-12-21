@@ -43,7 +43,10 @@ pub struct Options {
     /// `u * (1 + F)` values, where `F` is the largest number of values a
     /// type's defaults fill in one struct (a constant per type, if its
     /// `Default` impls are). A one-byte `{}` that expands into a large
-    /// default-filled struct costs two units (the element and the map).
+    /// default-filled struct costs two units (the element and the map). The
+    /// bound holds for derived `Deserialize` impls without `flatten`,
+    /// `transparent` or `from`/`try_from`; hand-written impls, and those
+    /// attributes, may build values the deserializer does not see.
     ///
     /// Every well-formed input costs at most two units per byte, so derive
     /// the budget from the input: `Some(bytes.len() as u64 * 2)` rejects
