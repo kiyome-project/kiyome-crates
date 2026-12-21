@@ -25,6 +25,7 @@ fn floor_ms(d: Duration) -> Duration {
 /// `(min, max, k)` of gossip.md §10.5. Total: saturates instead of overflowing.
 #[must_use]
 pub fn bounds(p: &SuspicionParams) -> (Duration, Duration, u32) {
+    // ruling: §10.5 does not say whether log10 is fractional; protocol team asked
     // scale = max(1, log10 n); n = 0 gives -inf, which max() lifts to 1.
     #[allow(clippy::cast_precision_loss)] // log10 of a member count; 52 bits is ample
     let scale = (p.n as f64).log10().max(1.0);

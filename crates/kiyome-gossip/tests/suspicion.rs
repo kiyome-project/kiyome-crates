@@ -15,7 +15,8 @@ use proptest::prelude::*;
 
 const S: Duration = Duration::from_secs(1);
 
-/// The LAN profile of §9.1: multiplier 4, probe interval 1 s (max multiplier 6, §10.5 example).
+/// The LAN profile of gossip.md §9 (settings table): suspicion multiplier 4, suspicion max
+/// multiplier 6, probe interval 1 s.
 fn lan(n: usize) -> SuspicionParams {
     SuspicionParams {
         n,
@@ -43,6 +44,17 @@ fn hundred_members_give_8_and_48_seconds() {
     assert_eq!((min, max, k), (8 * S, 48 * S, 2));
     let s = Suspicion::new("a", Duration::ZERO, &lan(100));
     assert_eq!(s.deadline(), max);
+    // c = 1, k = 2: 48 s - ln2/ln3 x 40 s = 22.7628 s, floored to the millisecond.
+    let mut s = s;
+    assert!(s.confirm("b"));
+    assert_eq!(s.deadline(), Duration::from_millis(22_762));
+}
+
+// req: WIRE-002
+#[test]
+fn thousand_members_give_12_seconds() {
+    // log10 1000 = 3 exactly: pins log10 at a power of 10.
+    assert_eq!(bounds(&lan(1000)), (12 * S, 72 * S, 2));
 }
 
 // req: WIRE-002
@@ -76,7 +88,7 @@ fn edge_cases_are_total() {
     for n in [0, 1, 2] {
         assert_eq!(bounds(&lan(n)), (4 * S, 24 * S, 0));
     }
-    // n = 3 is the first n with n - 2 >= 1 but k = 2 needs n >= 4.
+    // With mult 4, k = 2 needs n >= 4.
     assert_eq!(bounds(&lan(4)).2, 2);
     // log10 under 10 members is below 1: scale stays 1.
     assert_eq!(bounds(&lan(9)).0, 4 * S);
@@ -137,6 +149,8 @@ proptest! {
     fn timeout_stays_between_min_and_max(p in params(), confirms in 0usize..12) {
         let (min, max, _) = bounds(&p);
         let mut s = Suspicion::new("first", Duration::ZERO, &p);
+        let d = s.deadline();
+        prop_assert!(d >= floor_ms(min) && d <= max, "{d:?} not in {min:?}..{max:?}");
         for i in 0..confirms {
             s.confirm(&format!("n{i}"));
             let d = s.deadline();
