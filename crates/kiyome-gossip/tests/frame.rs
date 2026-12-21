@@ -649,3 +649,26 @@ proptest! {
         let _ = read(&f, &labelled);
     }
 }
+
+// req: WIRE-002
+#[test]
+fn packet_overhead_counts_encryption_whenever_keys_are_set() {
+    // gossip.md §11.2: the label header (2 + length) and, when keys are set, 29 bytes (§8.5).
+    let key = key(16);
+    assert_eq!(plain().packet_overhead(), 0);
+    assert_eq!(
+        framing(Some(b"lbl"), None, false, false).packet_overhead(),
+        5
+    );
+    assert_eq!(
+        framing(Some(b"lbl"), Some(&key), true, false).packet_overhead(),
+        5 + 29
+    );
+    let mut not_sealing = framing(None, Some(&key), true, false);
+    not_sealing.verify_outgoing = false;
+    assert_eq!(
+        not_sealing.packet_overhead(),
+        29,
+        "counted even when sending plaintext"
+    );
+}

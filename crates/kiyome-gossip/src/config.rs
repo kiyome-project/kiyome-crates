@@ -82,9 +82,7 @@ pub enum ConfigError {
 
 impl MemberlistConfig {
     /// # Errors
-    /// [`ConfigError::MetaTooLong`] for `meta` over `framing.limits.meta` (512, §8.7), and
-    /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
-    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval.
+    /// As [`MemberlistConfig::validate`].
     pub fn new(
         name: String,
         advertise: SocketAddr,
@@ -93,34 +91,41 @@ impl MemberlistConfig {
         vsn: Vsn,
         meta: Vec<u8>,
     ) -> Result<Self, ConfigError> {
-        let max = framing.limits.meta;
-        if meta.len() > max {
-            return Err(ConfigError::MetaTooLong {
-                len: meta.len(),
-                max,
-            });
-        }
-        if !vsn.valid() {
-            return Err(ConfigError::BadVsn);
-        }
-        // ruling: a zero interval would make the deadline never advance; no protocol fact
-        // involved.
-        if [
-            timings.gossip_interval,
-            timings.probe_interval,
-            timings.push_pull_interval,
-        ]
-        .contains(&Duration::ZERO)
-        {
-            return Err(ConfigError::ZeroInterval);
-        }
-        Ok(Self {
+        let cfg = Self {
             name,
             advertise,
             timings,
             framing,
             vsn,
             meta,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Checks the config; the fields are public, so [`crate::memberlist::Core::new`] checks
+    /// again.
+    ///
+    /// # Errors
+    /// [`ConfigError::MetaTooLong`] for `meta` over `framing.limits.meta` (512, §8.7),
+    /// [`ConfigError::BadVsn`] for `vsn` that peers would drop (§10.6), and
+    /// [`ConfigError::ZeroInterval`] for a zero gossip, probe or push/pull interval.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let max = self.framing.limits.meta;
+        if self.meta.len() > max {
+            return Err(ConfigError::MetaTooLong {
+                len: self.meta.len(),
+                max,
+            });
+        }
+        if !self.vsn.valid() {
+            return Err(ConfigError::BadVsn);
+        }
+        let t = &self.timings;
+        // ruling: M4b-Q45 — a zero interval would make the deadline never advance.
+        if [t.gossip_interval, t.probe_interval, t.push_pull_interval].contains(&Duration::ZERO) {
+            return Err(ConfigError::ZeroInterval);
+        }
+        Ok(())
     }
 }

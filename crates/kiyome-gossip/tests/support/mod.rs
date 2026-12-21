@@ -189,7 +189,7 @@ impl Pool {
                 tweak(&mut cfg);
                 let rng = Arc::new(SeededRng::new(seed.wrapping_add(u64::from(i))));
                 Node {
-                    core: Core::new(cfg, rng, clock.monotonic()),
+                    core: Core::new(cfg, rng, clock.monotonic()).unwrap(),
                     d: Recorder::default(),
                 }
             })

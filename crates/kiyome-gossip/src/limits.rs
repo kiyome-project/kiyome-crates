@@ -33,6 +33,8 @@ pub struct Limits {
     pub max_inbound_streams: usize,
     /// Indirect pings relayed at once; a new one past this is dropped.
     pub max_relays: usize,
+    /// Pings plus indirect pings handled per received datagram; the rest are ignored.
+    pub max_replies_per_packet: usize,
 }
 
 impl Default for Limits {
@@ -57,6 +59,9 @@ impl Default for Limits {
             // ruling: M4b-Q34; the depth of one hand-off queue (gossip.md §9.1), so relay
             // state from untrusted indirect pings stays as bounded as the queued messages.
             max_relays: 1024,
+            // ruling: M4b-Q46; a legitimate datagram carries one (§8.2 obs: a compound of two
+            // pings got two acks), so 8 bounds the replies one datagram can trigger.
+            max_replies_per_packet: 8,
         }
     }
 }
@@ -87,5 +92,6 @@ mod tests {
             (65_536, 4, 256)
         );
         assert_eq!(l.max_relays, 1024); // ruling M4b-Q34
+        assert_eq!(l.max_replies_per_packet, 8); // ruling M4b-Q46
     }
 }
