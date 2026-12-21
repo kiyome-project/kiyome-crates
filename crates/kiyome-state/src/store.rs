@@ -152,7 +152,9 @@ where
     /// Waits until a table or key in `set` changes after Raft index `index`
     /// (normally the index of the snapshot the query ran on). Completes at
     /// once if that already happened. May complete spuriously; re-run the
-    /// query and compare its index.
+    /// query and compare its index. Pass the index of the snapshot the query
+    /// ran on, never the client's `?index=`; an index above the store's fires
+    /// at once.
     pub fn watch(&self, set: &WatchSet<T>, index: u64) -> Watch {
         self.shared.watch(set, index)
     }
