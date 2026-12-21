@@ -152,6 +152,11 @@ fn malformed_sealed_bytes_are_typed_errors() {
     assert!(empty.seal(1, b"x", b"").is_err());
     let sealed = ring.seal(1, b"x", b"").unwrap();
     assert_eq!(empty.open(&sealed, b""), Err(OpenError::NoKeyOpened));
+    // gossip.md §8.5 (obs): the text of the `err` reply.
+    assert_eq!(
+        OpenError::NoKeyOpened.to_string(),
+        "no installed keys could decrypt the message"
+    );
 }
 
 // req: SEC-002
@@ -289,6 +294,18 @@ fn keyring_file_write_failures_leave_no_temporary_file() {
     let err = write_keyring_file(&path, &Keyring::default()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!path.exists() && !tmp.exists());
+
+    // A stale temporary file from a crash, unreadable and of another mode, does not block a
+    // write; the written file is owner-only.
+    std::fs::write(&tmp, "stale").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let one = ring(&[&random_key(16)]);
+    write_keyring_file(&path, &one).unwrap();
+    assert_eq!(read_keyring_file(&path).unwrap().keys(), one.keys());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(!tmp.exists());
+    std::fs::remove_file(&path).unwrap();
 
     // The rename fails onto a non-empty directory; the temporary file is removed.
     std::fs::create_dir(&path).unwrap();
