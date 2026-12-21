@@ -779,13 +779,13 @@ fn push_pulls() -> impl Strategy<Value = Vec<Vec<u8>>> {
     let entry = (
         prop::sample::select(vec!["probe", "client1", "server1", "x"]),
         prop_oneof![
-            Just(ip([10, 89, 246, 10])),
-            prop::collection::vec(any::<u8>(), 0..17)
+            4 => Just(ip([10, 89, 246, 10])),
+            1 => prop::collection::vec(any::<u8>(), 0..17)
         ],
         // Below `u32::MAX`, whose refute wraps to 0 (accepted risk, ruling M4b-Q33).
         0..u32::MAX,
         -1..5i64,
-        prop_oneof![Just(VSN), any::<[u8; 6]>().prop_map(Vsn)],
+        prop_oneof![4 => Just(VSN), 1 => any::<[u8; 6]>().prop_map(Vsn)],
         any::<u16>(),
     )
         .prop_map(

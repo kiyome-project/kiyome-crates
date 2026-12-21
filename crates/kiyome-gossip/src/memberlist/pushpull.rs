@@ -206,7 +206,7 @@ pub fn encode_push_pull(pp: &PushPull) -> Vec<u8> {
 /// whose `State` is not 0 to 3 (ruling M4b-Q49). Bytes after the user state are ignored (ruling M4b-Q18).
 ///
 /// The header and every node entry draw on one decode budget of `buf.len()` units, and each
-/// entry is decoded once (ruling M4b-Q93). An entry costs one unit on top of its map, as an
+/// entry is decoded once (ruling M4b-Q94). An entry costs one unit on top of its map, as an
 /// element of a list does in `kiyome-codec`.
 ///
 /// # Errors
@@ -231,7 +231,7 @@ pub fn decode_push_pull(buf: &[u8], limits: &Limits) -> Result<PushPull, PushPul
     if count > limits.push_pull_nodes || user_len > limits.push_pull_state {
         return Err(PushPullError::TooLarge);
     }
-    // ruling: M4b-Q93 — the entries' own units, taken up front: `count` one-byte entries
+    // ruling: M4b-Q94 — the entries' own units, taken up front: `count` one-byte entries
     // cannot fit.
     let left = u64::try_from(count)
         .ok()

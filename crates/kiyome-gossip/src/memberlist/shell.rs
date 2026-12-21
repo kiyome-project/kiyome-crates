@@ -370,7 +370,8 @@ impl<T: Transport> Memberlist<T> {
         }
     }
 
-    /// Every member: the local one, then the others.
+    /// Every member: the local one, then the others. Above 4096 members it is copied page by
+    /// page, not as a snapshot, and may miss or repeat a member (ruling M4b-Q84).
     #[must_use]
     pub fn members(&self) -> Vec<Member> {
         self.s.pages()

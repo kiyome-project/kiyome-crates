@@ -281,7 +281,7 @@ impl Members {
     }
 
     /// Up to `len` members from position `cursor` of [`Members::iter`], and the cursor of the
-    /// next page, `None` after the last. The shell copies the table this way under the core
+    /// next page, `None` after the last or when `len` is 0. The shell copies the table this way under the core
     /// lock (ruling M4b-Q84); pages taken between updates may miss or repeat a member.
     #[must_use]
     pub fn page(&self, cursor: usize, len: usize) -> (Vec<Member>, Option<usize>) {
@@ -298,7 +298,7 @@ impl Members {
             .cloned()
             .collect();
         self.charge(page.len());
-        (page, (end <= self.order.len()).then_some(end))
+        (page, (len > 0 && end <= self.order.len()).then_some(end))
     }
 
     /// Inserts at a random position (gossip.md §10.1): append, then swap with a random slot.
