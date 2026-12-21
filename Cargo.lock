@@ -1027,6 +1027,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiyome-snapshot"
+version = "0.2.2"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "kiyome-codec",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kiyome-state"
 version = "0.2.2"
 dependencies = [

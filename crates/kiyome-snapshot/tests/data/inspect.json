@@ -1,0 +1,84 @@
+{
+   "Meta": {
+      "ID": "2-55-1797848504396",
+      "Size": 22490,
+      "Index": 55,
+      "Term": 2,
+      "Version": 1
+   },
+   "Stats": [
+      {
+         "Name": "Register",
+         "Sum": 14678,
+         "Count": 21
+      },
+      {
+         "Name": "ConnectCA",
+         "Sum": 1261,
+         "Count": 1
+      },
+      {
+         "Name": "ConnectCAProviderState",
+         "Sum": 1174,
+         "Count": 1
+      },
+      {
+         "Name": "CoordinateBatchUpdate",
+         "Sum": 1026,
+         "Count": 6
+      },
+      {
+         "Name": "Index",
+         "Sum": 925,
+         "Count": 31
+      },
+      {
+         "Name": "SystemMetadata",
+         "Sum": 823,
+         "Count": 5
+      },
+      {
+         "Name": "KVS",
+         "Sum": 775,
+         "Count": 8
+      },
+      {
+         "Name": "PreparedQuery",
+         "Sum": 678,
+         "Count": 2
+      },
+      {
+         "Name": "Session",
+         "Sum": 376,
+         "Count": 2
+      },
+      {
+         "Name": "Tombstone",
+         "Sum": 216,
+         "Count": 3
+      },
+      {
+         "Name": "Autopilot",
+         "Sum": 207,
+         "Count": 1
+      },
+      {
+         "Name": "ConnectCAConfig",
+         "Sum": 195,
+         "Count": 1
+      },
+      {
+         "Name": "FederationState",
+         "Sum": 144,
+         "Count": 1
+      },
+      {
+         "Name": "ChunkingState",
+         "Sum": 12,
+         "Count": 1
+      }
+   ],
+   "StatsKV": null,
+   "TotalSize": 22490,
+   "TotalSizeKV": 0
+}

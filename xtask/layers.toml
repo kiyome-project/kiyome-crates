@@ -12,6 +12,7 @@ kiyome-state = 0
 
 kiyome-testkit = 1
 kiyome-gotypes = 1
+kiyome-snapshot = 1
 
 kiyome-xtask = 2
 
