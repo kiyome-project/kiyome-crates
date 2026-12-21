@@ -165,20 +165,26 @@ fn ack_goes_to_source_addr_when_present() {
 
 const PORT_B: u16 = 7050;
 
-// req: WIRE-002
+// req: WIRE-002, ARC-7
 #[test]
-fn first_seq_no_is_1_and_increments() {
-    // gossip.md §10.3 step 2: one u32 counter, first value 1.
-    let mut p = Pool::new(1, 3);
-    p.introduce(0, "b", addr(2), VSN, true);
-    p.introduce(0, "c", addr(3), VSN, true);
-    p.run_for(5 * S);
-    let seqs: Vec<u32> = pings(&p, 0).into_iter().map(|(.., p)| p.seq_no).collect();
-    assert!(seqs.len() >= 4, "{seqs:?}");
-    assert_eq!(
-        seqs,
-        (1..=u32::try_from(seqs.len()).unwrap()).collect::<Vec<_>>()
-    );
+fn seq_no_starts_random_and_increments() {
+    // gossip.md §10.3 step 2: one u32 counter shared by all pings; ruling M4b-Q35: it starts at
+    // a random value from the injected Rng instead of 1.
+    let seqs = |seed| {
+        let mut p = Pool::new(1, seed);
+        p.introduce(0, "b", addr(2), VSN, true);
+        p.introduce(0, "c", addr(3), VSN, true);
+        p.run_for(5 * S);
+        pings(&p, 0)
+            .into_iter()
+            .map(|(.., p)| p.seq_no)
+            .collect::<Vec<u32>>()
+    };
+    let a = seqs(3);
+    assert!(a.len() >= 4, "{a:?}");
+    assert!(a.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "{a:?}");
+    assert_eq!(seqs(3), a, "same seed, same start");
+    assert_ne!(seqs(4)[0], a[0], "another seed, another start");
 }
 
 // req: WIRE-002
@@ -707,4 +713,85 @@ fn user_messages_reach_the_delegate() {
     p.send(0, addr(9), &Msg::User(b"\x01hi".to_vec()));
     p.step(p.now());
     assert_eq!(*p.nodes[0].d.msgs.lock().unwrap(), vec![b"\x01hi".to_vec()]);
+}
+
+fn indirect(seq_no: u32, target: SocketAddr, source: SocketAddr) -> Msg {
+    Msg::IndirectPing(IndirectPing {
+        seq_no,
+        target: ip_bytes(target),
+        port: target.port(),
+        node: "t".into(),
+        nack: true,
+        source_addr: Some(ip_bytes(source)),
+        source_port: Some(source.port()),
+        source_node: Some("req".into()),
+    })
+}
+
+// req: WIRE-002
+#[test]
+fn relay_cap_drops_new_indirect_pings() {
+    // ruling M4b-Q34: at most `Limits::max_relays` relays are outstanding; expired ones are
+    // pruned by time, so a new one is taken after the probe timeout.
+    let mut f = plain();
+    f.limits.max_relays = 2;
+    let mut p = Pool::with(1, 23, &f, |_| {});
+    for seq in 1..=3 {
+        p.send(0, addr(9), &indirect(seq, addr(6), addr(9)));
+    }
+    p.flush();
+    let relayed = |p: &Pool| {
+        pings(p, 0)
+            .into_iter()
+            .filter(|(_, to, _)| *to == addr(6))
+            .count()
+    };
+    assert_eq!(relayed(&p), 2, "the third indirect ping was dropped");
+    p.run_for(500 * MS); // §9.1 probe timeout, LAN
+    let nacks: Vec<u32> = p
+        .packets()
+        .into_iter()
+        .flat_map(|(.., ms)| ms)
+        .filter_map(|m| match m {
+            Msg::Nack(n) => Some(n.seq_no),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nacks, vec![1, 2]);
+    p.send(0, addr(9), &indirect(4, addr(6), addr(9)));
+    p.flush();
+    assert_eq!(relayed(&p), 3, "room again once the relays expired");
+}
+
+// req: WIRE-002
+#[test]
+fn ack_to_a_third_address_goes_bare() {
+    // ruling M4b-Q36: an ack to a SourceAddr:SourcePort other than the datagram source carries
+    // no broadcasts; one to the source itself still piggybacks (gossip.md §11.2).
+    let mut p = Pool::new(1, 24);
+    p.fakes.insert(addr(5));
+    let ping = |seq_no, source: SocketAddr| {
+        Msg::Ping(Ping {
+            seq_no,
+            node: "n0".into(),
+            source_addr: Some(ip_bytes(source)),
+            source_port: Some(source.port()),
+            source_node: Some("x".into()),
+        })
+    };
+    p.send(0, addr(9), &ping(1, addr(50)));
+    p.send(0, addr(9), &ping(2, addr(9)));
+    p.send(0, addr(8), &indirect(3, addr(5), addr(51))); // relayed ack to a third address
+    p.flush();
+    let acks: BTreeMap<u32, usize> = p
+        .packets()
+        .into_iter()
+        .filter_map(|(.., ms)| match ms.first() {
+            Some(Msg::Ack(a)) => Some((a.seq_no, ms.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acks[&1], 1, "bare to a third address");
+    assert!(acks[&2] > 1, "piggybacked to the source: {acks:?}");
+    assert_eq!(acks[&3], 1, "relayed ack to a third address is bare");
 }

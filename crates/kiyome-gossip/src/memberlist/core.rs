@@ -74,6 +74,8 @@ struct Relay {
     seq: u32,
     requester_seq: u32,
     reply_to: SocketAddr,
+    /// The requester named another address than the datagram source (ruling M4b-Q36).
+    bare: bool,
     nack: bool,
     deadline: Duration,
 }
@@ -126,6 +128,9 @@ impl Core {
             dead_node_reclaim: t.dead_node_reclaim,
             max_meta: cfg.framing.limits.meta,
         };
+        // ruling: M4b-Q35 — the SeqNo counter starts at a random u32 instead of 1 (§10.3 step
+        // 2); peers only echo it, and blind ack spoofing gets harder.
+        let seq = u32::try_from(rng.next_u64() >> 32).unwrap_or(0);
         let (members, fx) = Members::new(local, members_cfg, rng.clone());
         let offset = |d: Duration| now.saturating_add(random_below(rng.as_ref(), d));
         let mut core = Self {
@@ -137,7 +142,7 @@ impl Core {
             cfg,
             rng,
             members,
-            seq: 0,
+            seq,
             probe: None,
             probe_order: Vec::new(),
             probe_index: 0,
@@ -321,7 +326,19 @@ impl Core {
             payload: d.ack_payload(),
         });
         let to = reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from);
-        self.send(d, to, &encode(&ack));
+        self.reply(d, to, to != from, &encode(&ack));
+    }
+
+    /// Sends a reply to a ping. `bare` (the reply goes to a `SourceAddr:SourcePort` other than
+    /// the datagram source) sends it without broadcasts.
+    // ruling: M4b-Q36 — a plaintext sender can name a third address (§8.3), so a reply there
+    // carries no piggyback and reflects no more than the reply itself.
+    fn reply(&mut self, d: &dyn Delegate, to: SocketAddr, bare: bool, msg: &[u8]) {
+        if bare {
+            self.push_packet(to, msg);
+        } else {
+            self.send(d, to, msg);
+        }
     }
 
     /// gossip.md §10.3 relay side: ping the target with a fresh `SeqNo`.
@@ -337,6 +354,12 @@ impl Core {
         let Some(ip) = ip_from(&p.target) else {
             return;
         };
+        // ruling: M4b-Q34 — at most `Limits::max_relays` relays are outstanding; expired ones
+        // are pruned by time first, then a new indirect ping past the cap is dropped.
+        self.expire_relays(now);
+        if self.relays.len() >= self.cfg.framing.limits.max_relays {
+            return;
+        }
         // ruling: M4b-Q27 — Port 0, or a local protocol below 2, is the own (advertised) port.
         let [_, _, local_cur, ..] = self.cfg.vsn.0;
         let port = if p.port == 0 || local_cur < 2 {
@@ -347,10 +370,12 @@ impl Core {
         let seq = self.next_seq();
         let ping = self.ping(seq, p.node);
         self.send(d, SocketAddr::new(ip, port), &encode(&ping));
+        let reply_to = reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from);
         self.relays.push(Relay {
             seq,
             requester_seq: p.seq_no,
-            reply_to: reply_addr(p.source_addr.as_deref(), p.source_port).unwrap_or(from),
+            reply_to,
+            bare: reply_to != from,
             nack: p.nack,
             deadline: now.saturating_add(self.cfg.timings.probe_timeout),
         });
@@ -363,7 +388,7 @@ impl Core {
                 seq_no: r.requester_seq,
                 payload: Vec::new(),
             });
-            self.send(d, r.reply_to, &encode(&ack));
+            self.reply(d, r.reply_to, r.bare, &encode(&ack));
             return;
         }
         let Some(p) = self.probe.take_if(|p| p.seq == a.seq_no) else {
@@ -384,7 +409,7 @@ impl Core {
     }
 
     fn next_seq(&mut self) -> u32 {
-        // ruling: M4b-Q12 — wraps as Go's uint32; the first value is 1 (gossip.md §10.3).
+        // ruling: M4b-Q12 — wraps as Go's uint32; M4b-Q35 — from a random start.
         self.seq = self.seq.wrapping_add(1);
         self.seq
     }
@@ -554,7 +579,8 @@ impl Core {
     }
 
     /// A relay whose target did not answer within the probe timeout sends `nackResp` when
-    /// asked to (gossip.md §10.3 relay side). It goes alone (§11.2 lists no extras for it).
+    /// asked to (gossip.md §10.3 relay side). It always goes alone: §11.2 lists no extras for
+    /// it, which also meets ruling M4b-Q36.
     fn expire_relays(&mut self, now: Duration) {
         let (due, keep) = std::mem::take(&mut self.relays)
             .into_iter()
