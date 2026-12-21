@@ -6,6 +6,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -60,6 +61,11 @@ pub struct SessionConfig {
     /// `2 × (max_value + 8 KiB)`, what one stream can need (see above), so a lone stream is never
     /// refused; less is refused with [`SessionError::Config`]. Default 64 MiB.
     pub max_session_bytes: usize,
+    /// Ends the session once no stream has been open for this long; `None` never does. A stream
+    /// that is open counts as activity even when idle. Set it above the clients' own idle
+    /// timeout (such as [`PoolConfig::idle_timeout`](crate::PoolConfig::idle_timeout)): a call
+    /// sent while the server ends the session fails. Default: `None`.
+    pub idle_timeout: Option<Duration>,
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
     /// Called inline on the session task each time a stream ends, except for streams cut off
@@ -75,6 +81,7 @@ impl Default for SessionConfig {
             max_header: 64 << 10,
             max_streams: 256,
             max_session_bytes: 64 << 20,
+            idle_timeout: None,
             header_options: kiyome_codec::Options::default(),
             report: None,
         }
@@ -88,6 +95,7 @@ impl fmt::Debug for SessionConfig {
             .field("max_header", &self.max_header)
             .field("max_streams", &self.max_streams)
             .field("max_session_bytes", &self.max_session_bytes)
+            .field("idle_timeout", &self.idle_timeout)
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
             .finish()
@@ -144,8 +152,9 @@ pub enum SessionError {
 /// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). A malformed or oversized value closes only its
-/// stream. Opening more than `max_streams` streams ends the session. When the session ends,
-/// every stream task has ended.
+/// stream. Opening more than `max_streams` streams ends the session, and so does `idle_timeout`
+/// without an open stream; both return `Ok(())`. When the session ends, every stream task has
+/// ended.
 ///
 /// # Errors
 /// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
@@ -196,6 +205,9 @@ pub async fn serve_session<R: Router>(
             Some(joined) = streams.join_next_with_id(), if !streams.is_empty() => {
                 ended(joined, &mut ids, peer, &cfg);
             }
+            // Started anew each turn, so it runs from the last stream's end (or the start).
+            () = tokio::time::sleep(cfg.idle_timeout.unwrap_or_default()),
+                if streams.is_empty() && cfg.idle_timeout.is_some() => break Ok(()),
         }
     };
     streams.abort_all();

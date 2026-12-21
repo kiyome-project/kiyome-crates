@@ -590,3 +590,16 @@ proptest! {
         sim.run().unwrap();
     }
 }
+
+// req: ARC-6
+// A peer that vanishes without a FIN or RST is found by TCP keepalive, not by an open stream.
+#[tokio::test]
+async fn tokio_net_turns_on_tcp_keepalive() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let (c, a) = tokio::join!(TokioNet.connect(&addr), TokioNet.accept(&l));
+    let (c, (a, _)) = (c.unwrap(), a.unwrap());
+    for s in [&c, &a] {
+        assert!(socket2::SockRef::from(s).keepalive().unwrap());
+    }
+}

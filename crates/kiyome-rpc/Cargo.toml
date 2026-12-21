@@ -12,6 +12,7 @@ publish.workspace = true
 kiyome-codec.workspace = true
 rustls.workspace = true
 serde.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros", "sync"] }
 tokio-rustls.workspace = true

@@ -34,6 +34,7 @@ const CFG: SessionConfig = SessionConfig {
     max_header: 1024,
     max_streams: 16,
     max_session_bytes: 1 << 20,
+    idle_timeout: None,
     header_options: kiyome_codec::Options::consul(),
     report: None,
 };
@@ -777,6 +778,35 @@ async fn max_streams_beyond_the_window_default_serves() {
     assert_eq!(s.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
     client.close().await;
     ended(server).await.unwrap();
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn session_without_streams_ends_after_idle_timeout() {
+    let idle = Duration::from_secs(10);
+    let cfg = SessionConfig {
+        idle_timeout: Some(idle),
+        ..CFG
+    };
+    // A session that never opens a stream ends.
+    let start = Instant::now();
+    let (client, server) = session(TestRouter::default(), cfg.clone());
+    ended(server).await.unwrap();
+    assert!(start.elapsed() >= idle, "{:?}", start.elapsed());
+    client.kill().await;
+    // An open stream, even an idle one, keeps the session; the wait starts when it ends.
+    let (client, server) = session(TestRouter::default(), cfg);
+    let mut s = client.stream().await;
+    assert_eq!(s.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
+    sleep(3 * idle).await;
+    assert!(!server.is_finished());
+    assert_eq!(s.call(2, "Test.Echo", &EMPTY_MAP).await.0.seq, 2);
+    s.0.get_mut().shutdown().await.unwrap();
+    s.closed().await;
+    let last = Instant::now();
+    ended(server).await.unwrap();
+    assert!(last.elapsed() >= idle, "{:?}", last.elapsed());
+    client.kill().await;
 }
 
 // req: ARC-6

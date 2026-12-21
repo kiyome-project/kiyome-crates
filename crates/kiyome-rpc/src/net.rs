@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -23,7 +24,10 @@ pub trait Net: Clone + Send + Sync + 'static {
     fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
-/// Plain TCP via tokio.
+/// Plain TCP via tokio, with TCP keepalive on every connection: probes start after 30 s idle,
+/// then follow the OS settings. A product's own [`Net`] should turn keepalive on too: a peer that
+/// vanishes without a FIN or RST holds an open stream, and with it the session, until TCP
+/// reports the connection dead.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioNet;
 
@@ -31,16 +35,22 @@ impl Net for TokioNet {
     type Stream = tokio::net::TcpStream;
     type Listener = tokio::net::TcpListener;
 
-    fn accept(
-        &self,
-        l: &Self::Listener,
-    ) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send {
-        l.accept()
+    async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
+        let (s, peer) = l.accept().await?;
+        keepalive(&s)?;
+        Ok((s, peer))
     }
 
-    fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        tokio::net::TcpStream::connect(addr.to_owned())
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        let s = tokio::net::TcpStream::connect(addr).await?;
+        keepalive(&s)?;
+        Ok(s)
     }
+}
+
+fn keepalive(s: &tokio::net::TcpStream) -> io::Result<()> {
+    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    socket2::SockRef::from(s).set_tcp_keepalive(&ka)
 }
 
 /// A connection after dispatch: TCP or, once TLS is in, a TLS stream.
