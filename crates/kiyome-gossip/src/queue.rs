@@ -1,6 +1,7 @@
 //! The transmit-limited broadcast queue (unsu `docs/protocol/gossip.md` §11.1).
 
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 
 /// Identifies one queued message; [`BroadcastQueue::is_done`] reports its completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,8 +16,7 @@ struct Entry {
 }
 
 impl Entry {
-    /// gossip.md §11.1 order: lowest count, then longer, then newer.
-    fn key(&self) -> (u32, Reverse<usize>, Reverse<u64>) {
+    fn key(&self) -> Key {
         (self.transmits, Reverse(self.msg.len()), Reverse(self.id))
     }
 }
@@ -35,12 +35,19 @@ pub fn retransmit_limit(mult: u32, n: usize) -> u32 {
     mult.saturating_mul(digits)
 }
 
+/// The gossip.md §11.1 order: lowest count, then longer, then newer.
+type Key = (u32, Reverse<usize>, Reverse<u64>);
+
 /// Messages awaiting gossip, each with a transmit count.
+///
+/// Kept in §11.1 order with an index by name, so a push costs `O(log n)` and a pick never
+/// sorts: a push/pull may queue up to 1 048 576 `alive` messages at once (§8.7, §10.10).
 #[derive(Debug)]
 pub struct BroadcastQueue {
     mult: u32,
     next_id: u64,
-    entries: Vec<Entry>,
+    entries: BTreeMap<Key, Entry>,
+    names: HashMap<String, Key>,
 }
 
 impl BroadcastQueue {
@@ -50,36 +57,54 @@ impl BroadcastQueue {
         Self {
             mult: retransmit_mult,
             next_id: 0,
-            entries: Vec::new(),
+            entries: BTreeMap::new(),
+            names: HashMap::new(),
         }
     }
 
     /// Queues `msg`. A named push removes any queued message with the same name, completing it
     /// (gossip.md §11.1 Replacement).
     pub fn push(&mut self, name: Option<String>, msg: Vec<u8>) -> BroadcastId {
-        if name.is_some() {
-            self.entries.retain(|e| e.name != name);
-        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.entries.push(Entry {
+        let entry = Entry {
             id,
             name,
             msg,
             transmits: 0,
-        });
+        };
+        self.insert(entry);
         BroadcastId(id)
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        let key = entry.key();
+        if let Some(name) = &entry.name
+            && let Some(old) = self.names.insert(name.clone(), key)
+            && old != key
+        {
+            self.entries.remove(&old);
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Drops every entry from `key` on in queue order, with its name.
+    fn drop_from(&mut self, key: Key) {
+        for e in self.entries.split_off(&key).into_values() {
+            if let Some(name) = e.name {
+                self.names.remove(&name);
+            }
+        }
     }
 
     /// Picks messages for one packet (gossip.md §11.1 "Picking for one packet"). `members`
     /// feeds the retransmit limit.
     pub fn pick(&mut self, overhead: usize, limit: usize, members: usize) -> Vec<Vec<u8>> {
         let max = retransmit_limit(self.mult, members);
-        self.entries.sort_by_key(Entry::key);
         let mut used = 0usize;
         let mut out = Vec::new();
         let mut taken = Vec::new();
-        for (i, e) in self.entries.iter().enumerate() {
+        for (key, e) in &self.entries {
             let free = limit.saturating_sub(used).saturating_sub(overhead);
             if free == 0 {
                 break;
@@ -89,25 +114,26 @@ impl BroadcastQueue {
             if e.msg.len() <= free {
                 used = used.saturating_add(e.msg.len()).saturating_add(overhead);
                 out.push(e.msg.clone());
-                taken.push(i);
+                taken.push(*key);
             }
         }
-        for &i in &taken {
-            if let Some(e) = self.entries.get_mut(i) {
+        for key in taken {
+            if let Some(mut e) = self.entries.remove(&key) {
                 e.transmits = e.transmits.saturating_add(1);
+                self.insert(e);
             }
         }
         // ruling: a limit of 0 (no members) still sends once; the doc's "taken limit times"
         // does not cover it and dropping unsent messages would lose them.
         // ruling: the leave check also drops untaken entries whose count reaches a lower limit after members shrink; they were already sent that many times.
-        self.entries.retain(|e| e.transmits < max.max(1));
+        self.drop_from((max.max(1), Reverse(usize::MAX), Reverse(u64::MAX)));
         out
     }
 
     /// True once the message was replaced, pruned or reached the retransmit limit.
     #[must_use]
     pub fn is_done(&self, id: BroadcastId) -> bool {
-        !self.entries.iter().any(|e| e.id == id.0)
+        !self.entries.values().any(|e| e.id == id.0)
     }
 
     /// Messages still queued.
@@ -125,7 +151,8 @@ impl BroadcastQueue {
     /// Drops from the most transmitted, shortest, oldest end until at most `max` remain
     /// (gossip.md §11.1 Pruning).
     pub fn prune(&mut self, max: usize) {
-        self.entries.sort_by_key(Entry::key);
-        self.entries.truncate(max);
+        if let Some(&key) = self.entries.keys().nth(max) {
+            self.drop_from(key);
+        }
     }
 }
