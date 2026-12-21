@@ -146,9 +146,8 @@ impl StreamError {
     /// Whether the listener answers with an `err` reply carrying the text (gossip.md §8.6): yes
     /// for a request that could not be read (decrypt, decompress, decode, size), no when the
     /// stream ended or broke, for a label mismatch and for an unexpected type.
-    // ruling: a size refusal (`TooLarge`) counts as a request that could not be read and gets
-    // an `err` reply; a broken stream (`Io`) gets none; §8.6 names only decrypt, decompress
-    // and decode failures.
+    // ruling: M4b-Q51 — a size refusal (`TooLarge`) gets an `err` reply; I/O errors and
+    // unknown types get none; §8.6 names only decrypt, decompress and decode failures.
     #[must_use]
     pub fn answered(&self) -> bool {
         !matches!(

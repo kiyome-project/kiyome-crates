@@ -1,7 +1,8 @@
 //! The transmit-limited broadcast queue (unsu `docs/protocol/gossip.md` §11.1).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 /// Identifies one queued message; [`BroadcastQueue::is_done`] reports its completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,14 +41,16 @@ type Key = (u32, Reverse<usize>, Reverse<u64>);
 
 /// Messages awaiting gossip, each with a transmit count.
 ///
-/// Kept in §11.1 order with an index by name, so a push costs `O(log n)` and a pick never
-/// sorts: a push/pull may queue up to 1 048 576 `alive` messages at once (§8.7, §10.10).
+/// Kept in §11.1 order with indexes by name and id, so a push costs `O(log n)` and a pick
+/// seeks instead of walking the queue: a push/pull may queue up to 1 048 576 `alive` messages
+/// at once (§8.7, §10.10).
 #[derive(Debug)]
 pub struct BroadcastQueue {
     mult: u32,
     next_id: u64,
     entries: BTreeMap<Key, Entry>,
     names: HashMap<String, Key>,
+    ids: HashSet<u64>,
 }
 
 impl BroadcastQueue {
@@ -59,6 +62,7 @@ impl BroadcastQueue {
             next_id: 0,
             entries: BTreeMap::new(),
             names: HashMap::new(),
+            ids: HashSet::new(),
         }
     }
 
@@ -82,15 +86,18 @@ impl BroadcastQueue {
         if let Some(name) = &entry.name
             && let Some(old) = self.names.insert(name.clone(), key)
             && old != key
+            && let Some(replaced) = self.entries.remove(&old)
         {
-            self.entries.remove(&old);
+            self.ids.remove(&replaced.id);
         }
+        self.ids.insert(entry.id);
         self.entries.insert(key, entry);
     }
 
     /// Drops every entry from `key` on in queue order, with its name.
     fn drop_from(&mut self, key: Key) {
         for e in self.entries.split_off(&key).into_values() {
+            self.ids.remove(&e.id);
             if let Some(name) = e.name {
                 self.names.remove(&name);
             }
@@ -103,19 +110,33 @@ impl BroadcastQueue {
         let max = retransmit_limit(self.mult, members);
         let mut used = 0usize;
         let mut out = Vec::new();
-        let mut taken = Vec::new();
-        for (key, e) in &self.entries {
+        let mut taken: Vec<Key> = Vec::new();
+        // Within a count, messages run longest first, so the first one that fits is the first
+        // at or after `(count, Reverse(free), newest)`. Free space only shrinks, so the next
+        // seek starts at the later of that bound and the message just taken; when a count has
+        // nothing left that fits, the seek lands on the next count present. The work is one
+        // seek per taken message and per count, not a walk of the queue.
+        let mut count = 0u32;
+        loop {
             let free = limit.saturating_sub(used).saturating_sub(overhead);
             if free == 0 {
                 break;
             }
-            // Free space only shrinks, so one pass in order equals the repeated
-            // "first that fits" scan per count.
-            if e.msg.len() <= free {
-                used = used.saturating_add(e.msg.len()).saturating_add(overhead);
-                out.push(e.msg.clone());
-                taken.push(*key);
+            let bound = (count, Reverse(free), Reverse(u64::MAX));
+            let from = match taken.last() {
+                Some(last) if last.0 == count && *last >= bound => Bound::Excluded(*last),
+                _ => Bound::Included(bound),
+            };
+            let Some((key, e)) = self.entries.range((from, Bound::Unbounded)).next() else {
+                break;
+            };
+            if key.0 != count {
+                count = key.0;
+                continue;
             }
+            used = used.saturating_add(e.msg.len()).saturating_add(overhead);
+            out.push(e.msg.clone());
+            taken.push(*key);
         }
         for key in taken {
             if let Some(mut e) = self.entries.remove(&key) {
@@ -133,7 +154,7 @@ impl BroadcastQueue {
     /// True once the message was replaced, pruned or reached the retransmit limit.
     #[must_use]
     pub fn is_done(&self, id: BroadcastId) -> bool {
-        !self.entries.values().any(|e| e.id == id.0)
+        !self.ids.contains(&id.0)
     }
 
     /// Messages still queued.

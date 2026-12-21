@@ -6,25 +6,37 @@
 //! **Listener**, for each accepted stream, under a deadline of `tcp_timeout` from accept and
 //! within the stream caps (§8.6, ruling M4b-Q11):
 //! 1. `msg = framing.read_stream(r)`. On an error `e`, write
-//!    `framing.seal_stream_reply(&stream_reply_for_error(&e.to_string()))` when `e.answered()`,
-//!    then close.
+//!    `framing.seal_stream_reply(&stream_reply_for_error(&e.to_string()))` when `e.answered()`
+//!    (ruling M4b-Q51), then close.
 //! 2. `req = decode_stream_request(&msg, &framing.limits)`; an error as in step 1.
 //! 3. Under the core's lock, `reply = core.stream_reply(d, &req)`; release the lock and write
 //!    `framing.seal_stream_reply(&reply)` when there is one. No reply closes the stream.
-//! 4. For a [`StreamRequest::PushPull`], after the reply is written: under the lock,
-//!    `core.merge_push_pull(d, remote, now)` (§10.10: the listener replies, then merges). An
-//!    error is logged; the reply was already sent.
+//! 4. For a [`StreamRequest::PushPull`] `pp`, after the reply is written (§10.10: the listener
+//!    replies, then merges), merge with `join = pp.join` as below. An error is logged; the
+//!    reply was already sent.
 //!
 //! **Initiator**, for [`Transmit::PushPull`](super::Transmit::PushPull) (`join` false) and for
-//! each resolved join address (`join` true, [`parse_join_addr`]):
+//! each address of a join (`join` true). Join addresses come from
+//! `parse_join_addr(s, cfg.advertise.port())`: the default port is the local bind port, which
+//! equals the advertised port (§10.10, ruling M4b-Q27). The `name/` prefix is returned as the
+//! expected node name; Task 11 decides how to check it against the peer. Each exchange runs
+//! under a deadline of `tcp_timeout` (§9.1):
 //! 1. Under the lock, `pp = core.local_push_pull(d, join)`; write
 //!    `framing.seal_stream(&encode_push_pull(&pp))`.
 //! 2. `msg = framing.read_stream_reply(r)`, then `remote = decode_push_pull_reply(&msg, limits)`:
 //!    an `err` reply is [`PushPullError::Remote`] (`remote error: <text>`) and any other type
 //!    aborts the exchange (§8.6).
-//! 3. Under the lock, `core.merge_push_pull(d, remote, now)`. A join succeeds when at least one
-//!    exchange does (§10.10).
+//! 3. Merge `remote` with the initiator's **own** `join`, not the echoed `remote.join` (ruling
+//!    M4b-Q54). A failed exchange, a [`MergeError`] included, does not count toward the join's
+//!    "at least one exchange succeeds" (§10.10).
+//!
+//! **Merging** (ruling M4b-Q52): under the lock, `m = core.begin_merge(d, remote, join)?`
+//! verifies all or nothing. Then, while `!core.merge_step(d, &mut m, now)`, release and retake
+//! the lock between steps; each step applies at most 4096 node entries, and the last one hands
+//! the user state to the delegate. [`Core::merge_push_pull`] does the same without releasing
+//! the lock.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -126,6 +138,22 @@ impl ProtocolKind {
 #[error("join address {0:?} is not [name/]host[:port]")]
 pub struct AddrError(pub String);
 
+/// Node entries applied per [`Core::merge_step`].
+// ruling: M4b-Q52 — so one large push/pull cannot stall probing past the probe timeout.
+const MERGE_BATCH: usize = 4096;
+
+/// A verified push/pull whose node entries are still to be applied, from
+/// [`Core::begin_merge`] (ruling M4b-Q52).
+#[derive(Debug)]
+pub struct Merge {
+    nodes: std::vec::IntoIter<PushNodeState>,
+    /// Taken when it is handed to the delegate, after the last entry.
+    user_state: Option<Vec<u8>>,
+    join: bool,
+    /// Members already reported as an address conflict in this merge (ruling M4b-Q53).
+    conflicts: HashSet<String>,
+}
+
 /// A request read from a stream (gossip.md §8.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamRequest {
@@ -163,7 +191,7 @@ pub fn encode_push_pull(pp: &PushPull) -> Vec<u8> {
 ///
 /// A node entry whose raw `Vsn` is under six bytes or whose `Addr` is not 4 or 16 bytes is
 /// dropped alone, as an `alive` would be (§8.8, §10.6; rulings M4b-Q20, M4b-Q22), and so is one
-/// whose `State` is not 0 to 3. Bytes after the user state are ignored (ruling M4b-Q18).
+/// whose `State` is not 0 to 3 (ruling M4b-Q49). Bytes after the user state are ignored (ruling M4b-Q18).
 ///
 /// # Errors
 /// [`PushPullError::NotPushPull`] for another type, [`PushPullError::TooLarge`] for a header
@@ -187,8 +215,8 @@ pub fn decode_push_pull(buf: &[u8], limits: &Limits) -> Result<PushPull, PushPul
         let (lengths, _) = partial_of::<RawLengths>(rest).map_err(malformed)?;
         let (node, used) = partial_of::<PushNodeState>(rest).map_err(malformed)?;
         rest = rest.get(used..).unwrap_or_default();
-        // ruling: a `State` other than the four of gossip.md §8.1 drops the entry; no protocol
-        // fact says how the reference treats one.
+        // ruling: M4b-Q49 — a `State` other than the four of gossip.md §8.1 drops the entry;
+        // the other entries still merge.
         if lengths.check().is_ok() && state_of(node.state).is_some() {
             nodes.push(node);
         }
@@ -268,7 +296,8 @@ pub fn stream_reply_for_error(text: &str) -> Vec<u8> {
 /// brackets, and the host comes back without them. Host names are resolved by the caller.
 ///
 /// # Errors
-/// [`AddrError`] for an empty name or host, a bad port, or an IPv6 address without brackets.
+/// [`AddrError`] for an empty name or host, a `/` in the host, a bad port or an explicit port
+/// 0, or an IPv6 address without brackets (ruling M4b-Q50).
 pub fn parse_join_addr(
     s: &str,
     default_port: u16,
@@ -287,18 +316,18 @@ pub fn parse_join_addr(
         }
     } else {
         match rest.split_once(':') {
-            // ruling: a second colon means IPv6 without brackets, which is refused instead of
-            // guessed at; no protocol fact involved.
+            // ruling: M4b-Q50 — a second colon means IPv6 without brackets, which is refused
+            // (the port would be ambiguous).
             Some((_, p)) if p.contains(':') => return Err(err()),
             Some((host, p)) => (host, Some(p)),
             None => (rest, None),
         }
     };
-    if host.is_empty() {
+    if host.is_empty() || host.contains('/') {
         return Err(err());
     }
     let port = match port {
-        Some(p) => p.parse().map_err(|_| err())?,
+        Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or_else(err)?,
         None => default_port,
     };
     Ok((name.map(str::to_owned), host.to_owned(), port))
@@ -340,42 +369,78 @@ impl Core {
         }
     }
 
-    /// Merges a peer's push/pull in the order of gossip.md §10.10: (1) protocol verification,
-    /// (2) the delegate's `notify_merge` when `join` is true, (3) each node entry through the
-    /// §10.6 handlers (alive as `alive`, left as `dead` from the node, dead and suspect as a
-    /// `suspect` from the local node), (4) the user state to `merge_remote_state`.
+    /// Merges a peer's push/pull in the order of gossip.md §10.10, holding `self` throughout:
+    /// [`Core::begin_merge`], then [`Core::merge_step`] until it is done. The shell uses those
+    /// two instead, to release the core lock between steps (ruling M4b-Q52). `join` is the
+    /// listener's request flag, or the initiator's own flag (ruling M4b-Q54).
     ///
     /// # Errors
-    /// [`MergeError::Protocol`] or [`MergeError::Rejected`]; then nothing is merged.
+    /// As [`Core::begin_merge`]; then nothing is merged.
     pub fn merge_push_pull(
         &mut self,
         d: &dyn Delegate,
         remote: PushPull,
+        join: bool,
         now: Duration,
     ) -> Result<(), MergeError> {
         self.now = now;
-        self.deliver_events(d);
-        let peers: Vec<Member> = remote
-            .nodes
-            .iter()
-            .filter_map(|n| {
-                Some(Member {
-                    name: n.name.clone(),
-                    addr: self.members.addr_of(&n.addr, n.port)?,
-                    meta: n.meta.clone(),
-                    vsn: n.vsn,
-                    incarnation: n.incarnation,
-                    state: state_of(n.state)?,
-                    state_change: now,
+        let mut merge = self.begin_merge(d, remote, join)?;
+        while !self.merge_step(d, &mut merge, now) {}
+        Ok(())
+    }
+
+    /// Verifies a peer's push/pull, all or nothing (gossip.md §10.10 steps 1 and 2): the
+    /// protocol ranges, then, when `join` is true, the delegate's `notify_merge`. On success
+    /// the returned [`Merge`] holds the node entries and user state for [`Core::merge_step`].
+    ///
+    /// `join` is the request's flag on the listener and the initiator's **own** flag on the
+    /// initiator, never the echoed one (ruling M4b-Q54).
+    ///
+    /// # Errors
+    /// [`MergeError::Protocol`] or [`MergeError::Rejected`]; nothing is merged.
+    pub fn begin_merge(
+        &self,
+        d: &dyn Delegate,
+        remote: PushPull,
+        join: bool,
+    ) -> Result<Merge, MergeError> {
+        self.verify_protocol(&remote.nodes)?;
+        // ruling: M4b-Q52 — the peer list is built only for the delegate's join check.
+        if join {
+            let peers: Vec<Member> = remote
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    Some(Member {
+                        name: n.name.clone(),
+                        addr: self.members.addr_of(&n.addr, n.port)?,
+                        meta: n.meta.clone(),
+                        vsn: n.vsn,
+                        incarnation: n.incarnation,
+                        state: state_of(n.state)?,
+                        state_change: self.now,
+                    })
                 })
-            })
-            .collect();
-        self.verify_protocol(&peers)?;
-        if remote.join {
+                .collect();
             d.notify_merge(&peers).map_err(MergeError::Rejected)?;
         }
-        for n in remote.nodes {
-            let fx = match state_of(n.state) {
+        Ok(Merge {
+            nodes: remote.nodes.into_iter(),
+            user_state: Some(remote.user_state),
+            join,
+            conflicts: HashSet::new(),
+        })
+    }
+
+    /// Applies up to 4096 node entries of `merge` through the §10.6 handlers (gossip.md §10.10
+    /// step 3: alive as `alive`, left as `dead` from the node, dead and suspect as a `suspect`
+    /// from the local node; ruling M4b-Q52), and after the last entry hands the user state to
+    /// `merge_remote_state` (step 4). Returns true once the merge is complete.
+    pub fn merge_step(&mut self, d: &dyn Delegate, merge: &mut Merge, now: Duration) -> bool {
+        self.now = now;
+        self.deliver_events(d);
+        for n in merge.nodes.by_ref().take(MERGE_BATCH) {
+            let mut fx = match state_of(n.state) {
                 Some(MemberState::Alive) => {
                     let alive = Alive {
                         incarnation: n.incarnation,
@@ -405,27 +470,49 @@ impl Core {
                 }
                 None => continue,
             };
+            // ruling: M4b-Q53 — one conflict per member name per merge (§10.11: once per
+            // message; the entry list is one message).
+            if let Some((existing, _)) = &fx.conflict
+                && !merge.conflicts.insert(existing.name.clone())
+            {
+                fx.conflict = None;
+            }
             self.apply(d, fx);
         }
-        d.merge_remote_state(&remote.user_state, remote.join);
-        Ok(())
+        if merge.nodes.len() > 0 {
+            return false;
+        }
+        if let Some(state) = merge.user_state.take() {
+            d.merge_remote_state(&state, merge.join);
+        }
+        true
     }
 
-    /// gossip.md §10.10 "Protocol verification", the local members first.
-    fn verify_protocol(&self, peers: &[Member]) -> Result<(), MergeError> {
-        let all: Vec<&Member> = self.members.iter().chain(peers).collect();
+    /// gossip.md §10.10 "Protocol verification" over the local members, then the remote node
+    /// entries; an entry whose `State` is unknown is skipped, as the merge skips it.
+    fn verify_protocol(&self, remote: &[PushNodeState]) -> Result<(), MergeError> {
+        let all = || {
+            let local = self
+                .members
+                .iter()
+                .map(|m| (m.name.as_str(), m.vsn, m.state));
+            let remote = remote
+                .iter()
+                .filter_map(|n| Some((n.name.as_str(), n.vsn, state_of(n.state)?)));
+            local.chain(remote)
+        };
         for kind in [ProtocolKind::Memberlist, ProtocolKind::Delegate] {
             let (mut min, mut max) = (u8::MIN, u8::MAX);
-            for m in all.iter().filter(|m| m.state == MemberState::Alive) {
-                let (lo, hi, _) = kind.of(m.vsn);
+            for (_, vsn, _) in all().filter(|(_, _, st)| *st == MemberState::Alive) {
+                let (lo, hi, _) = kind.of(vsn);
                 min = min.max(lo);
                 max = max.min(hi);
             }
-            for m in &all {
-                let (_, _, version) = kind.of(m.vsn);
+            for (name, vsn, _) in all() {
+                let (_, _, version) = kind.of(vsn);
                 if !(min..=max).contains(&version) {
                     return Err(MergeError::Protocol {
-                        member: m.name.clone(),
+                        member: name.to_owned(),
                         kind,
                         version,
                         min,
@@ -439,7 +526,7 @@ impl Core {
 
     /// The reply to a stream request (gossip.md §8.6), unsealed, or `None` to close the stream
     /// without one. A push/pull gets the local state with the request's `Join`; the shell
-    /// writes it and then calls [`Core::merge_push_pull`] (§10.10). A ping gets an ack with the
+    /// writes it and then merges (§10.10). A ping gets an ack with the
     /// same `SeqNo` and an empty payload, unless its `Node` is set and not ours. A user message
     /// goes to the delegate and gets no reply.
     #[must_use]

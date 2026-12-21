@@ -732,3 +732,37 @@ proptest! {
         }
     }
 }
+
+// req: ARC-6
+#[test]
+fn mapped_local_address_is_canonical() {
+    // An IPv4-mapped local address is stored as IPv4, as `on_alive` stores every address
+    // (ruling M4b-Q47), so set_meta and our own echo are no conflict.
+    let clock = FakeClock::default();
+    let now = clock.monotonic();
+    let mapped = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+        PORT,
+    );
+    let local = Member {
+        name: SELF.into(),
+        addr: mapped,
+        meta: b"own".to_vec(),
+        vsn: VSN,
+        incarnation: 1,
+        state: MemberState::Alive,
+        state_change: now,
+    };
+    let (mut m, _) = Members::new(local, lan(), Arc::new(SeededRng::new(7)));
+    assert_eq!(m.local().addr, addr(1));
+    let fx = m.set_meta(b"tags".to_vec(), now).unwrap();
+    assert_eq!((fx.conflict, m.local().incarnation), (None, 2));
+    let mut echo = alive(SELF, 2, 1, b"tags");
+    echo.addr = Ipv4Addr::new(10, 0, 0, 1)
+        .to_ipv6_mapped()
+        .octets()
+        .to_vec();
+    let fx = m.on_alive(&echo, now, false);
+    assert_eq!(fx.conflict, None);
+    assert_eq!(m.local().incarnation, 2);
+}

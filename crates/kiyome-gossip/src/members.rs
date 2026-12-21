@@ -111,9 +111,11 @@ pub struct Members {
 
 impl Members {
     /// A table holding only `local` (the caller sets incarnation 1 and alive, gossip.md §10.1,
-    /// §9.1). The effects announce it: its `alive` and a join event.
+    /// §9.1). The effects announce it: its `alive` and a join event. An IPv4-mapped local
+    /// address is stored as IPv4, as [`Members::on_alive`] stores every address.
     #[must_use]
-    pub fn new(local: Member, cfg: MembersConfig, rng: Arc<dyn Rng>) -> (Self, Effects) {
+    pub fn new(mut local: Member, cfg: MembersConfig, rng: Arc<dyn Rng>) -> (Self, Effects) {
+        local.addr = canonical(local.addr);
         let members = Self {
             local,
             left: false,
@@ -506,4 +508,9 @@ pub(crate) fn ip_from(b: &[u8]) -> Option<IpAddr> {
             .ok()
             .map(|v6| IpAddr::from(v6).to_canonical())
     }
+}
+
+/// `a` with an IPv4-mapped IPv6 address as IPv4 (ruling M4b-Q47).
+pub(crate) fn canonical(a: SocketAddr) -> SocketAddr {
+    SocketAddr::new(a.ip().to_canonical(), a.port())
 }

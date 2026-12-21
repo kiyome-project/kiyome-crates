@@ -8,9 +8,9 @@ use std::time::Duration;
 
 pub use self::core::{Core, Transmit};
 pub use self::pushpull::{
-    AddrError, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest, decode_push_pull,
-    decode_push_pull_reply, decode_stream_request, encode_push_pull, parse_join_addr,
-    stream_reply_for_error,
+    AddrError, Merge, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest,
+    decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull,
+    parse_join_addr, stream_reply_for_error,
 };
 pub use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::members::{Member, MemberEvent};

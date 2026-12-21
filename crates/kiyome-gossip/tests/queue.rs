@@ -196,3 +196,38 @@ fn prune_keeps_the_least_transmitted() {
     q.prune(0);
     assert_eq!(q.len(), 0);
 }
+
+// req: ARC-6
+#[test]
+fn pick_does_not_scan_what_cannot_fit() {
+    // After a large push/pull the queue holds many messages (gossip.md §8.7, §10.10). A pick
+    // seeks to the first message that fits per transmit count instead of walking the queue,
+    // so 10 000 picks that each take one 1000-byte message and then find nothing else that
+    // fits stay fast; a walk would visit 10^9 entries.
+    let mut q = BroadcastQueue::new(4);
+    for i in 0..100_000u32 {
+        let mut m = vec![0u8; 1000];
+        m[..4].copy_from_slice(&i.to_be_bytes());
+        q.push(None, m);
+    }
+    let started = std::time::Instant::now();
+    for _ in 0..10_000 {
+        assert_eq!(q.pick(2, 1500, 1_000_000).len(), 1);
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+// req: ARC-6
+#[test]
+fn is_done_tracks_replacement_and_limits() {
+    let mut q = BroadcastQueue::new(1);
+    let a = q.push(Some("x".into()), vec![1; 10]);
+    let b = q.push(Some("y".into()), vec![2; 10]);
+    assert!(!q.is_done(a) && !q.is_done(b));
+    let c = q.push(Some("x".into()), vec![3; 10]);
+    assert!(q.is_done(a) && !q.is_done(c), "replaced");
+    // mult 1 and one member: the limit is 1 (§11.1), so one pick completes both.
+    assert_eq!(q.pick(2, 1400, 1).len(), 2);
+    assert!(q.is_done(b) && q.is_done(c));
+    assert!(q.is_empty());
+}
