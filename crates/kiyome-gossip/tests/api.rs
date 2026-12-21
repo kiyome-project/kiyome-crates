@@ -12,11 +12,12 @@ mod support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kiyome_core::Env;
 use kiyome_gossip::{
     Delegate, Framing, JoinError, Keyring, KeyringHandle, Limits, Memberlist, MemberlistConfig,
-    SecretKey, TokioTransport, Transport,
+    MetaError, SecretKey, TokioTransport, Transport,
 };
 use support::{VSN, test_lan};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +52,11 @@ async fn product_surface_starts_a_member() {
     .unwrap();
     assert_eq!(ml.local().name, "a");
     assert_eq!(ml.keyring().list().len(), 1);
+    // gossip.md §8.7: meta is at most 512 bytes; nothing internal is wrapped (ruling M4b-Q95).
+    assert_eq!(
+        ml.update_meta(vec![0; 513], Duration::from_secs(1)).await,
+        Err(MetaError::TooLong { len: 513, max: 512 })
+    );
     ml.shutdown().await;
 }
 

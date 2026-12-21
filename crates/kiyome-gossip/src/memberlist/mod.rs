@@ -79,9 +79,10 @@ pub trait Delegate: Send + Sync {
     }
 
     /// Best-effort datagrams `(to, message)` queued during a callback (for Serf, query acks,
-    /// responses and relays; gossip.md §12.1, §13.5). The core drains them with
-    /// [`Core::flush_sends`] before `handle_packet`, `handle_timeout` and `merge_step` return,
-    /// and the shell after a stream `user` message; each goes as [`Core::send_user`] sends it.
+    /// responses and relays; gossip.md §12.1, §13.5). The core drains them before it returns
+    /// from handling a datagram, a timeout or a merge step, and the shell after a stream `user`
+    /// message; each goes as one bare best-effort `user` datagram, as
+    /// [`Memberlist::send_best_effort`] sends it.
     /// Called under the core's lock, like every method here (ruling M4b-Q73).
     ///
     /// The core does not cap how many sends are queued, so the delegate must bound them (for

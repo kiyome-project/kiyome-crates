@@ -254,6 +254,7 @@ impl Framing {
     /// The per-datagram cost the packing budget counts (gossip.md §11.2): the label header
     /// (`2 + label length`) and, whenever keys are set, the version-1 encryption overhead
     /// (§8.5), even if outgoing encryption is off.
+    #[doc(hidden)]
     #[must_use]
     pub fn packet_overhead(&self) -> usize {
         let keys = self.ring().map_or(0, |_| overhead(SEAL_VERSION));
@@ -262,6 +263,7 @@ impl Framing {
 
     /// [`Framing::packet_overhead`] once a key is installed: the label header and the
     /// version-1 encryption overhead, keys or not (ruling M4b-Q62).
+    #[doc(hidden)]
     #[must_use]
     pub fn max_packet_overhead(&self) -> usize {
         self.label_header().len() + overhead(SEAL_VERSION)
@@ -276,6 +278,7 @@ impl Framing {
     ///
     /// # Errors
     /// [`PacketDrop`] for a packet that is dropped whole.
+    #[doc(hidden)]
     pub fn open_packet(&self, buf: &[u8]) -> Result<Vec<Vec<u8>>, PacketDrop> {
         let (label, rest) = split_label(buf).ok_or(PacketDrop::BadLabel)?;
         if label != self.label_bytes() {
@@ -355,6 +358,7 @@ impl Framing {
     ///
     /// # Errors
     /// [`SealError`] when encryption fails.
+    #[doc(hidden)]
     pub fn seal_packet(&self, msg: &[u8]) -> Result<Vec<u8>, SealError> {
         let compressed;
         let mut packet = msg;
@@ -379,6 +383,7 @@ impl Framing {
     /// # Errors
     /// [`SealError`] when encryption fails, or [`SealError::TooLarge`] for a sealed message over
     /// `limits.push_pull_state`, which no receiver accepts (§8.5).
+    #[doc(hidden)]
     pub fn seal_stream(&self, msg: &[u8]) -> Result<Vec<u8>, SealError> {
         let mut out = self.label_header();
         out.extend(self.seal_stream_body(msg)?);
@@ -390,6 +395,7 @@ impl Framing {
     ///
     /// # Errors
     /// As [`Framing::seal_stream`].
+    #[doc(hidden)]
     pub fn seal_stream_reply(&self, msg: &[u8]) -> Result<Vec<u8>, SealError> {
         self.seal_stream_body(msg)
     }
@@ -428,6 +434,7 @@ impl Framing {
     ///
     /// # Errors
     /// [`StreamError`]; each closes the stream.
+    #[doc(hidden)]
     pub async fn read_stream<R: AsyncRead + Unpin>(
         &self,
         r: &mut R,
@@ -442,6 +449,7 @@ impl Framing {
     ///
     /// # Errors
     /// [`StreamError::Closed`], [`StreamError::BadLabel`] or [`StreamError::Io`].
+    #[doc(hidden)]
     pub async fn read_stream_label<R: AsyncRead + Unpin>(
         &self,
         r: &mut R,
@@ -474,6 +482,7 @@ impl Framing {
     ///
     /// # Errors
     /// As [`Framing::read_stream`].
+    #[doc(hidden)]
     pub async fn read_stream_body<R: AsyncRead + Unpin>(
         &self,
         r: &mut R,
@@ -487,6 +496,7 @@ impl Framing {
     ///
     /// # Errors
     /// As [`Framing::read_stream`].
+    #[doc(hidden)]
     pub async fn read_stream_reply<R: AsyncRead + Unpin>(
         &self,
         r: &mut R,

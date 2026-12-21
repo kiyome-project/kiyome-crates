@@ -21,7 +21,7 @@ use kiyome_gossip::internals::frame::{Framing, Label};
 use kiyome_gossip::internals::members::{Member, MemberEvent, MemberState};
 use kiyome_gossip::internals::suspicion::{SuspicionParams, bounds};
 use kiyome_gossip::internals::wire;
-use kiyome_gossip::internals::{PushPull, encode_push_pull};
+use kiyome_gossip::internals::{PushPull, encode_push_pull, stream_reply_for_error};
 use kiyome_gossip::{Delegate, JoinError, Memberlist, MemberlistConfig, TokioTransport, Transport};
 use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use support::{Cluster, PORT, Recorder, S, Spec, TICK, VSN, addr, alive_msg, plain, test_lan};
@@ -890,6 +890,35 @@ fn join_to_a_silent_peer_fails_at_the_tcp_timeout() {
         took >= t.tcp_timeout && took <= t.tcp_timeout + 10 * TICK,
         "{took:?}"
     );
+}
+
+// req: ARC-6
+#[test]
+fn remote_error_text_is_sanitised_in_join_error() {
+    let mut c = Cluster::plain(1, TICK);
+    c.sim.client("liar", async {
+        let l = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+        // ruling M4b-Q96: a newline to inject a log line, and 1000 bytes of text.
+        let text = format!("bad\nINJECTED {}", "x".repeat(1000));
+        let reply = plain()
+            .seal_stream_reply(&stream_reply_for_error(&text))
+            .unwrap();
+        let mut held = Vec::new();
+        loop {
+            let (mut s, _) = l.accept().await?;
+            s.write_all(&reply).await?;
+            held.push(s);
+        }
+    });
+    c.run_for(10 * TICK);
+    let r = c.join(0, &["liar"]);
+    let shown = r.clone().unwrap_err().to_string();
+    let errs = join_error(r);
+    assert_eq!(errs.len(), 1);
+    let text = errs[0].1.strip_prefix("remote error: ").unwrap();
+    assert!(text.starts_with("bad?INJECTED x"), "{text}");
+    assert!(text.len() <= 256, "{} bytes", text.len());
+    assert!(!shown.chars().any(char::is_control), "{shown}");
 }
 
 // req: ARC-6

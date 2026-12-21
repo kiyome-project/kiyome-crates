@@ -86,7 +86,7 @@ pub enum PushPullError {
     /// The header and node entries cost more than the message's decode budget.
     #[error("push/pull over its decode budget")]
     Budget,
-    /// The peer answered with `err` (§8.6).
+    /// The peer answered with `err` (§8.6); its text sanitised (ruling M4b-Q96).
     #[error("remote error: {0}")]
     Remote(String),
 }
@@ -260,6 +260,22 @@ pub fn decode_push_pull(buf: &[u8], limits: &Limits) -> Result<PushPull, PushPul
     })
 }
 
+/// The most bytes of a peer's `err` text that are kept (ruling M4b-Q96).
+const REMOTE_TEXT: usize = 256;
+
+/// ruling: M4b-Q96 — a peer's `err` text with control characters replaced by `?` and cut to
+/// [`REMOTE_TEXT`] bytes on a character boundary, so it cannot inject lines into a log.
+fn sanitise(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().map(|c| if c.is_control() { '?' } else { c }) {
+        if out.len() + c.len_utf8() > REMOTE_TEXT {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Decodes the reply an initiator read (gossip.md §8.6): a push/pull, or an `err` reply as
 /// [`PushPullError::Remote`].
 ///
@@ -268,7 +284,7 @@ pub fn decode_push_pull(buf: &[u8], limits: &Limits) -> Result<PushPull, PushPul
 pub fn decode_push_pull_reply(msg: &[u8], limits: &Limits) -> Result<PushPull, PushPullError> {
     if msg.first() == Some(&ERR) {
         return match wire::decode(msg) {
-            Ok(Msg::Err(e)) => Err(PushPullError::Remote(e.error)),
+            Ok(Msg::Err(e)) => Err(PushPullError::Remote(sanitise(&e.error))),
             _ => Err(PushPullError::Malformed),
         };
     }

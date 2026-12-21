@@ -49,15 +49,15 @@ fn table(clock: &FakeClock) -> Members {
 }
 
 fn table_with(clock: &FakeClock, vsn: Vsn, seed: u64) -> Members {
-    let local = Member {
-        name: SELF.into(),
-        addr: addr(1),
-        meta: b"own".to_vec(),
+    let local = Member::new(
+        SELF.into(),
+        addr(1),
+        b"own".to_vec(),
         vsn,
-        incarnation: 1,
-        state: MemberState::Alive,
-        state_change: clock.monotonic(),
-    };
+        1,
+        MemberState::Alive,
+        clock.monotonic(),
+    );
     let (members, fx) = Members::new(local, lan(), Arc::new(SeededRng::new(seed)));
     assert!(
         fx.broadcast.is_some(),
@@ -129,15 +129,15 @@ fn new_member_joins_via_alive() {
     let got = m.get("a").unwrap().clone();
     assert_eq!(
         got,
-        Member {
-            name: "a".into(),
-            addr: addr(2),
-            meta: b"x".to_vec(),
-            vsn: VSN,
-            incarnation: 1,
-            state: MemberState::Alive,
-            state_change: S,
-        }
+        Member::new(
+            "a".into(),
+            addr(2),
+            b"x".to_vec(),
+            VSN,
+            1,
+            MemberState::Alive,
+            S,
+        )
     );
     assert_eq!(fx.events, vec![MemberEvent::Join(got)]);
     assert_eq!(fx.broadcast, Some(("a".into(), encode(&Msg::Alive(a)))));
@@ -746,15 +746,15 @@ fn mapped_local_address_is_canonical() {
         IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
         PORT,
     );
-    let local = Member {
-        name: SELF.into(),
-        addr: mapped,
-        meta: b"own".to_vec(),
-        vsn: VSN,
-        incarnation: 1,
-        state: MemberState::Alive,
-        state_change: now,
-    };
+    let local = Member::new(
+        SELF.into(),
+        mapped,
+        b"own".to_vec(),
+        VSN,
+        1,
+        MemberState::Alive,
+        now,
+    );
     let (mut m, _) = Members::new(local, lan(), Arc::new(SeededRng::new(7)));
     assert_eq!(m.local().addr, addr(1));
     let fx = m.set_meta(b"tags".to_vec(), now).unwrap();

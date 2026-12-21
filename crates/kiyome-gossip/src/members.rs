@@ -21,6 +21,7 @@ use crate::wire::{Alive, Dead, Msg, Suspect, Vsn, encode};
 
 /// One member (gossip.md §10.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Member {
     /// Node name.
     pub name: String,
@@ -36,6 +37,31 @@ pub struct Member {
     pub state: MemberState,
     /// When `state` last changed, on the caller's monotonic clock.
     pub state_change: Duration,
+}
+
+impl Member {
+    /// A member from every field; for tests, as products only read members (ruling M4b-Q95).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        name: String,
+        addr: SocketAddr,
+        meta: Vec<u8>,
+        vsn: Vsn,
+        incarnation: u32,
+        state: MemberState,
+        state_change: Duration,
+    ) -> Self {
+        Self {
+            name,
+            addr,
+            meta,
+            vsn,
+            incarnation,
+            state,
+            state_change,
+        }
+    }
 }
 
 /// A member event (gossip.md §10.6 "Events").

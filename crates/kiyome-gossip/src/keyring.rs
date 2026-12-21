@@ -278,6 +278,7 @@ impl Keyring {
     ///
     /// # Errors
     /// [`SealError`] for an empty keyring, a version other than 0 or 1, or a failed random source.
+    #[doc(hidden)]
     pub fn seal(&self, version: u8, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, SealError> {
         let mut nonce = [0u8; NONCE];
         getrandom::fill(&mut nonce).map_err(|_| SealError::Random)?;
@@ -325,6 +326,7 @@ impl Keyring {
     ///
     /// # Errors
     /// [`OpenError`]; never panics on any input.
+    #[doc(hidden)]
     pub fn open(&self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, OpenError> {
         let (&version, rest) = sealed.split_first().ok_or(OpenError::TooShort)?;
         if rest.len() < NONCE + TAG {
