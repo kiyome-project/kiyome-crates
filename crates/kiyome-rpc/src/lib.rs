@@ -13,11 +13,12 @@ pub mod net;
 pub mod server;
 mod tls;
 
-pub use client::{CallError, ClientTls, Pool, PoolConfig, Preamble, dial};
+pub use client::{CallError, ClientTls, NoAlpn, Pool, PoolConfig, Preamble, dial};
 pub use codec::{EMPTY_MAP, ReadError, RequestHeader, ResponseHeader, ValueReader};
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};
 pub use net::{BoxIo, Io, Net, TokioNet};
+pub use rustls;
 pub use server::{
     Reply, Router, SessionConfig, SessionError, StreamClosed, StreamReport, serve_session,
 };

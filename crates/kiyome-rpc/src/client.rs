@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
@@ -45,13 +46,20 @@ pub struct ClientTls {
     pub server_name: ServerName<'static>,
 }
 
+/// Native TLS ended with no ALPN name although the client offered some: the server would not
+/// know the route. Carried in the [`io::Error`] (kind `InvalidData`) that [`dial`] returns.
+#[derive(Debug, thiserror::Error)]
+#[error("native TLS: the server chose no ALPN name")]
+pub struct NoAlpn;
+
 /// Connects to `addr` and writes the preamble, all within `timeout`: the plain byte; or the
 /// upgrade byte, the TLS handshake and the inner byte; or, for native TLS, the handshake only.
 /// Nothing else is written, so the stream is the product's: a raw stream such as Raft or a
 /// snapshot, or a session for [`Pool`].
 ///
 /// # Errors
-/// The connect, write or handshake error, or [`io::ErrorKind::TimedOut`] after `timeout`.
+/// The connect, write or handshake error, [`NoAlpn`] when native TLS offered ALPN names and the
+/// server chose none, or [`io::ErrorKind::TimedOut`] after `timeout`.
 pub async fn dial<N: Net>(
     net: &N,
     addr: &str,
@@ -73,6 +81,8 @@ pub async fn dial<N: Net>(
             .await?;
         if tls.byte.is_some() {
             s.write_all(&[p.byte]).await?;
+        } else if !tls.config.alpn_protocols.is_empty() && s.get_ref().1.alpn_protocol().is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, NoAlpn));
         }
         s.flush().await?;
         Ok(Box::new(s) as BoxIo)
@@ -85,7 +95,7 @@ pub async fn dial<N: Net>(
 /// The most streams a [`Pool`] session holds. yamux 0.14.1's client keeps at most 512 streams
 /// (more ends the session), and a dropped stream counts until its reset is sent; 256 leaves
 /// room for those.
-const MAX_STREAMS: u32 = 256;
+const POOL_MAX_STREAMS: u32 = 256;
 
 /// Pool settings, from the product (M4-Q2, M4-Q4).
 #[derive(Debug, Clone)]
@@ -153,6 +163,15 @@ pub struct Pool<N: Net> {
     slots: Mutex<HashMap<String, Slot>>,
 }
 
+impl<N: Net> fmt::Debug for Pool<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("cfg", &self.cfg)
+            .field("addresses", &lock(&self.slots).len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// An address's session; the lock is held while dialling, so concurrent calls dial once.
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
 
@@ -165,7 +184,7 @@ impl PoolConfig {
         Self {
             preamble,
             max_value: 4 << 20,
-            max_streams: MAX_STREAMS as usize,
+            max_streams: POOL_MAX_STREAMS as usize,
             connect_timeout: Duration::from_secs(5),
             call_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
@@ -340,8 +359,8 @@ impl Shared {
 impl Session {
     fn start(io: BoxIo, cfg: &PoolConfig) -> Self {
         let streams = u32::try_from(cfg.max_streams)
-            .unwrap_or(MAX_STREAMS)
-            .clamp(1, MAX_STREAMS);
+            .unwrap_or(POOL_MAX_STREAMS)
+            .clamp(1, POOL_MAX_STREAMS);
         let shared = Arc::new(Shared {
             permits: Arc::new(Semaphore::new(streams as usize)),
             streams,

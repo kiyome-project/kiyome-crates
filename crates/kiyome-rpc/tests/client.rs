@@ -20,8 +20,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use kiyome_rpc::{
-    BoxIo, CallError, ClientTls, Conn, Handler, Pool, PoolConfig, Preamble, ReadError, Reply,
-    RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve, serve_session,
+    BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
+    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve,
+    serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{
@@ -77,6 +78,7 @@ struct Rpc(Conns);
 
 impl Handler<R> for Rpc {
     async fn handle(&self, mut conn: Conn<R>) {
+        assert!(format!("{conn:?}").starts_with("Conn { route: "));
         let i = {
             let mut c = self.0.lock().unwrap();
             c.push(Seen {
@@ -335,6 +337,8 @@ fn pool_config_new_has_the_defaults() {
         )
     );
     assert_eq!(c.header_options, kiyome_codec::Options::default());
+    let pool = format!("{:?}", Pool::new(TurmoilNet, c));
+    assert!(pool.contains("addresses: 0"), "{pool}");
 }
 
 /// Runs `client` against a plain server and returns what the server saw.
@@ -643,6 +647,43 @@ fn bad_replies_are_protocol_errors() {
             Err(CallError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("{other:?}"),
         }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-004
+// A server that negotiates no ALPN name on native TLS: dial must not hand out a stream whose
+// route the server cannot know.
+#[test]
+fn native_tls_without_negotiated_alpn_fails() {
+    let pki = Pki::new();
+    let mut sim = sim();
+    let server = pki.server(); // offers no ALPN name
+    sim.host("server", move || {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server));
+        async move {
+            let l = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+            loop {
+                let (s, _) = l.accept().await?;
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut s) = acceptor.accept(s).await {
+                        let _ = s.read_u8().await;
+                    }
+                });
+            }
+        }
+    });
+    sim.client("client", async move {
+        sleep(START).await;
+        let p = native(&pki, "test/a");
+        let Err(err) = dial(&TurmoilNet, ADDR, &p, Duration::from_secs(1)).await else {
+            panic!("dial succeeded without ALPN");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let inner = err.into_inner().unwrap();
+        assert!(inner.is::<NoAlpn>(), "{inner:?}");
         Ok(())
     });
     sim.run().unwrap();
