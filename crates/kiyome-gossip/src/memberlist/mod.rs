@@ -1,8 +1,10 @@
-//! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3), and
-//! the push/pull and stream messages the shell exchanges for it (`pushpull`).
+//! memberlist: the sans-I/O [`Core`] and the [`Delegate`] it calls (ARC-2, ruling M4b-Q3), the
+//! push/pull and stream messages (`pushpull`), and the async [`Memberlist`] shell that runs the
+//! core over a [`Transport`].
 
 mod core;
 mod pushpull;
+mod shell;
 
 use std::time::Duration;
 
@@ -12,8 +14,10 @@ pub use self::pushpull::{
     decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull,
     parse_join_addr, stream_reply_for_error,
 };
+pub use self::shell::{JoinError, KeyringHandle, LeaveError, Memberlist, MetaError, StartError};
 pub use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::members::{Member, MemberEvent};
+pub use crate::transport::{TokioTransport, Transport};
 
 /// What the layer above memberlist (Serf, M4b-2) plugs in. Synchronous, called under the
 /// core's lock; every method has a do-nothing default.

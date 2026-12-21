@@ -1,20 +1,31 @@
-//! Shared helpers for the memberlist core tests: the §9.1 LAN timings, a recording delegate and
-//! a switchboard that moves `Transmit::Packet` bytes between cores at zero latency.
+//! Shared helpers for the memberlist tests: the §9.1 LAN timings, a recording delegate, a
+//! switchboard that moves `Transmit::Packet` bytes between cores at zero latency, and turmoil
+//! clusters of the async shell with a fixed one-tick link latency.
 
 #![allow(dead_code)] // each test binary uses a part
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use kiyome_core::Clock;
+use kiyome_core::{Clock, Env, SystemClock};
 use kiyome_gossip::Limits;
 use kiyome_gossip::frame::Framing;
-use kiyome_gossip::memberlist::{Core, Delegate, MemberlistConfig, Timings, Transmit};
+use kiyome_gossip::memberlist::{
+    Core, Delegate, Memberlist, MemberlistConfig, Timings, Transmit, Transport,
+};
 use kiyome_gossip::members::{Member, MemberEvent, MemberState};
 use kiyome_gossip::wire::{self, Ack, Alive, Msg, Vsn};
-use kiyome_testkit::{FakeClock, SeededRng};
+use kiyome_testkit::{FakeClock, SeededRng, SeqIdGen};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 pub const MS: Duration = Duration::from_millis(1);
 pub const S: Duration = Duration::from_secs(1);
@@ -375,5 +386,448 @@ impl Pool {
             .members()
             .find(|m| m.name == name)
             .map(|m| m.state)
+    }
+}
+
+// ---- turmoil clusters of the async shell ----
+
+/// One simulation step, and the fixed link latency (as in `kiyome-rpc/tests/support`).
+pub const TICK: Duration = Duration::from_millis(1);
+
+/// turmoil's simulated UDP and TCP, with switches the tests flip.
+#[derive(Debug, Clone, Default)]
+pub struct TurmoilTransport {
+    /// Drops every datagram this host sends.
+    pub drop_udp: Arc<AtomicBool>,
+    /// Holds every write on accepted streams while set.
+    pub stall_accepted: Arc<AtomicBool>,
+}
+
+/// A turmoil stream whose writes wait while its switch is set.
+#[derive(Debug)]
+pub struct SimStream {
+    inner: turmoil::net::TcpStream,
+    stall: Option<Arc<AtomicBool>>,
+    pause: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AsyncRead for SimStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SimStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        while this
+            .stall
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::SeqCst))
+        {
+            let p = this
+                .pause
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(TICK)));
+            ready!(p.as_mut().poll(cx));
+            this.pause = None;
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Transport for TurmoilTransport {
+    type Udp = turmoil::net::UdpSocket;
+    type Stream = SimStream;
+    type Listener = turmoil::net::TcpListener;
+
+    async fn send_to(&self, s: &Self::Udp, buf: &[u8], to: SocketAddr) -> io::Result<usize> {
+        if self.drop_udp.load(Ordering::SeqCst) {
+            return Ok(buf.len());
+        }
+        s.send_to(buf, to).await
+    }
+
+    async fn recv_from(&self, s: &Self::Udp, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        s.recv_from(buf).await
+    }
+
+    async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
+        let (inner, peer) = l.accept().await?;
+        let stream = SimStream {
+            inner,
+            stall: Some(self.stall_accepted.clone()),
+            pause: None,
+        };
+        Ok((stream, peer))
+    }
+
+    async fn connect(&self, to: SocketAddr) -> io::Result<Self::Stream> {
+        let inner = turmoil::net::TcpStream::connect(to).await?;
+        Ok(SimStream {
+            inner,
+            stall: None,
+            pause: None,
+        })
+    }
+
+    fn resolve(&self, host: &str) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send {
+        std::future::ready(Ok(vec![turmoil::lookup(host)]))
+    }
+
+    fn udp_local_addr(&self, s: &Self::Udp) -> io::Result<SocketAddr> {
+        s.local_addr()
+    }
+
+    fn listener_local_addr(&self, l: &Self::Listener) -> io::Result<SocketAddr> {
+        l.local_addr()
+    }
+}
+
+/// tokio's count of live tasks on the current runtime (each turmoil host has its own).
+pub fn alive_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+pub type Ml = Memberlist<TurmoilTransport>;
+type Job = Box<dyn FnOnce(Arc<Ml>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// One state change a host saw: when, which member, its state, address and incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub at: Duration,
+    pub name: String,
+    pub state: MemberState,
+    pub addr: SocketAddr,
+    pub incarnation: u32,
+}
+
+/// What a member host shares with the test.
+#[derive(Clone)]
+pub struct Peer {
+    pub name: String,
+    pub host: String,
+    pub transport: TurmoilTransport,
+    pub delegate: Arc<Recorder>,
+    /// The member list, refreshed every tick.
+    pub view: Arc<Mutex<Vec<Member>>>,
+    /// Every change of a member's state, address or incarnation, in order.
+    pub history: Arc<Mutex<Vec<Seen>>>,
+    /// Live tasks on the host before `start` and after `shutdown`.
+    pub tasks_before: Arc<AtomicUsize>,
+    pub tasks_after: Arc<AtomicUsize>,
+    /// `None` shuts the member down.
+    jobs: mpsc::UnboundedSender<Option<Job>>,
+    rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Option<Job>>>>>,
+}
+
+impl Peer {
+    /// The state of `name` in this member's view.
+    pub fn state_of(&self, name: &str) -> Option<MemberState> {
+        self.member(name).map(|m| m.state)
+    }
+
+    pub fn member(&self, name: &str) -> Option<Member> {
+        self.view
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+    }
+
+    /// Names listed as alive.
+    pub fn alive(&self) -> BTreeSet<String> {
+        self.view
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.state == MemberState::Alive)
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    /// The first time this host saw `name` in `state`.
+    pub fn first_seen(&self, name: &str, state: MemberState) -> Option<Duration> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == name && s.state == state)
+            .map(|s| s.at)
+    }
+
+    fn record(&self, members: Vec<Member>, last: &mut HashMap<String, Seen>) {
+        let at = turmoil::sim_elapsed().unwrap_or_default();
+        let mut history = self.history.lock().unwrap();
+        for m in &members {
+            let seen = Seen {
+                at,
+                name: m.name.clone(),
+                state: m.state,
+                addr: m.addr,
+                incarnation: m.incarnation,
+            };
+            let changed = last.get(&m.name).is_none_or(|l| {
+                (l.state, l.addr, l.incarnation) != (seen.state, seen.addr, seen.incarnation)
+            });
+            if changed {
+                history.push(seen.clone());
+                last.insert(m.name.clone(), seen);
+            }
+        }
+        *self.view.lock().unwrap() = members;
+    }
+}
+
+/// How one member starts.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub name: String,
+    pub host: String,
+    pub framing: Framing,
+    pub timings: Timings,
+    pub meta: Vec<u8>,
+    pub seed: u64,
+}
+
+impl Spec {
+    /// Member `name` on host `name`, plain framing, the §9.1 LAN timings.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            host: name.into(),
+            framing: plain(),
+            timings: test_lan(),
+            meta: Vec::new(),
+            seed: 0,
+        }
+    }
+}
+
+/// A turmoil simulation of members, stepped by the test.
+pub struct Cluster<'a> {
+    pub sim: turmoil::Sim<'a>,
+    pub peers: Vec<Peer>,
+    tick: Duration,
+}
+
+impl Cluster<'_> {
+    /// An empty cluster stepping `tick` at a time, with every link `tick` long.
+    pub fn new(tick: Duration) -> Self {
+        let sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(3600))
+            .tick_duration(tick)
+            .min_message_latency(tick)
+            .max_message_latency(tick)
+            .udp_capacity(4096)
+            .tcp_capacity(4096)
+            .build();
+        Self {
+            sim,
+            peers: Vec::new(),
+            tick,
+        }
+    }
+
+    /// `n` plain members `n0`, `n1`, … on hosts of the same names.
+    pub fn plain(n: usize, tick: Duration) -> Self {
+        let mut c = Self::new(tick);
+        for i in 0..n {
+            c.add(Spec {
+                seed: i as u64,
+                ..Spec::new(&format!("n{i}"))
+            });
+        }
+        c
+    }
+
+    /// Adds a member host; it starts at the next step. Returns its index.
+    pub fn add(&mut self, spec: Spec) -> usize {
+        let (jobs, rx) = mpsc::unbounded_channel();
+        let peer = Peer {
+            name: spec.name.clone(),
+            host: spec.host.clone(),
+            transport: TurmoilTransport::default(),
+            delegate: Arc::new(Recorder::default()),
+            view: Arc::default(),
+            history: Arc::default(),
+            tasks_before: Arc::default(),
+            tasks_after: Arc::default(),
+            jobs,
+            rx: Arc::new(Mutex::new(Some(rx))),
+        };
+        let shared = peer.clone();
+        let (tick, host) = (self.tick, spec.host.clone());
+        self.sim.host(host.as_str(), move || {
+            let (p, spec) = (shared.clone(), spec.clone());
+            async move {
+                let advertise = SocketAddr::new(turmoil::lookup(spec.host.as_str()), PORT);
+                let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+                let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+                let cfg = MemberlistConfig::new(
+                    spec.name.clone(),
+                    advertise,
+                    spec.timings,
+                    spec.framing.clone(),
+                    VSN,
+                    spec.meta.clone(),
+                )?;
+                let env = Env::new(
+                    Arc::new(SystemClock::new()),
+                    Arc::new(SeededRng::new(spec.seed)),
+                    Arc::new(SeqIdGen::default()),
+                );
+                p.tasks_before.store(alive_tasks(), Ordering::SeqCst);
+                let ml = Memberlist::start(
+                    p.transport.clone(),
+                    udp,
+                    listener,
+                    cfg,
+                    env,
+                    p.delegate.clone(),
+                    CancellationToken::new(),
+                )
+                .await?;
+                let ml = Arc::new(ml);
+                let mut rx = p.rx.lock().unwrap().take().expect("a host starts once");
+                let jobs = async {
+                    while let Some(Some(job)) = rx.recv().await {
+                        job(ml.clone()).await;
+                    }
+                };
+                let monitor = async {
+                    let mut last = HashMap::new();
+                    loop {
+                        p.record(ml.members(), &mut last);
+                        tokio::time::sleep(tick).await;
+                    }
+                };
+                tokio::select! {
+                    () = jobs => {}
+                    () = monitor => {}
+                }
+                let ml = Arc::into_inner(ml).expect("no job holds the member");
+                ml.shutdown().await;
+                p.tasks_after.store(alive_tasks(), Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        self.peers.push(peer);
+        self.peers.len() - 1
+    }
+
+    /// Simulated time so far.
+    pub fn now(&self) -> Duration {
+        self.sim.elapsed()
+    }
+
+    pub fn step(&mut self) {
+        self.sim.step().unwrap();
+    }
+
+    pub fn run_for(&mut self, d: Duration) {
+        let end = self.now() + d;
+        while self.now() < end {
+            self.step();
+        }
+    }
+
+    /// Steps until `pred` holds or `limit` of simulated time passes; returns the time it
+    /// first held.
+    pub fn run_until(&mut self, limit: Duration, pred: impl Fn(&Self) -> bool) -> Option<Duration> {
+        let end = self.now() + limit;
+        loop {
+            if pred(self) {
+                return Some(self.now());
+            }
+            if self.now() >= end {
+                return None;
+            }
+            self.step();
+        }
+    }
+
+    /// Runs `f` on member `i`'s host and steps until it returns.
+    pub fn call<R, F, Fut>(&mut self, i: usize, f: F) -> R
+    where
+        R: Send + 'static,
+        F: FnOnce(Arc<Ml>) -> Fut + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+    {
+        let (tx, mut rx) = oneshot::channel();
+        let job: Job = Box::new(move |ml| {
+            Box::pin(async move {
+                let _ = tx.send(f(ml).await);
+            })
+        });
+        self.peers[i].jobs.send(Some(job)).unwrap();
+        loop {
+            match rx.try_recv() {
+                Ok(r) => return r,
+                Err(oneshot::error::TryRecvError::Empty) => self.step(),
+                Err(e) => panic!("member {i} dropped the call: {e}"),
+            }
+        }
+    }
+
+    /// Joins member `i` to `addrs`.
+    pub fn join(
+        &mut self,
+        i: usize,
+        addrs: &[&str],
+    ) -> Result<usize, kiyome_gossip::memberlist::JoinError> {
+        let addrs: Vec<String> = addrs.iter().map(|a| (*a).to_owned()).collect();
+        self.call(i, move |ml| async move { ml.join(&addrs).await })
+    }
+
+    /// Joins every member but the first to the first one's host.
+    pub fn join_all_to_first(&mut self) {
+        let seed = self.peers[0].host.clone();
+        for i in 1..self.peers.len() {
+            self.join(i, &[seed.as_str()]).unwrap();
+        }
+    }
+
+    /// Shuts member `i` down without leaving, and steps until it is gone.
+    pub fn shutdown(&mut self, i: usize) {
+        self.peers[i].jobs.send(None).unwrap();
+        let host = self.peers[i].host.clone();
+        while self.sim.is_host_running(host.as_str()) {
+            self.step();
+        }
+    }
+
+    /// Whether every member in `who` lists exactly `names`, all alive.
+    pub fn all_alive(&self, who: &[usize], names: &BTreeSet<String>) -> bool {
+        who.iter().all(|&i| {
+            let view = self.peers[i].view.lock().unwrap();
+            view.len() == names.len()
+                && view
+                    .iter()
+                    .all(|m| m.state == MemberState::Alive && names.contains(&m.name))
+        })
+    }
+
+    /// The names of members `who`.
+    pub fn names(&self, who: &[usize]) -> BTreeSet<String> {
+        who.iter().map(|&i| self.peers[i].name.clone()).collect()
     }
 }

@@ -1,0 +1,677 @@
+//! The async shell around [`Core`] (ARC-2): it owns the sockets, runs the core under one mutex
+//! that is never held across I/O, sleeps through the injected clock until
+//! [`Core::poll_deadline`], and runs streams in tasks (unsu `docs/protocol/gossip.md` §8.6,
+//! §10.3, §10.8, §10.10).
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
+use std::time::Duration;
+
+use kiyome_core::{Clock, Env};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
+
+use super::core::ip_bytes;
+use super::{
+    Core, Delegate, PushPull, StreamRequest, Transmit, decode_push_pull_reply,
+    decode_stream_request, encode_push_pull, parse_join_addr, stream_reply_for_error,
+};
+use crate::config::{ConfigError, MemberlistConfig, Timings};
+use crate::frame::Framing;
+use crate::keyring::{Keyring, KeyringError, SecretKey};
+use crate::members::{Member, MemberState, MembersError, ip_from};
+use crate::queue::BroadcastId;
+use crate::transport::Transport;
+use crate::wire::{self, Msg, Ping, encode};
+
+/// Push/pulls handled at once; the next is dropped (gossip.md §8.6).
+const MAX_PUSH_PULLS: usize = 128;
+/// First wait after a failed accept or receive, doubling up to [`BACKOFF_MAX`].
+// ruling: as kiyome_rpc's listener; no protocol fact involved.
+const BACKOFF_MIN: Duration = Duration::from_millis(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Why [`Memberlist::start`] refused.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    /// A socket is not bound on the advertised port (ruling M4b-Q27).
+    #[error("the {socket} socket is bound to port {bound}, not the advertised port {advertised}")]
+    Port {
+        /// `udp` or `tcp`.
+        socket: &'static str,
+        /// Its port.
+        bound: u16,
+        /// The advertised port.
+        advertised: u16,
+    },
+    /// The configuration is invalid.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// A socket could not report its address.
+    #[error("socket address: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Why [`Memberlist::join`] failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum JoinError {
+    /// No exchange succeeded: each address with its error text (`remote error: …` for an
+    /// `err` reply, gossip.md §8.6).
+    #[error("no join address succeeded: {0:?}")]
+    NoneSucceeded(Vec<(String, String)>),
+}
+
+/// Why [`Memberlist::leave`] returned before its broadcast went out.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LeaveError {
+    /// The leave broadcast was still queued when the timeout passed (gossip.md §10.8).
+    #[error("timed out waiting for the leave broadcast")]
+    Timeout,
+}
+
+/// Why [`Memberlist::update_meta`] failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MetaError {
+    /// The meta is over the limit (gossip.md §8.7); nothing changed.
+    #[error(transparent)]
+    Invalid(#[from] MembersError),
+    /// The update was applied, and its broadcast was still queued at the timeout (§10.8).
+    #[error("timed out waiting for the meta update broadcast")]
+    Timeout,
+}
+
+/// The live keyring of a running pool: changes apply to the next datagram and stream
+/// (gossip.md §8.5, ruling M4b-Q16).
+#[derive(Debug, Clone)]
+pub struct KeyringHandle(Arc<RwLock<Keyring>>);
+
+impl KeyringHandle {
+    fn write(&self) -> RwLockWriteGuard<'_, Keyring> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a key; it becomes primary only when the keyring was empty (gossip.md §8.5).
+    pub fn install(&self, key: SecretKey) {
+        self.write().add(key);
+    }
+
+    /// Makes a present key primary (gossip.md §8.5).
+    ///
+    /// # Errors
+    /// [`KeyringError::NotFound`].
+    pub fn use_key(&self, key: &SecretKey) -> Result<(), KeyringError> {
+        self.write().use_key(key)
+    }
+
+    /// Removes a key that is not primary (gossip.md §8.5).
+    ///
+    /// # Errors
+    /// [`KeyringError::RemovePrimary`].
+    pub fn remove(&self, key: &SecretKey) -> Result<(), KeyringError> {
+        self.write().remove(key)
+    }
+
+    /// The keys, primary first.
+    #[must_use]
+    pub fn list(&self) -> Vec<SecretKey> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .to_vec()
+    }
+}
+
+/// A running memberlist pool member over transport `T`.
+#[derive(Debug)]
+pub struct Memberlist<T: Transport> {
+    s: Arc<Shared<T>>,
+    keyring: KeyringHandle,
+    /// Dropping the member stops its tasks.
+    _stop: DropGuard,
+}
+
+struct Shared<T: Transport> {
+    t: T,
+    udp: T::Udp,
+    core: Mutex<Core>,
+    delegate: Arc<dyn Delegate>,
+    clock: Arc<dyn Clock>,
+    /// The core's framing; the keyring is shared with it.
+    framing: Framing,
+    timings: Timings,
+    advertise: SocketAddr,
+    name: String,
+    /// Wakes the timer loop after the core changed outside it.
+    wake: Notify,
+    streams: Arc<Semaphore>,
+    push_pulls: Arc<Semaphore>,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+}
+
+impl<T: Transport> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `f`, or `None` once `d` passed on `clock`.
+async fn within<F: Future>(clock: &dyn Clock, d: Duration, f: F) -> Option<F::Output> {
+    tokio::select! {
+        r = f => Some(r),
+        () = clock.sleep(d) => None,
+    }
+}
+
+impl<T: Transport> Memberlist<T> {
+    /// Starts a member on `udp` and `listener`, both bound on `cfg.advertise`'s port (ruling
+    /// M4b-Q27), and spawns the UDP receive loop, the accept loop and the timer loop. They run
+    /// until [`Memberlist::shutdown`], `stop`, or the member is dropped.
+    ///
+    /// # Errors
+    /// [`StartError::Port`] for a socket on another port, [`StartError::Config`] for an invalid
+    /// `cfg`, [`StartError::Io`] when a socket cannot report its address.
+    // async in the interface (Task 11 brief): a start may come to await I/O.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn start(
+        t: T,
+        udp: T::Udp,
+        listener: T::Listener,
+        cfg: MemberlistConfig,
+        env: Env,
+        delegate: Arc<dyn Delegate>,
+        stop: CancellationToken,
+    ) -> Result<Self, StartError> {
+        let advertised = cfg.advertise.port();
+        for (socket, bound) in [
+            ("udp", t.udp_local_addr(&udp)?.port()),
+            ("tcp", t.listener_local_addr(&listener)?.port()),
+        ] {
+            if bound != advertised {
+                return Err(StartError::Port {
+                    socket,
+                    bound,
+                    advertised,
+                });
+            }
+        }
+        let mut cfg = cfg;
+        // An empty keyring keeps encryption off (gossip.md §8.2 step 2) and lets keys be
+        // installed later.
+        let keyring = cfg.framing.keyring.get_or_insert_with(Arc::default).clone();
+        let framing = cfg.framing.clone();
+        let max_streams = framing.limits.max_inbound_streams;
+        let (timings, advertise, name) = (cfg.timings, cfg.advertise, cfg.name.clone());
+        let core = Core::new(cfg, env.rng().clone(), env.clock().monotonic())?;
+        let stop = stop.child_token();
+        let s = Arc::new(Shared {
+            t,
+            udp,
+            core: Mutex::new(core),
+            delegate,
+            clock: env.clock().clone(),
+            framing,
+            timings,
+            advertise,
+            name,
+            wake: Notify::new(),
+            // ruling: M4b-Q11 — all inbound streams together.
+            streams: Arc::new(Semaphore::new(max_streams.min(Semaphore::MAX_PERMITS))),
+            push_pulls: Arc::new(Semaphore::new(MAX_PUSH_PULLS)),
+            tasks: TaskTracker::new(),
+            stop: stop.clone(),
+        });
+        s.spawn(Arc::clone(&s).timer_loop());
+        s.spawn(Arc::clone(&s).udp_loop());
+        s.spawn(Arc::clone(&s).accept_loop(listener));
+        Ok(Self {
+            s,
+            keyring: KeyringHandle(keyring),
+            _stop: stop.drop_guard(),
+        })
+    }
+}
+
+impl<T: Transport> Memberlist<T> {
+    /// Joins through each address `[name/]host[:port]` (gossip.md §10.10; the default port is
+    /// the advertised one, ruling M4b-Q27): a host resolves to every address it has, and each
+    /// gets a push/pull with `Join` true. Returns how many exchanges succeeded.
+    ///
+    /// With a `name/` prefix the peer's reply must list that name as alive at the address
+    /// dialled, or the exchange fails before anything is merged.
+    ///
+    /// # Errors
+    /// [`JoinError::NoneSucceeded`] when no exchange succeeded, a failed merge included.
+    pub async fn join(&self, addrs: &[String]) -> Result<usize, JoinError> {
+        let mut ok = 0usize;
+        let mut errs = Vec::new();
+        for a in addrs {
+            match self.join_one(a).await {
+                Ok(n) => ok = ok.saturating_add(n),
+                Err(e) => errs.extend(e.into_iter().map(|e| (a.clone(), e))),
+            }
+        }
+        if ok == 0 {
+            return Err(JoinError::NoneSucceeded(errs));
+        }
+        Ok(ok)
+    }
+
+    /// The exchanges with every address of one join address: the count that succeeded, or
+    /// every error when none did.
+    async fn join_one(&self, a: &str) -> Result<usize, Vec<String>> {
+        let (name, host, port) =
+            parse_join_addr(a, self.s.advertise.port()).map_err(|e| vec![e.to_string()])?;
+        let mut ips = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => self
+                .s
+                .t
+                .resolve(&host)
+                .await
+                .map_err(|e| vec![format!("resolve {host}: {e}")])?,
+        };
+        let mut seen = std::collections::HashSet::new();
+        ips.retain(|ip| seen.insert(*ip));
+        if ips.is_empty() {
+            return Err(vec![format!("{host} has no address")]);
+        }
+        let (mut ok, mut errs) = (0usize, Vec::new());
+        for ip in ips {
+            match self
+                .s
+                .push_pull(SocketAddr::new(ip, port), true, name.as_deref())
+                .await
+            {
+                Ok(()) => ok = ok.saturating_add(1),
+                Err(e) => errs.push(e),
+            }
+        }
+        if ok == 0 { Err(errs) } else { Ok(ok) }
+    }
+
+    /// Leaves the pool (gossip.md §10.8): marks this node left, queues its own `dead`, and,
+    /// when another member is alive, waits until that broadcast has left the queue or
+    /// `timeout` passed. The member keeps running until [`Memberlist::shutdown`].
+    ///
+    /// # Errors
+    /// [`LeaveError::Timeout`] when the broadcast was still queued at the timeout.
+    pub async fn leave(&self, timeout: Duration) -> Result<(), LeaveError> {
+        let id = self.s.update(|c, d, now| c.leave(d, now));
+        if self.s.wait_broadcast(id, timeout).await {
+            Ok(())
+        } else {
+            Err(LeaveError::Timeout)
+        }
+    }
+
+    /// Re-announces this node with `meta` at the next incarnation and waits as
+    /// [`Memberlist::leave`] does (gossip.md §10.8).
+    ///
+    /// # Errors
+    /// [`MetaError::Invalid`] for `meta` over the limit, [`MetaError::Timeout`] as for leave.
+    pub async fn update_meta(&self, meta: Vec<u8>, timeout: Duration) -> Result<(), MetaError> {
+        let id = self.s.update(|c, d, now| c.set_meta(d, meta, now))?;
+        if self.s.wait_broadcast(id, timeout).await {
+            Ok(())
+        } else {
+            Err(MetaError::Timeout)
+        }
+    }
+
+    /// Every member: the local one, then the others.
+    #[must_use]
+    pub fn members(&self) -> Vec<Member> {
+        self.s.core(|c, _, _| c.members().cloned().collect())
+    }
+
+    /// The local member.
+    #[must_use]
+    pub fn local(&self) -> Member {
+        self.s.core(|c, _, _| c.local().clone())
+    }
+
+    /// The live keyring (gossip.md §8.5).
+    #[must_use]
+    pub fn keyring(&self) -> KeyringHandle {
+        self.keyring.clone()
+    }
+
+    /// Stops every task of this member and waits for them to end. Leaves nothing; call
+    /// [`Memberlist::leave`] first for a graceful exit.
+    pub async fn shutdown(self) {
+        self.s.stop.cancel();
+        self.s.tasks.close();
+        self.s.tasks.wait().await;
+    }
+}
+
+impl<T: Transport> Shared<T> {
+    /// Runs `f` on the core with the current time, read under the lock so the core sees it
+    /// grow. Never held across I/O.
+    fn core<R>(&self, f: impl FnOnce(&mut Core, &dyn Delegate, Duration) -> R) -> R {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.clock.monotonic();
+        f(&mut core, self.delegate.as_ref(), now)
+    }
+
+    /// As [`Shared::core`], then wakes the timer loop for the transmits and deadline.
+    fn update<R>(&self, f: impl FnOnce(&mut Core, &dyn Delegate, Duration) -> R) -> R {
+        let r = self.core(f);
+        self.wake.notify_one();
+        r
+    }
+
+    /// Spawns `f` on the tracker; it ends at the stop token.
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = f => {}
+            }
+        });
+    }
+
+    /// Sleeps `d` on the clock; false when stopped first.
+    async fn pause(&self, d: Duration) -> bool {
+        tokio::select! {
+            () = self.stop.cancelled() => false,
+            () = self.clock.sleep(d) => true,
+        }
+    }
+
+    /// Runs the core's timers and sends what it hands out, then sleeps until its next deadline
+    /// or a wake.
+    async fn timer_loop(self: Arc<Self>) {
+        loop {
+            let (out, wait) = self.core(|c, d, now| {
+                if c.poll_deadline().is_some_and(|t| t <= now) {
+                    c.handle_timeout(d, now);
+                }
+                let out: Vec<Transmit> = std::iter::from_fn(|| c.poll_transmit()).collect();
+                let wait = c.poll_deadline().map(|t| t.saturating_sub(now));
+                (out, wait)
+            });
+            for t in out {
+                self.dispatch(t).await;
+            }
+            // The core always has a probe, gossip and push/pull timer, so `wait` is set.
+            let wait = wait.unwrap_or(self.timings.probe_interval);
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                () = self.wake.notified() => {}
+                () = self.clock.sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn dispatch(self: &Arc<Self>, t: Transmit) {
+        match t {
+            Transmit::Packet { to, bytes } => {
+                // A failed send is a lost datagram (gossip.md §10.3 step 4 covers probes).
+                let _ = self.t.send_to(&self.udp, &bytes, to).await;
+            }
+            Transmit::StreamPing {
+                to,
+                probe,
+                deadline,
+            } => {
+                // gossip.md §10.3 step 2: `Node` is the target's name.
+                let node = self.core(|c, _, _| {
+                    c.members()
+                        .find(|m| m.addr == to)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default()
+                });
+                let s = Arc::clone(self);
+                self.spawn(async move { s.stream_ping(to, node, probe, deadline).await });
+            }
+            Transmit::PushPull { to } => {
+                let s = Arc::clone(self);
+                self.spawn(async move {
+                    // A failed periodic exchange is retried at the next interval.
+                    let _ = s.push_pull(to, false, None).await;
+                });
+            }
+        }
+    }
+
+    /// Receives datagrams into a buffer one byte over the limit, so one that does not fit is
+    /// seen and dropped whole, not cut and parsed (gossip.md §8.7).
+    async fn udp_loop(self: Arc<Self>) {
+        let max = self.framing.limits.udp_receive_buffer;
+        let mut buf = vec![0u8; max.saturating_add(1)];
+        let mut backoff = BACKOFF_MIN;
+        loop {
+            let got = tokio::select! {
+                () = self.stop.cancelled() => return,
+                r = self.t.recv_from(&self.udp, &mut buf) => r,
+            };
+            let Ok((n, from)) = got else {
+                if !self.pause(backoff).await {
+                    return;
+                }
+                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                continue;
+            };
+            backoff = BACKOFF_MIN;
+            if let Some(packet) = buf.get(..n).filter(|_| n <= max) {
+                self.update(|c, d, now| c.handle_packet(d, from, packet, now));
+            }
+        }
+    }
+
+    /// Accepts streams within the stream cap and serves each in a task.
+    async fn accept_loop(self: Arc<Self>, listener: T::Listener) {
+        let mut backoff = BACKOFF_MIN;
+        loop {
+            let accepted = tokio::select! {
+                () = self.stop.cancelled() => return,
+                a = self.t.accept(&listener) => a,
+            };
+            let Ok((stream, _)) = accepted else {
+                if !self.pause(backoff).await {
+                    return;
+                }
+                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                continue;
+            };
+            backoff = BACKOFF_MIN;
+            let at = self.clock.monotonic();
+            // ruling: M4b-Q11 — past the cap the stream is closed at once.
+            let Ok(slot) = Arc::clone(&self.streams).try_acquire_owned() else {
+                continue;
+            };
+            let s = Arc::clone(&self);
+            self.spawn(async move {
+                s.serve(stream, at).await;
+                drop(slot);
+            });
+        }
+    }
+
+    /// Serves one inbound stream (gossip.md §8.6): the request and reply under a deadline of
+    /// `tcp_timeout` from accept, then, for a push/pull, the merge (§10.10: reply, then merge).
+    async fn serve(&self, stream: T::Stream, accepted: Duration) {
+        let left = self
+            .timings
+            .tcp_timeout
+            .saturating_sub(self.clock.monotonic().saturating_sub(accepted));
+        let mut r = BufReader::new(stream);
+        if let Some(Some((pp, _permit))) = within(&*self.clock, left, self.answer(&mut r)).await {
+            drop(r);
+            let join = pp.join;
+            // A failed merge only loses this exchange; the reply is already sent.
+            let _ = self.merge(pp, join).await;
+        }
+    }
+
+    /// Reads a request and writes its reply. Returns a push/pull to merge, with its slot of
+    /// the push/pull cap.
+    async fn answer(
+        &self,
+        r: &mut BufReader<T::Stream>,
+    ) -> Option<(PushPull, OwnedSemaphorePermit)> {
+        let limits = &self.framing.limits;
+        let read = self.framing.read_stream(r).await;
+        let req = match read.and_then(|m| decode_stream_request(&m, limits)) {
+            Ok(req) => req,
+            Err(e) => {
+                // ruling: M4b-Q51 — answered errors get the `err` reply (§8.6).
+                if e.answered() {
+                    self.write(r, &stream_reply_for_error(&e.to_string())).await;
+                }
+                return None;
+            }
+        };
+        // gossip.md §8.6: at most 128 push/pulls at once; the next is dropped.
+        let permit = match req {
+            StreamRequest::PushPull(_) => {
+                Some(Arc::clone(&self.push_pulls).try_acquire_owned().ok()?)
+            }
+            _ => None,
+        };
+        if let Some(reply) = self.core(|c, d, _| c.stream_reply(d, &req)) {
+            self.write(r, &reply).await;
+        }
+        match (req, permit) {
+            (StreamRequest::PushPull(pp), Some(p)) => Some((pp, p)),
+            _ => None,
+        }
+    }
+
+    /// Seals and writes a stream reply; a failure only loses it.
+    async fn write(&self, r: &mut BufReader<T::Stream>, msg: &[u8]) {
+        if let Ok(bytes) = self.framing.seal_stream_reply(msg) {
+            let _ = r.write_all(&bytes).await;
+            let _ = r.flush().await;
+        }
+    }
+
+    /// One push/pull with `to` as the initiator (gossip.md §10.10): the exchange under
+    /// `tcp_timeout`, then the merge with our own `join` flag (ruling M4b-Q54).
+    async fn push_pull(
+        &self,
+        to: SocketAddr,
+        join: bool,
+        expect: Option<&str>,
+    ) -> Result<(), String> {
+        let remote = within(
+            &*self.clock,
+            self.timings.tcp_timeout,
+            self.exchange(to, join),
+        )
+        .await
+        .ok_or_else(|| format!("push/pull with {to} timed out"))??;
+        if let Some(name) = expect
+            && !lists_alive(&remote, name, to)
+        {
+            return Err(format!(
+                "{to} does not list {name} as alive at that address"
+            ));
+        }
+        self.merge(remote, join).await.map_err(|e| e.to_string())
+    }
+
+    async fn exchange(&self, to: SocketAddr, join: bool) -> Result<PushPull, String> {
+        let s = self.t.connect(to).await.map_err(|e| e.to_string())?;
+        let mut s = BufReader::new(s);
+        let pp = self.core(|c, d, _| c.local_push_pull(d, join));
+        let req = self
+            .framing
+            .seal_stream(&encode_push_pull(&pp))
+            .map_err(|e| e.to_string())?;
+        s.write_all(&req).await.map_err(|e| e.to_string())?;
+        s.flush().await.map_err(|e| e.to_string())?;
+        let msg = self
+            .framing
+            .read_stream_reply(&mut s)
+            .await
+            .map_err(|e| e.to_string())?;
+        decode_push_pull_reply(&msg, &self.framing.limits).map_err(|e| e.to_string())
+    }
+
+    /// Verifies all or nothing, then applies the entries in batches with the lock released
+    /// between them (ruling M4b-Q52).
+    async fn merge(&self, remote: PushPull, join: bool) -> Result<(), super::MergeError> {
+        let mut m = self.update(|c, d, _| c.begin_merge(d, remote, join))?;
+        while !self.update(|c, d, now| c.merge_step(d, &mut m, now)) {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// A stream ping until the probe deadline (gossip.md §8.6, §10.3 step 5); a success is
+    /// reported at once, before the timer loop reaches the deadline.
+    async fn stream_ping(&self, to: SocketAddr, node: String, probe: u32, deadline: Duration) {
+        let left = deadline.saturating_sub(self.clock.monotonic());
+        if within(&*self.clock, left, self.ping(to, node, probe)).await == Some(true) {
+            self.update(|c, _, now| c.stream_ping_done(probe, true, now));
+        }
+    }
+
+    async fn ping(&self, to: SocketAddr, node: String, probe: u32) -> bool {
+        let ping = Msg::Ping(Ping {
+            seq_no: probe,
+            node,
+            source_addr: Some(ip_bytes(self.advertise)),
+            source_port: Some(self.advertise.port()),
+            source_node: Some(self.name.clone()),
+        });
+        let Ok(req) = self.framing.seal_stream(&encode(&ping)) else {
+            return false;
+        };
+        let Ok(s) = self.t.connect(to).await else {
+            return false;
+        };
+        let mut s = BufReader::new(s);
+        if s.write_all(&req).await.is_err() || s.flush().await.is_err() {
+            return false;
+        }
+        let reply = self.framing.read_stream_reply(&mut s).await;
+        matches!(reply.map(|m| wire::decode(&m)), Ok(Ok(Msg::Ack(a))) if a.seq_no == probe)
+    }
+
+    /// Waits until broadcast `id` left the queue or `timeout` passed, checking every gossip
+    /// interval, when broadcasts are sent (gossip.md §10.8, §10.9). True for `None`.
+    async fn wait_broadcast(&self, id: Option<BroadcastId>, timeout: Duration) -> bool {
+        let Some(id) = id else {
+            return true;
+        };
+        let end = self.clock.monotonic().saturating_add(timeout);
+        loop {
+            if self.core(|c, _, _| c.broadcast_done(id)) {
+                return true;
+            }
+            let left = end.saturating_sub(self.clock.monotonic());
+            if left.is_zero() || !self.pause(self.timings.gossip_interval.min(left)).await {
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether a push/pull lists `name` as alive at `to` (the `name/` prefix of a join address,
+/// gossip.md §10.10).
+// ruling: the expected name is checked against the reply before anything is merged; §10.10
+// names the prefix but not the check; no protocol fact involved.
+fn lists_alive(pp: &PushPull, name: &str, to: SocketAddr) -> bool {
+    pp.nodes.iter().any(|n| {
+        n.name == name
+            && n.state == MemberState::Alive as i64
+            && n.port == to.port()
+            && ip_from(&n.addr) == Some(to.ip().to_canonical())
+    })
+}

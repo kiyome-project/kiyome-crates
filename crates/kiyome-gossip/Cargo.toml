@@ -18,14 +18,17 @@ kiyome-core.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 kiyome-testkit.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+turmoil.workspace = true
 
 [lints]
 workspace = true
