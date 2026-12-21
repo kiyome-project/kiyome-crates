@@ -54,8 +54,8 @@ fn decode_into(buf: &[u8], max: usize, out: &mut Vec<u8>) -> Result<(), Decompre
     let mut prev: Option<(usize, usize)> = None;
     loop {
         let next = usize::from(FIRST) + table.len();
-        // ruling: input that ends before the end code is invalid; §8.4 says 257 ends but not
-        // what a missing end means, and refusing it is the safe choice.
+        // ruling: M4b-Q26 — input that ends before the end code is invalid; §8.4 says 257 ends
+        // but not what a missing end means, and refusing it is the safe choice.
         let code = bits.read(width(next)).ok_or(DecompressError::Invalid)?;
         let start = out.len();
         let len = match code {

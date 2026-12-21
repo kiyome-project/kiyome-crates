@@ -25,17 +25,30 @@
 //!   walks, but memory and every later probe pass and gossip tick grow with the table. Gossip
 //!   encryption with `verify_incoming` is the defence.
 //! - **Stream memory** (ruling M4b-Q59). At most `Limits::stream_decodes` (4) inbound streams
-//!   read, decompress and decode a body at once: up to 4 x the 40 MiB decompressed limit
-//!   (§8.4, §8.7) for bodies being read. On top of that, up to `Limits::push_pulls` (128,
-//!   §8.6) decoded push/pulls are held through a reply the peer may read slowly (until the TCP
-//!   timeout) and through the merge. A plaintext pool, or any key holder, can fill both;
-//!   products may lower `push_pulls` and the push/pull size limits.
+//!   read, decompress and decode a body at once, each up to the 40 MiB decompressed limit
+//!   (§8.4, §8.7). A decoded push/pull is larger than its body: a node entry takes about 160 B
+//!   in memory (a 96-byte struct plus the name and address allocations) for 63 B on the wire,
+//!   so `push_pull_nodes` (1 048 576) bounds one at about 0.17 GB, and the 40 MiB limit fits
+//!   about 665 000 minimal entries, about 0.1 GB. A join merge also clones the peer list for
+//!   `notify_merge` (about 0.1 GB more). Up to `Limits::push_pulls` (128, §8.6) decoded
+//!   push/pulls are held through a reply the peer may read slowly (until the TCP timeout) and
+//!   through the merge, so the worst case is tens of GB. LZW expands highly repetitive input
+//!   about 2000 times (§8.4), so about 20 KB on the wire is a full 40 MiB decode. A plaintext
+//!   pool, or any key holder, can fill all of this. Products should lower `push_pull_nodes`
+//!   and `push_pulls` (and may lower the push/pull size limits) to what their pools need.
 //! - **Slow bodies** (ruling M4b-Q60). A body holding a decode permit must arrive at
 //!   `Limits::stream_body_rate` (1 MiB/s) on average after a grace of
-//!   `Limits::stream_body_grace` (1 s), or its stream is closed. A sender with about 4 MiB/s
-//!   can still keep all 4 permits busy. Encryption does not prevent this: the body is read
-//!   before it is decrypted. The TCP timeout and network ACLs on the gossip port are the
+//!   `Limits::stream_body_grace` (1 s), or its stream is closed. That bounds a trickle, not
+//!   the work: under compression the 4 permits are CPU-bound, decompressing and decoding
+//!   bodies of about 20 KB, so a sender with on the order of 100 KB/s keeps them all busy
+//!   (not about 4 MiB/s, which only trickling bodies need). Encryption does not prevent a
+//!   trickle, as the body is read before it is decrypted; the CPU-bound case needs a key
+//!   holder or a plaintext pool. The TCP timeout and network ACLs on the gossip port are the
 //!   defences.
+//! - **Unauthenticated encryption version** (§8.5). The version byte is outside the additional
+//!   data, so an on-path attacker can turn version 1 into 0. The receiver then strips PKCS#7
+//!   padding the sender never added: the message is dropped, or, when its last bytes look
+//!   like padding, opened up to 16 bytes short. The layout is the reference's (§8.5).
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.

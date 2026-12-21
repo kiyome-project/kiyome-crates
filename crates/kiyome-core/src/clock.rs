@@ -25,7 +25,7 @@ pub trait Clock: Send + Sync + Debug {
 /// The real clock, backed by the OS and the tokio timer.
 ///
 /// Monotonic time is tokio's, so it follows paused time and simulated time (turmoil) like
-/// [`Clock::sleep`] does; outside those it is the OS monotonic clock.
+/// [`Clock::sleep`] does; outside those it is the OS monotonic clock (unsu ruling M4b-Q8).
 #[cfg(feature = "tokio")]
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {

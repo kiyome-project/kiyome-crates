@@ -76,8 +76,9 @@ impl Default for Limits {
             // pings got two acks), so 8 bounds the replies one datagram can trigger.
             max_replies_per_packet: 8,
             // ruling: M4b-Q59; at most 4 x the 40 MiB decompressed limit (gossip.md §8.7) for
-            // bodies being read, plus up to `push_pulls` decoded push/pulls held through a reply
-            // the peer may read slowly (until the TCP timeout) and through the merge.
+            // bodies being read, plus up to `push_pulls` decoded push/pulls (about 0.1 GB
+            // each at the defaults, see the crate's accepted risks) held through a reply the
+            // peer may read slowly (until the TCP timeout) and through the merge.
             stream_decodes: 4,
             push_pulls: 128, // gossip.md §8.6
             // ruling: M4b-Q60; a body that trickles in loses its decode permit.
