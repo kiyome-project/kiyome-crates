@@ -19,7 +19,3 @@ proptest.workspace = true
 
 [lints]
 workspace = true
-
-# serde_bytes is named only in `#[serde(with = "serde_bytes")]`, which machete does not see.
-[package.metadata.cargo-machete]
-ignored = ["serde_bytes"]
