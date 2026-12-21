@@ -1,0 +1,621 @@
+//! The msgpack-RPC client against the server (`serve_session`) behind the listener (`serve`), on
+//! turmoil (unsu `docs/protocol/rpc.md` §1 to §3).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test-only crate
+
+mod support;
+
+use std::future::poll_fn;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use kiyome_rpc::{
+    BoxIo, CallError, ClientTls, Conn, Handler, Pool, PoolConfig, Preamble, Reply, RequestHeader,
+    ResponseHeader, Router, SessionConfig, ValueReader, dial, serve, serve_session,
+};
+use rustls::pki_types::ServerName;
+use support::{
+    NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, TurmoilNet, config, table, tls_config,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::{Instant, sleep};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::sync::CancellationToken;
+
+const ADDR: &str = "server:9000";
+/// Long enough for the server host to bind.
+const START: Duration = Duration::from_millis(10);
+/// `{"K": 7}`.
+const BODY: [u8; 4] = [0x81, 0xa1, b'K', 0x07];
+
+/// Echoes the body, except for a few test methods.
+#[derive(Clone)]
+struct TestRouter;
+
+impl Router for TestRouter {
+    async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
+        match method.as_str() {
+            "PreparedQuery.Get" => Err("Query not found".to_owned()),
+            "Test.Slow" => {
+                sleep(Duration::from_secs(1)).await;
+                Ok(body)
+            }
+            "Test.Hang" => std::future::pending().await,
+            _ => Ok(body),
+        }
+    }
+}
+
+/// What the server saw of one connection.
+#[derive(Debug, Clone)]
+struct Seen {
+    route: R,
+    tls: bool,
+    alpn: Option<Vec<u8>>,
+    /// yamux streams the client opened (SYN) and reset (RST), as frames arrived.
+    syn: Vec<u32>,
+    rst: Vec<u32>,
+    /// Route B: every byte after the preamble.
+    raw: Vec<u8>,
+}
+
+type Conns = Arc<Mutex<Vec<Seen>>>;
+
+/// Route A serves msgpack-RPC over yamux, route B records the raw bytes.
+#[derive(Clone)]
+struct Rpc(Conns);
+
+impl Handler<R> for Rpc {
+    async fn handle(&self, mut conn: Conn<R>) {
+        let i = {
+            let mut c = self.0.lock().unwrap();
+            c.push(Seen {
+                route: conn.route,
+                tls: conn.tls.is_some(),
+                alpn: conn.tls.as_ref().and_then(|t| t.alpn.clone()),
+                syn: Vec::new(),
+                rst: Vec::new(),
+                raw: Vec::new(),
+            });
+            c.len() - 1
+        };
+        if conn.route == R::B {
+            let mut raw = Vec::new();
+            let _ = conn.io.read_to_end(&mut raw).await;
+            self.0.lock().unwrap()[i].raw = raw;
+            return;
+        }
+        let io = Sniff {
+            io: conn.io,
+            conns: Arc::clone(&self.0),
+            i,
+            head: Vec::new(),
+            skip: 0,
+        };
+        let cfg = SessionConfig {
+            max_value: 1 << 20,
+            max_streams: 64,
+            header_options: kiyome_codec::Options::consul(),
+            ..SessionConfig::default()
+        };
+        let _ = serve_session(Box::new(io), conn.peer, TestRouter, cfg).await;
+    }
+}
+
+/// Reads the client's yamux frame headers as they pass (`rpc.md` §2: 12 bytes big-endian:
+/// version, type, flags, stream ID, length; flags 1 SYN, 8 RST; a data frame's length is its
+/// payload; stream 0 for session-level frames).
+struct Sniff {
+    io: BoxIo,
+    conns: Conns,
+    i: usize,
+    head: Vec<u8>,
+    skip: usize,
+}
+
+impl Sniff {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.skip > 0 {
+                let n = self.skip.min(bytes.len());
+                self.skip -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (12 - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.head.len() == 12 {
+                let h = std::mem::take(&mut self.head);
+                let flags = u16::from_be_bytes([h[2], h[3]]);
+                let id = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+                let mut c = self.conns.lock().unwrap();
+                // Stream 0 is the session itself (ping, go-away).
+                if flags & 1 != 0 && id != 0 {
+                    c[self.i].syn.push(id);
+                }
+                if flags & 8 != 0 {
+                    c[self.i].rst.push(id);
+                }
+                if h[1] == 0 {
+                    self.skip = u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as usize;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for Sniff {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        let new = buf.filled()[before..].to_vec();
+        self.feed(&new);
+        r
+    }
+}
+
+impl AsyncWrite for Sniff {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// Starts host `server` with the test table, TLS from `pki` if given; returns its record.
+fn server(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>) -> Conns {
+    let conns = Conns::default();
+    server_with(sim, pki, Rpc(Arc::clone(&conns)));
+    conns
+}
+
+fn server_with<H: Handler<R>>(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>, handler: H) {
+    let cfg = pki.map_or_else(config, tls_config);
+    sim.host("server", move || {
+        let (handler, cfg) = (handler.clone(), cfg.clone());
+        async move {
+            let l = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+            let stop = CancellationToken::new();
+            serve(TurmoilNet, l, Arc::new(table()), cfg, handler, |_| {}, stop).await;
+            Ok(())
+        }
+    });
+}
+
+/// A yamux server that answers each call wrongly: `Test.Seq` with the next call's `Seq`,
+/// `Test.Close` by closing the stream, anything else with a header that is not a map.
+#[derive(Clone)]
+struct Liar;
+
+impl Handler<R> for Liar {
+    async fn handle(&self, conn: Conn<R>) {
+        let mut mux = yamux::Connection::new(
+            conn.io.compat(),
+            yamux::Config::default(),
+            yamux::Mode::Server,
+        );
+        let mut streams = tokio::task::JoinSet::new();
+        // Polling for streams also moves the spawned streams' frames.
+        while let Some(Ok(stream)) = poll_fn(|cx| mux.poll_next_inbound(cx)).await {
+            streams.spawn(lie(stream));
+        }
+    }
+}
+
+async fn lie(stream: yamux::Stream) {
+    let mut r = ValueReader::new(stream.compat(), 1 << 20);
+    while let Ok(Some(head)) = r.next().await {
+        let head: RequestHeader = kiyome_codec::from_slice(&head).unwrap();
+        r.next().await.unwrap();
+        let mut reply = match head.service_method.as_str() {
+            "Test.Seq" => kiyome_codec::to_vec(&ResponseHeader {
+                error: String::new(),
+                seq: head.seq + 1,
+                service_method: head.service_method,
+            })
+            .unwrap(),
+            "Test.Close" => break,
+            _ => vec![0x01],
+        };
+        reply.push(0x80);
+        let io = r.get_mut();
+        io.write_all(&reply).await.unwrap();
+        io.flush().await.unwrap();
+    }
+    let _ = r.get_mut().shutdown().await;
+}
+
+fn sorted(ids: &[u32]) -> Vec<u32> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+fn seen(conns: &Conns) -> Vec<Seen> {
+    conns.lock().unwrap().clone()
+}
+
+/// A fixed one-tick latency, so a close reaches the client before its next call.
+fn sim<'a>() -> turmoil::Sim<'a> {
+    turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .tick_duration(TICK)
+        .min_message_latency(TICK)
+        .max_message_latency(TICK)
+        .build()
+}
+
+/// Plain `0x04`: route A.
+fn plain() -> Preamble {
+    Preamble {
+        tls: None,
+        byte: 0x04,
+    }
+}
+
+/// The TLS upgrade byte, then `inner`.
+fn upgrade(pki: &Pki, inner: u8) -> Preamble {
+    Preamble {
+        tls: Some(ClientTls {
+            byte: Some(TLS),
+            config: pki.client(pki, &[]),
+            server_name: ServerName::try_from(SERVER_NAME).unwrap(),
+        }),
+        byte: inner,
+    }
+}
+
+/// Native TLS offering `alpn`; the type byte is not written.
+fn native(pki: &Pki, alpn: &str) -> Preamble {
+    Preamble {
+        tls: Some(ClientTls {
+            byte: None,
+            config: pki.client(pki, &[alpn]),
+            server_name: ServerName::try_from(SERVER_NAME).unwrap(),
+        }),
+        byte: NATIVE,
+    }
+}
+
+fn cfg(preamble: Preamble) -> PoolConfig {
+    PoolConfig {
+        preamble,
+        max_value: 1 << 20,
+        max_streams: 16,
+        connect_timeout: Duration::from_secs(1),
+        call_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        header_options: kiyome_codec::Options::consul(),
+    }
+}
+
+/// Runs `client` against a plain server and returns what the server saw.
+fn run_plain<F>(client: impl FnOnce() -> F + 'static) -> Vec<Seen>
+where
+    F: Future<Output = ()> + 'static,
+{
+    let mut sim = sim();
+    let conns = server(&mut sim, None);
+    sim.client("client", async move {
+        sleep(START).await;
+        client().await;
+        Ok(())
+    });
+    sim.run().unwrap();
+    seen(&conns)
+}
+
+// req: WIRE-004
+#[test]
+fn call_round_trips() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        assert_eq!(pool.call(ADDR, "Test.Echo", &[0x80]).await.unwrap(), [0x80]);
+    });
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].route, R::A);
+}
+
+// req: WIRE-004
+#[test]
+fn remote_error_is_call_error_remote() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        match pool.call(ADDR, "PreparedQuery.Get", &BODY).await {
+            Err(CallError::Remote(text)) => assert_eq!(text, "Query not found"),
+            other => panic!("{other:?}"),
+        }
+        // rpc.md §3.1: the stream stays open and carries the next call.
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+    });
+    assert_eq!(conns[0].syn, [1]);
+}
+
+// req: WIRE-004
+#[test]
+fn client_writes_plain_and_tls_preambles() {
+    let pki = Pki::new();
+    let mut sim = sim();
+    let conns = server(&mut sim, Some(&pki));
+    let pools = [plain(), upgrade(&pki, 0x04), native(&pki, "test/a")];
+    sim.client("client", async move {
+        sleep(START).await;
+        for p in pools {
+            let pool = Pool::new(TurmoilNet, cfg(p));
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+        Ok(())
+    });
+    sim.run().unwrap();
+    let got: Vec<_> = seen(&conns)
+        .into_iter()
+        .map(|s| (s.route, s.tls, s.alpn))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (R::A, false, None),
+            (R::A, true, None),
+            (R::A, true, Some(b"test/a".to_vec()))
+        ]
+    );
+}
+
+// req: WIRE-004
+#[test]
+fn sequential_calls_reuse_one_stream() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        for _ in 0..3 {
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+    });
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].syn, [1]);
+}
+
+// req: WIRE-004
+#[test]
+fn concurrent_calls_use_separate_streams() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        let start = Instant::now();
+        let (a, b) = tokio::join!(
+            pool.call(ADDR, "Test.Slow", &BODY),
+            pool.call(ADDR, "Test.Slow", &[0x80])
+        );
+        assert_eq!((a.unwrap(), b.unwrap()), (BODY.to_vec(), vec![0x80]));
+        // Both slept their second at once.
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        // Both streams are idle now; the next call reuses one.
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+    });
+    assert_eq!(conns.len(), 1);
+    assert_eq!(sorted(&conns[0].syn), [1, 3]);
+}
+
+// req: WIRE-004
+#[test]
+fn timed_out_call_discards_its_stream() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                call_timeout: Duration::from_secs(2),
+                ..cfg(plain())
+            },
+        );
+        // The slow call's reply arrives while the other call waits, so the session is alive.
+        let (hang, slow) = tokio::join!(
+            pool.call(ADDR, "Test.Hang", &BODY),
+            pool.call(ADDR, "Test.Slow", &BODY)
+        );
+        assert!(matches!(hang, Err(CallError::Timeout)), "{hang:?}");
+        assert_eq!(slow.unwrap(), BODY);
+        // The next calls run on the slow call's stream, never on the timed-out one.
+        for _ in 0..2 {
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+        sleep(START).await;
+    });
+    assert_eq!(conns.len(), 1, "the session stays");
+    assert_eq!(sorted(&conns[0].syn), [1, 3]);
+    // Which stream the hanging call got depends on scheduling; it is the one reset.
+    assert_eq!(conns[0].rst.len(), 1, "the timed-out stream is reset");
+}
+
+// req: WIRE-004
+#[test]
+fn dead_session_is_redialed() {
+    let mut sim = sim();
+    let conns = server(&mut sim, None);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let p = Arc::clone(&phase);
+    sim.client("client", async move {
+        sleep(START).await;
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        p.store(1, Ordering::SeqCst);
+        while p.load(Ordering::SeqCst) != 2 {
+            sleep(TICK).await;
+        }
+        sleep(START).await;
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        Ok(())
+    });
+    while phase.load(Ordering::SeqCst) != 1 {
+        sim.step().unwrap();
+    }
+    sim.bounce("server");
+    phase.store(2, Ordering::SeqCst);
+    sim.run().unwrap();
+    assert_eq!(seen(&conns).len(), 2);
+}
+
+// req: WIRE-004
+#[test]
+fn partitioned_server_times_out_and_recovers() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                call_timeout: Duration::from_secs(1),
+                ..cfg(plain())
+            },
+        );
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        turmoil::partition("client", "server");
+        let cut = pool.call(ADDR, "Test.Echo", &BODY).await;
+        assert!(matches!(cut, Err(CallError::Timeout)), "{cut:?}");
+        turmoil::repair("client", "server");
+        // Nothing arrived on the session during the timed-out call: it was closed, and this
+        // call dials a new one.
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+    });
+    assert_eq!(conns.len(), 2);
+}
+
+// req: WIRE-004
+#[test]
+fn raw_dial_writes_only_the_preamble() {
+    let pki = Pki::new();
+    let mut sim = sim();
+    let conns = server(&mut sim, Some(&pki));
+    let preambles = [
+        Preamble {
+            tls: None,
+            byte: 0x07,
+        },
+        upgrade(&pki, 0x05),
+        native(&pki, "test/b"),
+    ];
+    sim.client("client", async move {
+        sleep(START).await;
+        for p in &preambles {
+            let mut io = dial(&TurmoilNet, ADDR, p, Duration::from_secs(1))
+                .await
+                .unwrap();
+            io.write_all(b"raw").await.unwrap();
+            io.shutdown().await.unwrap();
+            let _ = io.read_to_end(&mut Vec::new()).await;
+        }
+        // A dial that gets no answer ends at its timeout.
+        turmoil::hold("client", "server");
+        let start = Instant::now();
+        let held = dial(&TurmoilNet, ADDR, &preambles[0], Duration::from_secs(1)).await;
+        assert_eq!(held.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert!(start.elapsed() <= Duration::from_secs(1) + TICK);
+        Ok(())
+    });
+    sim.run().unwrap();
+    let got: Vec<_> = seen(&conns)
+        .into_iter()
+        .map(|s| (s.route, s.tls, s.raw))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (R::B, false, b"raw".to_vec()),
+            (R::B, true, b"raw".to_vec()),
+            (R::B, true, b"raw".to_vec())
+        ]
+    );
+}
+
+// req: WIRE-004
+#[test]
+fn idle_session_is_closed_and_redialed() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                idle_timeout: Duration::from_secs(1),
+                ..cfg(plain())
+            },
+        );
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        // Busy for longer than the idle timeout: the session stays.
+        assert_eq!(pool.call(ADDR, "Test.Slow", &BODY).await.unwrap(), BODY);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(pool.call(ADDR, "Test.Slow", &BODY).await.unwrap(), BODY);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+    });
+    assert_eq!(conns.len(), 2);
+}
+
+// req: WIRE-004
+#[test]
+fn oversized_reply_is_a_protocol_error() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                max_value: 64,
+                ..cfg(plain())
+            },
+        );
+        let mut big = vec![0xda, 0, 100];
+        big.resize(103, b'x');
+        match pool.call(ADDR, "Test.Echo", &big).await {
+            Err(CallError::Protocol(text)) => {
+                assert_eq!(text, "msgpack value larger than 64 bytes");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The stream is out of step and is dropped; the next call opens another.
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        sleep(START).await;
+    });
+    assert_eq!(conns[0].syn, [1, 3]);
+    assert_eq!(conns[0].rst, [1]);
+}
+
+// req: WIRE-004
+#[test]
+fn bad_replies_are_protocol_errors() {
+    let mut sim = sim();
+    server_with(&mut sim, None, Liar);
+    sim.client("client", async move {
+        sleep(START).await;
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        match pool.call(ADDR, "Test.Seq", &BODY).await {
+            Err(CallError::Protocol(text)) => assert_eq!(text, "reply Seq 2 to call Seq 1"),
+            other => panic!("{other:?}"),
+        }
+        let head = pool.call(ADDR, "Test.Head", &BODY).await;
+        assert!(matches!(head, Err(CallError::Protocol(_))), "{head:?}");
+        match pool.call(ADDR, "Test.Close", &BODY).await {
+            Err(CallError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("{other:?}"),
+        }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
