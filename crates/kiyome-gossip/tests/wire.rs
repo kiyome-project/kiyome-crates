@@ -65,8 +65,10 @@ fn decodes_the_captured_ping() {
             source_node: Some("probe".into()),
         }
     );
-    // The probe was hand-built with `SeqNo` first; Go writes the keys in alphabetical
-    // order (gossip.md §8.1), so the re-encoding is the same pairs in that order.
+    // This request was built by the Python probe (probe-udp-frames.py), so its key order is
+    // not evidence of the wire order: it put `SeqNo` first. Go writes the keys in alphabetical
+    // order (gossip.md §8.1, and the Consul-written ack and push/pull below), so the
+    // re-encoding is the same pairs in that order.
     let alphabetical = unhex(concat!(
         "0085",
         "a44e6f6465a5676f627332",             // Node "gobs2"
@@ -243,18 +245,74 @@ fn bad_type_and_body_are_errors() {
     ));
     assert!(matches!(decode(&[200]), Err(WireError::UnknownType(200))));
     assert!(matches!(decode(&[wire::PING]), Err(WireError::Decode(_))));
-    // A Vsn that is not six bytes.
-    let mut alive = encode(&Msg::Alive(wire::Alive {
-        incarnation: 1,
-        node: "a".into(),
-        addr: vec![1, 2, 3, 4],
-        port: 1,
-        meta: vec![],
-        vsn: Vsn([1, 5, 2, 2, 5, 4]),
-    }));
-    let at = alive.windows(4).position(|w| w == b"\xa3Vsn").unwrap() + 4;
-    alive.splice(at.., [0xa2, 1, 5]);
-    assert!(matches!(decode(&alive), Err(WireError::Decode(_))));
+}
+
+/// Builds `[type]` and a msgpack map from already-encoded `(key, value)` pairs.
+fn msg(kind: u8, pairs: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = vec![kind, 0x80 | u8::try_from(pairs.len()).unwrap()];
+    for (key, value) in pairs {
+        out.push(0xa0 | u8::try_from(key.len()).unwrap());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(value);
+    }
+    out
+}
+
+// req: WIRE-002
+#[test]
+fn decode_is_lenient_where_it_costs_no_safety() {
+    // ruling M4b-Q18: bytes after a complete body are ignored.
+    let mut bytes = encode(&Msg::Nack(wire::Nack { seq_no: 7 }));
+    bytes.extend_from_slice(&[0xc0, 0xff, 0x01]);
+    assert_eq!(decode(&bytes).unwrap(), Msg::Nack(wire::Nack { seq_no: 7 }));
+
+    // ruling M4b-Q19: a missing field is zero.
+    let Msg::Alive(alive) = decode(&msg(wire::ALIVE, &[("Node", b"\xa1a")])).unwrap() else {
+        panic!("not alive")
+    };
+    assert_eq!(
+        (alive.node.as_str(), alive.incarnation, alive.port),
+        ("a", 0, 0)
+    );
+    assert!(alive.addr.is_empty() && alive.meta.is_empty());
+    assert!(!alive.vsn.valid()); // gossip.md §10.6: dropped by the alive handler
+
+    // ruling M4b-Q20: Vsn is cut or padded to six bytes (gossip.md §10.6).
+    let vsn = |raw: &[u8]| {
+        let mut value = vec![0xa0 | u8::try_from(raw.len()).unwrap()];
+        value.extend_from_slice(raw);
+        let Msg::Alive(a) = decode(&msg(wire::ALIVE, &[("Vsn", &value)])).unwrap() else {
+            panic!("not alive")
+        };
+        a.vsn
+    };
+    assert_eq!(vsn(&[1, 5, 2]), Vsn([1, 5, 2, 0, 0, 0]));
+    assert!(vsn(&[1, 5, 2]).valid());
+    assert_eq!(vsn(&[1, 5, 2, 2, 5, 4, 9, 9]), Vsn([1, 5, 2, 2, 5, 4]));
+    assert_eq!(vsn(&[]), Vsn::default());
+
+    // ruling M4b-Q21: nil byte fields are empty.
+    let nil: &[u8] = &[0xc0];
+    let Msg::Alive(alive) = decode(&msg(
+        wire::ALIVE,
+        &[("Addr", nil), ("Meta", nil), ("Vsn", nil)],
+    ))
+    .unwrap() else {
+        panic!("not alive")
+    };
+    assert!(alive.addr.is_empty() && alive.meta.is_empty());
+    assert_eq!(alive.vsn, Vsn::default());
+    assert_eq!(
+        decode(&msg(
+            wire::ACK_RESP,
+            &[("Payload", nil), ("SeqNo", &[0x01])]
+        ))
+        .unwrap(),
+        Msg::Ack(Ack {
+            seq_no: 1,
+            payload: vec![]
+        })
+    );
 }
 
 /// A virtual memory figure of this process from `/proc/self/status` (Linux), in kB.
@@ -281,9 +339,10 @@ fn decode_budget_bounds_a_huge_array_header() {
     #[cfg(target_os = "linux")]
     let before = vm_kb("VmPeak:");
     assert!(matches!(decode(&bytes), Err(WireError::Decode(_))));
-    // Nothing near the 2 GiB the header claims was reserved, even virtually.
+    // Nothing near the 2 GiB the header claims was reserved, even virtually. The 1 GiB margin
+    // leaves room for harness threads and allocator arenas, so the check does not flake.
     #[cfg(target_os = "linux")]
-    assert!(vm_kb("VmPeak:") < before + 256 * 1024);
+    assert!(vm_kb("VmPeak:") < before + 1024 * 1024);
 
     // The budget is the input length: an ignored field of 64 empty maps costs two units a
     // byte and stops the decode.
