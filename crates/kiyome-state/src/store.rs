@@ -113,7 +113,10 @@ impl<D, T: Copy + Ord + Hash> Shared<D, T> {
     fn watch(&self, set: &WatchSet<T>, index: u64) -> Watch {
         // Register first, then load: a commit publishes before it fires.
         let watch = Watch::new(&self.hub, set, index);
-        if set.changed_after(&self.root.load(), index) {
+        let state = self.root.load();
+        // An index above the store's can only come from before a backwards
+        // install: the caller's view is gone, so it must re-run.
+        if index > state.index || set.changed_after(&state, index) {
             watch.fire();
         }
         watch

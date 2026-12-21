@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use imbl::OrdMap;
 use kiyome_state::{KEY_BUCKETS, Store, Watch, WatchSet, bucket};
+use proptest::prelude::*;
 use tokio::time::timeout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -285,5 +286,126 @@ async fn a_woken_watch_sees_the_change() {
     }
     for h in handles {
         timeout(Duration::from_secs(10), h).await.unwrap().unwrap();
+    }
+}
+
+// req: STS-3
+#[test]
+fn a_watch_from_before_a_backwards_install_is_ready_at_once() {
+    let mut store = S::new();
+    let reader = store.reader();
+    let _ = store.txn(100).unwrap().commit();
+    let s = reader.snapshot();
+    let _ = store.install(50, OrdMap::new(), []).unwrap();
+    let mut w = reader.watch(&set(&[], &[T::A]), s.index());
+    assert!(ready(&mut w));
+}
+
+// req: STS-4 (a write can move a table's index without writing data)
+#[test]
+fn touch_moves_its_index_alone() {
+    let mut store = S::new();
+    let reader = store.reader();
+    let mut a = reader.watch(&set(&[], &[T::A]), 0);
+    let mut b = reader.watch(&set(&[], &[T::B]), 0);
+    let mut txn = store.txn(4).unwrap();
+    txn.touch(T::A);
+    let snap = txn.commit();
+    assert_eq!(snap.table_index(T::A), 4);
+    assert_eq!(snap.table_index(T::B), 0);
+    assert!(ready(&mut a));
+    assert!(!ready(&mut b));
+}
+
+/// Runs a future to completion on this thread.
+fn block_on(mut f: Watch) {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    while !poll(&mut f, &waker) {
+        std::thread::park();
+    }
+}
+
+// req: STS-3, BQ-1
+#[test]
+fn a_blocking_query_on_another_thread_wakes_on_commit() {
+    let mut store = S::new();
+    let reader = store.reader();
+    let query = std::thread::spawn(move || {
+        // A blocking query on key "web" with ?index=0: loop until the key's
+        // index is above 0.
+        loop {
+            let snap = reader.snapshot();
+            if snap.contains_key("web") {
+                return snap.index();
+            }
+            block_on(reader.watch(&set(&["web"], &[]), snap.index()));
+        }
+    });
+    for i in 1..=20 {
+        let mut txn = store.txn(i).unwrap();
+        txn.touch(T::B);
+        let _ = txn.commit();
+    }
+    let mut txn = store.txn(21).unwrap();
+    txn.data_mut().insert("web".into(), 1);
+    txn.touch_key("web");
+    let _ = txn.commit();
+    assert_eq!(query.join().unwrap(), 21);
+}
+
+const KEYS: [&str; 3] = ["a", "b", "c"];
+
+#[derive(Debug, Clone)]
+enum Op {
+    Key(usize),
+    Table(bool),
+}
+
+proptest! {
+    // req: STS-3
+    #[test]
+    fn every_change_wakes_its_watchers(
+        txns in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![(0..KEYS.len()).prop_map(Op::Key), any::<bool>().prop_map(Op::Table)],
+                0..6,
+            ),
+            1..12,
+        )
+    ) {
+        let mut store = S::new();
+        let reader = store.reader();
+        for (n, ops) in txns.into_iter().enumerate() {
+            let before = reader.snapshot();
+            let mut key_w: Vec<Watch> = KEYS
+                .iter()
+                .map(|k| reader.watch(&set(&[k], &[]), before.index()))
+                .collect();
+            let mut tab_w: Vec<Watch> = [T::A, T::B]
+                .iter()
+                .map(|&t| reader.watch(&set(&[], &[t]), before.index()))
+                .collect();
+            let mut txn = store.txn(n as u64 + 1).unwrap();
+            let (mut keys, mut tabs) = ([false; 3], [false; 2]);
+            for op in ops {
+                match op {
+                    Op::Key(i) => { txn.touch_key(KEYS[i]); keys[i] = true; }
+                    Op::Table(b) => { txn.touch(if b { T::B } else { T::A }); tabs[usize::from(b)] = true; }
+                }
+            }
+            let _ = txn.commit();
+            for (changed, w) in keys.iter().zip(key_w.iter_mut()) {
+                if *changed { prop_assert!(ready(w), "a touched key did not wake"); }
+            }
+            for (changed, w) in tabs.iter().zip(tab_w.iter_mut()) {
+                if *changed { prop_assert!(ready(w), "a touched table did not wake"); }
+            }
+        }
     }
 }

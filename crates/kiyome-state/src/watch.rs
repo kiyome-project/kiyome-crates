@@ -157,9 +157,11 @@ impl<T: Copy + Ord + Hash> Hub<T> {
     }
 
     /// Wakes everybody waiting on `slots` for a commit at `index`. Call after
-    /// publishing the state that changed them. A waiter whose index is
-    /// already `index` or later registered after the publish and has seen the
-    /// change: it stays registered, so a wakeup always means a change.
+    /// publishing the state that changed them. A registered unfired waiter
+    /// has an index at most the store's (`Shared::watch` fires any other at
+    /// once), so one whose index is already `index` or later registered
+    /// after the publish and has seen the change: it stays registered, and a
+    /// wakeup always means a change.
     pub(crate) fn fire(&self, slots: &BTreeSet<Slot<T>>, index: u64) {
         let mut fired = Vec::new();
         {
