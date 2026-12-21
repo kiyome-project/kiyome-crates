@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiyome_core::Clock;
-use kiyome_gossip::members::{Effects, Member, MemberEvent, Members, MembersConfig};
+use kiyome_gossip::members::{Effects, Member, MemberEvent, Members, MembersConfig, MembersError};
 use kiyome_gossip::queue::BroadcastQueue;
 use kiyome_gossip::wire::{Alive, Dead, MemberState, Msg, Suspect, Vsn, encode};
 use kiyome_testkit::{FakeClock, SeededRng};
@@ -26,13 +26,14 @@ const PORT: u16 = 9000;
 const SELF: &str = "self";
 
 /// The LAN column of gossip.md §9.1: suspicion multiplier 4, suspicion maximum multiplier 6,
-/// probe interval 1 s, dead node reclaim time 30 s.
+/// probe interval 1 s, dead node reclaim time 30 s; the 512-byte meta limit of §8.7.
 fn lan() -> MembersConfig {
     MembersConfig {
         suspicion_mult: 4,
         suspicion_max_mult: 6,
         probe_interval: S,
         dead_node_reclaim: Duration::from_secs(30),
+        max_meta: 512,
     }
 }
 
@@ -42,16 +43,20 @@ fn addr(last: u8) -> SocketAddr {
 
 /// The local node at incarnation 1 (gossip.md §10.1, §9.1).
 fn table(clock: &FakeClock) -> Members {
+    table_with(clock, VSN, 7)
+}
+
+fn table_with(clock: &FakeClock, vsn: Vsn, seed: u64) -> Members {
     let local = Member {
         name: SELF.into(),
         addr: addr(1),
         meta: b"own".to_vec(),
-        vsn: VSN,
+        vsn,
         incarnation: 1,
         state: MemberState::Alive,
         state_change: clock.monotonic(),
     };
-    let (members, fx) = Members::new(local, lan(), Arc::new(SeededRng::new(7)));
+    let (members, fx) = Members::new(local, lan(), Arc::new(SeededRng::new(seed)));
     assert!(
         fx.broadcast.is_some(),
         "the local node announces itself (§10.1)"
@@ -264,7 +269,7 @@ fn alive_about_self_with_other_meta_is_refuted() {
     let mut m = table(&clock);
     let now = clock.monotonic();
     // Below ours: ignored.
-    m.set_meta(b"own".to_vec(), now); // incarnation 2
+    m.set_meta(b"own".to_vec(), now).unwrap(); // incarnation 2
     assert_eq!(m.on_alive(&alive(SELF, 1, 1, b"x"), now, false), ignored());
     // Equal incarnation, identical Meta and Vsn: not refuted.
     assert_eq!(
@@ -300,7 +305,7 @@ fn meta_change_emits_update() {
     assert!(fx.events.is_empty() && fx.broadcast.is_some());
 
     // set_meta re-announces at the next incarnation (§10.8).
-    let fx = m.set_meta(b"tags".to_vec(), now);
+    let fx = m.set_meta(b"tags".to_vec(), now).unwrap();
     assert_eq!(m.local().incarnation, 2);
     assert_eq!(fx.events, vec![MemberEvent::Update(m.local().clone())]);
     assert_eq!(
@@ -542,6 +547,112 @@ fn new_members_take_random_positions() {
     assert_eq!(sorted, names);
 }
 
+// req: WIRE-002
+#[test]
+fn simultaneous_suspicions_expire_in_name_order() {
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    let names = ["d", "b", "e", "a", "c"];
+    for (i, n) in names.iter().enumerate() {
+        let last = u8::try_from(i + 2).unwrap();
+        m.on_alive(&alive(n, 1, last, b""), clock.monotonic(), false);
+    }
+    for n in names {
+        m.on_suspect(&suspect(n, 1, SELF), clock.monotonic());
+    }
+    clock.advance(Duration::from_secs(3600));
+    let fired: Vec<String> = m
+        .expire_suspicions(clock.monotonic())
+        .into_iter()
+        .map(|fx| fx.broadcast.unwrap().0)
+        .collect();
+    assert_eq!(fired, ["a", "b", "c", "d", "e"]);
+}
+
+// req: WIRE-002
+#[test]
+fn refute_of_u32_max_wraps_to_0() {
+    // ruling: M4b-Q12, M4b-Q33.
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    assert_eq!(m.refute(u32::MAX).incarnation, 0);
+    assert_eq!(m.local().incarnation, 0);
+}
+
+// req: WIRE-002
+#[test]
+fn local_protocol_below_2_forces_the_own_port() {
+    // gossip.md §8.1: with a local protocol current below 2 the port is always our own.
+    let clock = FakeClock::default();
+    let mut m = table_with(&clock, Vsn([1, 5, 1, 2, 5, 4]), 7);
+    let mut a = alive("a", 1, 2, b"");
+    a.port = 1234;
+    m.on_alive(&a, clock.monotonic(), false);
+    assert_eq!(m.get("a").unwrap().addr, addr(2));
+}
+
+// req: WIRE-002
+#[test]
+fn higher_incarnation_suspect_during_a_timer_only_confirms() {
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    for (n, last) in [("a", 2), ("b", 3), ("c", 4), ("d", 5)] {
+        m.on_alive(&alive(n, 1, last, b""), clock.monotonic(), false);
+    }
+    m.on_suspect(&suspect("a", 1, "b"), clock.monotonic());
+    // n = 5, k = 2 (§10.5): a new From counts and is re-broadcast; the stored inc stays.
+    let s = suspect("a", 7, "c");
+    let fx = m.on_suspect(&s, clock.monotonic());
+    assert_eq!(fx.broadcast, Some(("a".into(), encode(&Msg::Suspect(s)))));
+    assert_eq!(fx.start_suspicion, None);
+    assert_eq!(m.get("a").unwrap().incarnation, 1);
+}
+
+// req: WIRE-002
+#[test]
+fn set_meta_after_a_leave_does_nothing() {
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    m.leave(clock.monotonic());
+    let fx = m.set_meta(b"new".to_vec(), clock.monotonic()).unwrap();
+    assert_eq!(fx, ignored());
+    assert_eq!(m.local().meta, b"own");
+    assert_eq!(m.local().incarnation, 1);
+}
+
+// req: WIRE-002
+#[test]
+fn set_meta_over_the_limit_is_refused() {
+    // gossip.md §8.7: Meta at most 512 bytes.
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    assert!(m.set_meta(vec![0; 512], clock.monotonic()).is_ok());
+    assert_eq!(
+        m.set_meta(vec![0; 513], clock.monotonic()),
+        Err(MembersError::MetaTooLong { len: 513, max: 512 })
+    );
+    assert_eq!(m.local().meta.len(), 512);
+}
+
+// req: WIRE-002
+#[test]
+fn same_seed_gives_the_same_order() {
+    let clock = FakeClock::default();
+    let order = |seed| {
+        let mut m = table_with(&clock, VSN, seed);
+        for i in 0..16u8 {
+            m.on_alive(
+                &alive(&format!("n{i}"), 1, i + 2, b""),
+                clock.monotonic(),
+                false,
+            );
+        }
+        m.iter().map(|x| x.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(11), order(11));
+    assert_ne!(order(11), order(12));
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Alive(usize, u32, u8, u8, bool),
@@ -595,7 +706,7 @@ proptest! {
                 Op::Suspect(n, inc, f) => { m.on_suspect(&suspect(NAMES[n], inc, NAMES[f]), now); }
                 Op::Dead(n, inc, f) => { m.on_dead(&dead(NAMES[n], inc, NAMES[f]), now); }
                 Op::Leave => { m.leave(now); left = true; }
-                Op::SetMeta(b) => { m.set_meta(vec![b], now); }
+                Op::SetMeta(b) => { m.set_meta(vec![b], now).unwrap(); }
                 Op::Advance(ms) => clock.advance(Duration::from_millis(ms)),
                 Op::Reap => m.reap(now, Duration::from_secs(30)),
                 Op::Expire => { m.expire_suspicions(now); }
@@ -611,6 +722,13 @@ proptest! {
                     prop_assert!(new.incarnation >= old.incarnation || new.addr != old.addr);
                 }
             }
+            let suspect = m.iter().any(|x| x.state == MemberState::Suspect);
+            prop_assert_eq!(m.next_suspicion_deadline().is_some(), suspect);
+            let mut names: Vec<&str> = m.iter().map(|x| x.name.as_str()).collect();
+            let count = names.len();
+            names.sort_unstable();
+            names.dedup();
+            prop_assert_eq!(names.len(), count, "names are unique");
         }
     }
 }

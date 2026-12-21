@@ -7,7 +7,7 @@
 //! (§10.6); the core polls [`Members::next_suspicion_deadline`] and calls
 //! [`Members::expire_suspicions`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +76,22 @@ pub struct MembersConfig {
     pub probe_interval: Duration,
     /// Dead node reclaim time.
     pub dead_node_reclaim: Duration,
+    /// Largest local `Meta` in bytes ([`crate::Limits::meta`], gossip.md §8.7).
+    pub max_meta: usize,
+}
+
+/// A local change the table refuses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MembersError {
+    /// `Meta` is over the limit (gossip.md §8.7).
+    #[error("meta has {len} bytes, at most {max} are allowed")]
+    MetaTooLong {
+        /// Its length.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
 }
 
 /// The member table, the local member included (gossip.md §10.1).
@@ -87,7 +103,8 @@ pub struct Members {
     others: HashMap<String, Member>,
     /// Their names in random order.
     order: Vec<String>,
-    timers: HashMap<String, Suspicion>,
+    /// By name, so expiry runs in a deterministic order.
+    timers: BTreeMap<String, Suspicion>,
     cfg: MembersConfig,
     rng: Arc<dyn Rng>,
 }
@@ -102,7 +119,7 @@ impl Members {
             left: false,
             others: HashMap::new(),
             order: Vec::new(),
-            timers: HashMap::new(),
+            timers: BTreeMap::new(),
             cfg,
             rng,
         };
@@ -177,9 +194,8 @@ impl Members {
             return Effects::default(); // gossip.md §8.8: 4 or 16 bytes
         };
         let [_, _, local_cur, ..] = self.local.vsn.0;
-        // ruling: gossip.md §8.1 says port 0 (or a local protocol below 2) means "the
-        // receiver's own bind port"; the table knows only the local advertised port and uses
-        // it; no protocol fact involved beyond §8.1.
+        // ruling: M4b-Q27 — port 0, or a local protocol below 2, means the receiver's own bind
+        // port (gossip.md §8.1), which is the advertised port.
         let port = if m.port == 0 || local_cur < 2 {
             self.local.addr.port()
         } else {
@@ -215,9 +231,8 @@ impl Members {
                 }
                 if !bootstrap {
                     if m.incarnation == old.incarnation && m.meta == old.meta && m.vsn == old.vsn {
-                        // ruling: §10.6 only says this echo is not refuted; applying it would
-                        // re-queue our own unchanged alive, so it is a no-op; no protocol fact
-                        // involved.
+                        // ruling: M4b-Q29 — our own identical echo is a no-op (§10.6 only
+                        // says it is not refuted).
                         return fx;
                     }
                     return self.refute_effects(m.incarnation);
@@ -226,9 +241,8 @@ impl Members {
                 return fx;
             }
         } else {
-            // ruling: §10.1 adds a new member in the dead state and the alive handler flips
-            // it, so a new member is applied at any incarnation (0 included); no protocol fact
-            // involved.
+            // ruling: M4b-Q28 — a new member starts dead and the alive handler flips it
+            // (§10.1), so it is applied at any incarnation, 0 included.
             let member = Member {
                 name: m.node.clone(),
                 addr,
@@ -258,8 +272,7 @@ impl Members {
             member.state = MemberState::Alive;
             member.state_change = now;
         }
-        // ruling: §10.6 lists join and update; a message that is both (a rejoin with new
-        // Meta) emits only the join, which carries the new Meta; no protocol fact involved.
+        // ruling: M4b-Q30 — a rejoin with new Meta emits only the join, which carries it.
         if matches!(old_state, MemberState::Dead | MemberState::Left) {
             fx.events.push(MemberEvent::Join(member.clone()));
         } else if meta_changed {
@@ -338,8 +351,8 @@ impl Members {
         if m.node == self.local.name && !self.left {
             return self.refute_effects(m.incarnation); // the local node has no timer
         }
-        // ruling: §10.6 does not say whether a left local node also stores the state; it does
-        // (left), so the table shows it as left; no protocol fact involved.
+        // ruling: M4b-Q31 — the left local node's own dead is stored too (as left), so later
+        // echoes are ignored.
         fx.broadcast = Some((m.node.clone(), encode(&Msg::Dead(m.clone()))));
         if let Some(member) = self.get_mut(&m.node) {
             member.incarnation = m.incarnation;
@@ -355,9 +368,10 @@ impl Members {
     }
 
     /// Takes the incarnation that refutes `against` (gossip.md §10.7): `i` = ours plus 1, or
-    /// `against + 1` when `against >= i`. Wraps as Go's `uint32` (ruling
-    /// M4b-Q12). Returns the local `alive` to broadcast; the caller adds awareness +1.
+    /// `against + 1` when `against >= i`. Returns the local `alive` to broadcast; the caller
+    /// adds awareness +1. Against `u32::MAX` the result wraps to 0, which peers ignore.
     pub fn refute(&mut self, against: u32) -> Alive {
+        // ruling: M4b-Q12 — wraps as Go's uint32; ruling: M4b-Q33 — the wrap is an accepted risk.
         let mut inc = self.local.incarnation.wrapping_add(1);
         if against >= inc {
             inc = against.wrapping_add(1);
@@ -410,15 +424,30 @@ impl Members {
     }
 
     /// Re-announces the local node with new `meta` at the next incarnation (gossip.md
-    /// §10.8). Nothing once the node has left.
-    pub fn set_meta(&mut self, meta: Vec<u8>, now: Duration) -> Effects {
+    /// §10.8). Nothing once the node has left. At incarnation `u32::MAX` the next one wraps to
+    /// 0, below ours, so the update is lost (M4b-Q33).
+    ///
+    /// # Errors
+    /// [`MembersError::MetaTooLong`] when `meta` is over [`MembersConfig::max_meta`] (§8.7).
+    pub fn set_meta(&mut self, meta: Vec<u8>, now: Duration) -> Result<Effects, MembersError> {
+        if meta.len() > self.cfg.max_meta {
+            return Err(MembersError::MetaTooLong {
+                len: meta.len(),
+                max: self.cfg.max_meta,
+            });
+        }
+        // ruling: M4b-Q32 — after a leave, on_alive drops an alive about self, so this is a
+        // no-op.
         let mut alive = self.local_alive();
-        alive.incarnation = alive.incarnation.wrapping_add(1); // ruling M4b-Q12
+        // ruling: M4b-Q12 — wraps; ruling: M4b-Q33 — at u32::MAX the update is lost.
+        alive.incarnation = alive.incarnation.wrapping_add(1);
         alive.meta = meta;
-        self.on_alive(&alive, now, true)
+        Ok(self.on_alive(&alive, now, true))
     }
 
-    /// The earliest running suspicion deadline.
+    /// The earliest running suspicion deadline. A confirmation (`on_suspect`) can shorten it
+    /// and any handler can start or cancel a timer, so the core re-polls after every handler
+    /// call.
     #[must_use]
     pub fn next_suspicion_deadline(&self) -> Option<Duration> {
         self.timers
@@ -428,7 +457,8 @@ impl Members {
     }
 
     /// Fires every suspicion timer due at `now`: a member still suspect from the same state
-    /// change gets a `dead` from the local node (gossip.md §10.5).
+    /// change gets a `dead` from the local node (gossip.md §10.5). Due timers fire in name
+    /// order.
     pub fn expire_suspicions(&mut self, now: Duration) -> Vec<Effects> {
         let due: Vec<(String, Duration)> = self
             .timers
