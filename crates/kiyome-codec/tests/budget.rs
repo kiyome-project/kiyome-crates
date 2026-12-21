@@ -1,0 +1,199 @@
+//! The decode budget (`Options::max_elements`): a bound on what one decode
+//! call may build, for input from untrusted peers and snapshots.
+//!
+//! One unit is counted per map, array or enum map entered and per map entry
+//! or array element read.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test-only
+
+use kiyome_codec::{Error, Options, Value, from_slice_partial_with, from_slice_with, to_vec};
+use proptest::prelude::*;
+use serde::Deserialize;
+
+fn budget(n: u64) -> Options {
+    let mut opts = Options::default();
+    opts.max_elements = Some(n);
+    opts
+}
+
+/// Many fields a `{}` on the wire fills from their defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+#[allow(dead_code, reason = "decoded only to measure what decoding builds")]
+struct Wide {
+    a: Vec<u64>,
+    b: String,
+    c: Option<Box<Wide>>,
+    d: [u64; 16],
+}
+
+/// `n` empty maps in an array: 1 + 2n units, about 1 byte per `{}`.
+fn empty_maps(n: u16) -> Vec<u8> {
+    let mut bytes = vec![0xdc];
+    bytes.extend(n.to_be_bytes());
+    bytes.resize(bytes.len() + usize::from(n), 0x80);
+    bytes
+}
+
+#[test]
+fn empty_maps_expanding_into_default_structs_hit_the_budget() {
+    let bytes = empty_maps(1000);
+    assert_eq!(
+        from_slice_with::<Vec<Wide>>(&bytes, budget(100)).unwrap_err(),
+        Error::Budget { limit: 100 }
+    );
+    let unlimited = from_slice_with::<Vec<Wide>>(&bytes, Options::default()).unwrap();
+    assert_eq!(unlimited.len(), 1000);
+    // The array plus 1000 elements plus 1000 maps entered.
+    assert_eq!(
+        from_slice_with::<Vec<Wide>>(&bytes, budget(2001))
+            .unwrap()
+            .len(),
+        1000
+    );
+    assert!(matches!(
+        from_slice_with::<Vec<Wide>>(&bytes, budget(2000)),
+        Err(Error::Budget { limit: 2000 })
+    ));
+}
+
+#[test]
+fn nested_collections_count() {
+    // [[1, 2], {"k": [3]}]: outer 1 + 2 elements; [1, 2] 1 + 2; the map
+    // 1 + 1 entry; [3] 1 + 1. Total 10.
+    let v = Value::Array(vec![
+        Value::Array(vec![Value::Uint(1), Value::Uint(2)]),
+        Value::Map(vec![(Value::str("k"), Value::Array(vec![Value::Uint(3)]))]),
+    ]);
+    let bytes = to_vec(&v).unwrap();
+    assert_eq!(from_slice_with::<Value>(&bytes, budget(10)).unwrap(), v);
+    assert_eq!(
+        from_slice_with::<Value>(&bytes, budget(9)).unwrap_err(),
+        Error::Budget { limit: 9 }
+    );
+}
+
+#[test]
+fn ignored_fields_and_enum_maps_count() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    enum E {
+        V(u64),
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct S {
+        e: E,
+    }
+    // {"e": {"V": 1}, "x": [1, 2, 3]}: map 1 + 2 entries; enum map 1;
+    // ignored array 1 + 3. Total 8.
+    let v = Value::Map(vec![
+        (
+            Value::str("e"),
+            Value::Map(vec![(Value::str("V"), Value::Uint(1))]),
+        ),
+        (
+            Value::str("x"),
+            Value::Array(vec![Value::Uint(1), Value::Uint(2), Value::Uint(3)]),
+        ),
+    ]);
+    let bytes = to_vec(&v).unwrap();
+    assert_eq!(
+        from_slice_with::<S>(&bytes, budget(8)).unwrap(),
+        S { e: E::V(1) }
+    );
+    assert_eq!(
+        from_slice_with::<S>(&bytes, budget(7)).unwrap_err(),
+        Error::Budget { limit: 7 }
+    );
+}
+
+#[test]
+fn scalars_cost_nothing() {
+    let bytes = to_vec(&"a string").unwrap();
+    assert_eq!(
+        from_slice_with::<String>(&bytes, budget(0)).unwrap(),
+        "a string"
+    );
+    let bytes = to_vec(&[1u8]).unwrap();
+    assert_eq!(
+        from_slice_with::<Vec<u8>>(&bytes, budget(0)).unwrap_err(),
+        Error::Budget { limit: 0 }
+    );
+}
+
+#[test]
+fn the_budget_is_per_call() {
+    let one = to_vec(&[1u64, 2, 3]).unwrap(); // 4 units
+    let opts = budget(4);
+    for _ in 0..3 {
+        assert_eq!(from_slice_with::<Vec<u64>>(&one, opts).unwrap(), [1, 2, 3]);
+    }
+    // Two values back to back: each partial decode has the whole budget.
+    let two = [one.clone(), one].concat();
+    let (first, used) = from_slice_partial_with::<Vec<u64>>(&two, opts).unwrap();
+    let (second, rest) = from_slice_partial_with::<Vec<u64>>(&two[used..], opts).unwrap();
+    assert_eq!((first.len(), second.len(), used + rest), (3, 3, two.len()));
+}
+
+#[test]
+fn the_with_functions_keep_the_plain_rules() {
+    let bytes = to_vec(&1u64).unwrap();
+    assert_eq!(
+        from_slice_with::<u64>(&[bytes.clone(), vec![0]].concat(), Options::default()).unwrap_err(),
+        Error::TrailingBytes(1)
+    );
+    assert_eq!(
+        from_slice_with::<Vec<u64>>(&[0x92, 0x01], budget(10)).unwrap_err(),
+        Error::Truncated
+    );
+}
+
+/// The units a decode of `v` into [`Value`] counts.
+fn units(v: &Value) -> u64 {
+    match v {
+        Value::Array(items) => 1 + items.iter().map(|i| 1 + units(i)).sum::<u64>(),
+        Value::Map(entries) => {
+            1 + entries
+                .iter()
+                .map(|(k, v)| 1 + units(k) + units(v))
+                .sum::<u64>()
+        }
+        _ => 0,
+    }
+}
+
+fn value_strategy() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Nil),
+        any::<u64>().prop_map(Value::Uint),
+        "[a-z]{0,4}".prop_map(|s| Value::str(&s)),
+    ];
+    leaf.prop_recursive(4, 64, 8, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..8).prop_map(Value::Array),
+            proptest::collection::vec((inner.clone(), inner), 0..8).prop_map(Value::Map),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn decoding_never_succeeds_over_the_budget(v in value_strategy(), limit in 0u64..80) {
+        let bytes = to_vec(&v).unwrap();
+        let counted = units(&v);
+        // Every well-formed input costs at most 2 units per byte.
+        prop_assert!(counted <= 2 * bytes.len() as u64);
+        match from_slice_with::<Value>(&bytes, budget(limit)) {
+            Ok(decoded) => {
+                prop_assert!(counted <= limit, "{counted} units decoded under {limit}");
+                prop_assert_eq!(decoded, v);
+            }
+            Err(e) => {
+                prop_assert!(counted > limit, "{e} at {counted} units under {limit}");
+                prop_assert_eq!(e, Error::Budget { limit });
+            }
+        }
+        // Ignoring the value counts the same.
+        let ignored = from_slice_with::<serde::de::IgnoredAny>(&bytes, budget(limit));
+        prop_assert_eq!(ignored.is_ok(), counted <= limit);
+    }
+}

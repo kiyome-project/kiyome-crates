@@ -14,7 +14,8 @@
 //!   decode them into an order-preserving map to re-encode identically).
 //!
 //! [`Options`] switches the encoder to Consul's rule: non-negative signed
-//! integers take the unsigned forms (`to_vec_with`).
+//! integers take the unsigned forms (`to_vec_with`), and sets a decode
+//! budget for untrusted input ([`Options::max_elements`], `from_slice_with`).
 //!
 //! [`Value`] is a generic value that keeps all of this, for framing layers,
 //! unknown snapshot records and tooling.
@@ -68,7 +69,16 @@ pub fn to_vec_with<T: ?Sized + Serialize>(value: &T, opts: Options) -> Result<Ve
 /// # Errors
 /// Fails on malformed or truncated input, a type mismatch, or trailing bytes.
 pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
-    let (value, used) = from_slice_partial(input)?;
+    from_slice_with(input, Options::default())
+}
+
+/// [`from_slice`] with the decode budget of `opts`
+/// ([`Options::max_elements`]).
+///
+/// # Errors
+/// As [`from_slice`], and [`Error::Budget`] over the budget.
+pub fn from_slice_with<'de, T: Deserialize<'de>>(input: &'de [u8], opts: Options) -> Result<T> {
+    let (value, used) = from_slice_partial_with(input, opts)?;
     match input.len() - used {
         0 => Ok(value),
         n => Err(Error::TrailingBytes(n)),
@@ -81,7 +91,19 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 /// # Errors
 /// Fails on malformed or truncated input or a type mismatch.
 pub fn from_slice_partial<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<(T, usize)> {
-    let mut d = Deserializer::from_slice(input);
+    from_slice_partial_with(input, Options::default())
+}
+
+/// [`from_slice_partial`] with the decode budget of `opts`
+/// ([`Options::max_elements`]). The budget is per call.
+///
+/// # Errors
+/// As [`from_slice_partial`], and [`Error::Budget`] over the budget.
+pub fn from_slice_partial_with<'de, T: Deserialize<'de>>(
+    input: &'de [u8],
+    opts: Options,
+) -> Result<(T, usize)> {
+    let mut d = Deserializer::with_options(input, opts);
     let value = T::deserialize(&mut d)?;
     Ok((value, d.position()))
 }

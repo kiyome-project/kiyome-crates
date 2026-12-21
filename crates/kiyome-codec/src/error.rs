@@ -4,6 +4,7 @@ use std::fmt::Display;
 
 /// An encoding or decoding failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The input ended inside a value. For streaming readers this means
     /// "read more bytes", not corruption.
@@ -24,6 +25,13 @@ pub enum Error {
     /// A value outside msgpack's integer range, or a length above `u32::MAX`.
     #[error("{0} does not fit in msgpack")]
     OutOfRange(&'static str),
+    /// The decode counted more units than
+    /// [`Options::max_elements`](crate::Options::max_elements) allows.
+    #[error("input exceeds the decode budget of {limit} elements")]
+    Budget {
+        /// The budget.
+        limit: u64,
+    },
     /// Any other error, including those raised by serde implementations.
     #[error("{0}")]
     Message(String),
