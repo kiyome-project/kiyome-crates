@@ -20,6 +20,7 @@ use kiyome_gossip::frame::{Drop, Framing, Label, StreamError};
 use kiyome_gossip::keyring::{Keyring, SecretKey};
 use kiyome_gossip::memberlist::{
     Core, PushPull, StreamRequest, Transmit, decode_push_pull_reply, decode_stream_request,
+    encode_push_pull,
 };
 use kiyome_gossip::members::MemberState;
 use kiyome_gossip::wire::{
@@ -762,6 +763,67 @@ async fn read_all(f: &Framing, bytes: &[u8]) {
     }
 }
 
+/// The captured push/pull replies, unframed.
+static PUSH_PULLS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    [
+        "pushpull-response.plain.hex",
+        "pushpull-join-response.plain.hex",
+    ]
+    .map(fixture)
+    .to_vec()
+});
+
+/// Push/pulls whose entries name the local "probe" or a captured member, in any `State`, with
+/// valid or random `Addr` and `Vsn`.
+fn push_pulls() -> impl Strategy<Value = Vec<Vec<u8>>> {
+    let entry = (
+        prop::sample::select(vec!["probe", "client1", "server1", "x"]),
+        prop_oneof![
+            Just(ip([10, 89, 246, 10])),
+            prop::collection::vec(any::<u8>(), 0..17)
+        ],
+        // Below `u32::MAX`, whose refute wraps to 0 (accepted risk, ruling M4b-Q33).
+        0..u32::MAX,
+        -1..5i64,
+        prop_oneof![Just(VSN), any::<[u8; 6]>().prop_map(Vsn)],
+        any::<u16>(),
+    )
+        .prop_map(
+            |(name, addr, incarnation, state, vsn, port)| PushNodeState {
+                addr,
+                incarnation,
+                meta: Vec::new(),
+                name: name.into(),
+                port,
+                state,
+                vsn,
+            },
+        );
+    (any::<bool>(), prop::collection::vec(entry, 0..8)).prop_map(|(join, nodes)| {
+        vec![encode_push_pull(&PushPull {
+            join,
+            nodes,
+            user_state: b"serf".to_vec(),
+        })]
+    })
+}
+
+/// Decodes `bytes` as a stream request and merges a push/pull into a fresh "probe": the local
+/// member stays alive at no lower incarnation, and at most one member per entry is added.
+fn merge_any(bytes: &[u8]) -> Result<(), TestCaseError> {
+    let Ok(StreamRequest::PushPull(pp)) = decode_stream_request(bytes, &Limits::default()) else {
+        return Ok(());
+    };
+    let mut c = probe_core("probe", plain());
+    let before = c.local().incarnation;
+    let (join, n) = (pp.join, pp.nodes.len());
+    let _ = c.merge_push_pull(&Recorder::default(), pp, join, S);
+    prop_assert_eq!(c.local().state, MemberState::Alive);
+    prop_assert!(c.local().incarnation >= before);
+    prop_assert!(c.members().count() <= 1 + n);
+    Ok(())
+}
+
 // req: ARC-6
 #[test]
 fn a_long_node_sends_nothing_over_the_budget() {
@@ -788,6 +850,16 @@ proptest! {
                 // Sealed for this framing, so the inner layers are reached too.
                 feed(f, &f.seal_packet(bytes).unwrap());
             }
+        }
+    }
+
+    // req: ARC-6
+    #[test]
+    fn arbitrary_push_pulls_merge_without_panic(
+        inputs in prop_oneof![inputs(&PUSH_PULLS), push_pulls()]
+    ) {
+        for bytes in &inputs {
+            merge_any(bytes)?;
         }
     }
 

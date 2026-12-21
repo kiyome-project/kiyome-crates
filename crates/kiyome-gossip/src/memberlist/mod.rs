@@ -12,8 +12,8 @@ use std::time::Duration;
 pub use self::core::{Core, Transmit};
 pub use self::pushpull::{
     AddrError, Merge, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest,
-    decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull,
-    parse_join_addr, stream_reply_for_error,
+    decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull, merge_peers,
+    parse_join_addr, stream_reply_for_error, verify_push_pull,
 };
 pub use self::shell::{JoinError, KeyringHandle, LeaveError, Memberlist, MetaError, StartError};
 pub use crate::config::{ConfigError, MemberlistConfig, Timings};
@@ -21,7 +21,8 @@ use crate::members::{Member, MemberEvent};
 pub use crate::transport::{TokioTransport, Transport};
 
 /// What the layer above memberlist (Serf, M4b-2) plugs in. Synchronous, called under the
-/// core's lock; every method has a do-nothing default.
+/// core's lock, except [`Delegate::local_state`] and [`Delegate::notify_merge`], which the
+/// shell calls without it (ruling M4b-Q84); every method has a do-nothing default.
 pub trait Delegate: Send + Sync {
     /// A `user` message arrived (gossip.md §8.1 type 8): the bytes after the type byte.
     fn notify_msg(&self, msg: &[u8]) {
@@ -35,7 +36,7 @@ pub trait Delegate: Send + Sync {
         Vec::new()
     }
 
-    /// State for a push/pull (gossip.md §10.10).
+    /// State for a push/pull (gossip.md §10.10). The shell calls it without the core lock.
     fn local_state(&self, join: bool) -> Vec<u8> {
         let _ = join;
         Vec::new()
@@ -59,7 +60,8 @@ pub trait Delegate: Send + Sync {
         let _ = (node, rtt, payload);
     }
 
-    /// May reject the members of a join (gossip.md §10.10 merge step 2).
+    /// May reject the members of a join (gossip.md §10.10 merge step 2). The shell calls it
+    /// without the core lock.
     ///
     /// # Errors
     /// The reason, which fails the exchange.

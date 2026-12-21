@@ -20,9 +20,9 @@ use kiyome_gossip::keyring::{Keyring, SecretKey};
 use kiyome_gossip::memberlist::{
     Core, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest, decode_push_pull,
     decode_push_pull_reply, decode_stream_request, encode_push_pull, parse_join_addr,
-    stream_reply_for_error,
+    stream_reply_for_error, verify_push_pull,
 };
-use kiyome_gossip::members::MemberState;
+use kiyome_gossip::members::{Member, MemberState};
 use kiyome_gossip::wire::{self, Ack, Msg, Ping, PushNodeState, UserMsgHeader, Vsn, encode};
 use kiyome_testkit::SeededRng;
 use support::{PORT, Recorder, S, VSN, addr, config, ip_bytes, plain};
@@ -72,6 +72,17 @@ fn node(name: &str, a: SocketAddr, state: MemberState, incarnation: u32) -> Push
         state: state as i64,
         vsn: VSN,
     }
+}
+
+/// `n` alive entries `m0`, `m1`, ... at distinct addresses.
+fn many(n: u32) -> Vec<PushNodeState> {
+    (0..n)
+        .map(|i| {
+            let [_, a, b, c] = i.to_be_bytes();
+            let a = SocketAddr::from(([10, a, b, c], PORT));
+            node(&format!("m{i}"), a, MemberState::Alive, 1)
+        })
+        .collect()
 }
 
 fn push_pull(join: bool, nodes: Vec<PushNodeState>) -> PushPull {
@@ -176,9 +187,14 @@ fn push_pull_header_over_limits_is_refused_before_reading_nodes() {
             Err(PushPullError::TooLarge)
         );
     }
-    // At the limits the header passes and the missing nodes are what fails.
+    // At the limits the header passes and the missing nodes are what fails: they cannot fit
+    // the message's decode budget, nor, with the budget passed, be read.
     assert_eq!(
         decode_push_pull(&header(1_048_576, 20 << 20), &limits),
+        Err(PushPullError::Budget)
+    );
+    assert_eq!(
+        decode_push_pull(&[header(2, 0), vec![0x80]].concat(), &limits),
         Err(PushPullError::Malformed)
     );
     // Negative Go ints, a short user state and a wrong type are malformed.
@@ -238,6 +254,62 @@ fn protocol_out_of_range_fails_naming_the_member() {
         }
     );
     assert!(err.to_string().contains("delegate"));
+}
+
+/// The local members as the shell copies them: page by page from cursor 0 (ruling M4b-Q84).
+fn pages(c: &Core) -> Vec<Member> {
+    let (mut all, mut cursor) = (Vec::new(), Some(0));
+    while let Some(at) = cursor {
+        let (page, next) = c.member_page(at);
+        assert!(page.len() <= 4096);
+        all.extend(page);
+        cursor = next;
+    }
+    all
+}
+
+// req: ARC-6
+#[test]
+fn paged_verification_names_the_member() {
+    // ruling: M4b-Q84 — the shell verifies outside the core lock, against members copied in
+    // pages of at most 4096. The out-of-range case of
+    // `protocol_out_of_range_fails_naming_the_member` gives the same error.
+    let mut c = core();
+    merge(&mut c, &Recorder::default(), push_pull(false, many(5_000))).unwrap();
+    let (first, next) = c.member_page(0);
+    assert_eq!((first.len(), next), (4096, Some(4096)));
+    assert_eq!(first[0].name, "n0", "the local member leads");
+    assert_eq!(c.member_page(4096).1, None);
+    let local = pages(&c);
+    assert_eq!(local, c.members().cloned().collect::<Vec<_>>());
+    let mut remote = node("r1", addr(2), MemberState::Alive, 1);
+    remote.vsn = Vsn([1, 1, 1, 2, 5, 4]);
+    assert_eq!(
+        verify_push_pull(&local, &[remote]),
+        Err(MergeError::Protocol {
+            member: "n0".into(),
+            kind: ProtocolKind::Memberlist,
+            version: 2,
+            min: 1,
+            max: 1,
+        })
+    );
+}
+
+// req: ARC-6
+#[test]
+fn push_pull_node_entries_share_one_decode_budget() {
+    // Task 16: the header and every node entry draw on one budget of the message length.
+    // An empty map `80` costs 2 units for its 1 byte: one as a node entry, one for the map.
+    let bytes = [header(10_000, 0), vec![0x80; 10_000]].concat();
+    assert_eq!(
+        decode_push_pull(&bytes, &Limits::default()),
+        Err(PushPullError::Budget)
+    );
+    // A captured reply fits it.
+    let bytes = fixture("pushpull-response.plain.hex");
+    let pp = decode_push_pull(&bytes, &Limits::default()).unwrap();
+    assert_eq!(pp.nodes.len(), 3);
 }
 
 // req: WIRE-002
@@ -602,16 +674,13 @@ fn large_push_pull_merges_in_linear_time() {
     // the merge must not cost a queue scan per entry: a quadratic merge of this size takes
     // minutes, a linear one seconds. No wall-clock bound is asserted, so coverage runs cannot
     // flake; a quadratic merge shows as a test that runs for minutes.
-    const N: u32 = 100_000;
-    let nodes = (0..N)
-        .map(|i| {
-            let [_, a, b, c] = i.to_be_bytes();
-            let a = SocketAddr::from(([10, a, b, c], PORT));
-            node(&format!("m{i}"), a, MemberState::Alive, 1)
-        })
-        .collect();
     let mut c = core();
-    merge(&mut c, &Recorder::default(), push_pull(false, nodes)).unwrap();
+    merge(
+        &mut c,
+        &Recorder::default(),
+        push_pull(false, many(100_000)),
+    )
+    .unwrap();
     assert_eq!(c.members().count(), 100_001);
 }
 
@@ -620,20 +689,9 @@ fn large_push_pull_merges_in_linear_time() {
 fn merge_applies_entries_in_batches() {
     // ruling: M4b-Q52 — verified atomically, then applied at most 4096 entries per step, so
     // the shell can release the core lock between steps.
-    let nodes: Vec<_> = (0..10_000u32)
-        .map(|i| {
-            let [_, a, b, c] = i.to_be_bytes();
-            node(
-                &format!("m{i}"),
-                SocketAddr::from(([10, a, b, c], PORT)),
-                MemberState::Alive,
-                1,
-            )
-        })
-        .collect();
     let mut c = core();
     let d = Recorder::default();
-    let mut m = c.begin_merge(&d, push_pull(false, nodes), false).unwrap();
+    let mut m = c.begin_merge(push_pull(false, many(10_000)), false);
     assert!(!c.merge_step(&d, &mut m, S));
     assert_eq!(c.members().count(), 1 + 4096);
     assert!(d.merges.lock().unwrap().is_empty(), "user state comes last");

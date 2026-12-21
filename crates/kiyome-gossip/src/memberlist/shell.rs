@@ -16,9 +16,11 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use super::core::ip_bytes;
+use super::pushpull::node_state;
 use super::{
-    Core, Delegate, PushPull, StreamRequest, Transmit, decode_push_pull_reply,
-    decode_stream_request, encode_push_pull, parse_join_addr, stream_reply_for_error,
+    Core, Delegate, MergeError, PushPull, StreamRequest, Transmit, decode_push_pull_reply,
+    decode_stream_request, encode_push_pull, merge_peers, parse_join_addr, stream_reply_for_error,
+    verify_push_pull,
 };
 use crate::config::{ConfigError, MemberlistConfig, Timings};
 use crate::frame::Framing;
@@ -371,7 +373,7 @@ impl<T: Transport> Memberlist<T> {
     /// Every member: the local one, then the others.
     #[must_use]
     pub fn members(&self) -> Vec<Member> {
-        self.s.core(|c, _, _| c.members().cloned().collect())
+        self.s.pages()
     }
 
     /// The local member.
@@ -408,6 +410,28 @@ impl<T: Transport> Shared<T> {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
         let now = self.clock.monotonic();
         f(&mut core, self.delegate.as_ref(), now)
+    }
+
+    /// Every member, copied page by page with the lock released between pages (ruling
+    /// M4b-Q84).
+    fn pages(&self) -> Vec<Member> {
+        let (mut all, mut cursor) = (Vec::new(), Some(0));
+        while let Some(at) = cursor {
+            let (page, next) = self.core(|c, _, _| c.member_page(at));
+            all.extend(page);
+            cursor = next;
+        }
+        all
+    }
+
+    /// This node's side of a push/pull: the members from [`Shared::pages`], then the
+    /// delegate's state, without the lock (gossip.md §10.10, ruling M4b-Q84).
+    fn local_push_pull(&self, join: bool) -> PushPull {
+        PushPull {
+            join,
+            nodes: self.pages().iter().map(node_state).collect(),
+            user_state: self.delegate.local_state(join),
+        }
     }
 
     /// As [`Shared::core`], then wakes the timer loop for the transmits and deadline.
@@ -616,12 +640,17 @@ impl<T: Transport> Shared<T> {
             }
             _ => None,
         };
-        // ruling: M4b-Q73 — what a stream `user` message made the delegate queue goes out now.
-        let reply = self.update(|c, d, _| {
-            let reply = c.stream_reply(d, &req);
-            c.flush_sends(d);
-            reply
-        });
+        let reply = match &req {
+            // ruling: M4b-Q84 — built and encoded without the lock.
+            StreamRequest::PushPull(pp) => Some(encode_push_pull(&self.local_push_pull(pp.join))),
+            // ruling: M4b-Q73 — what a stream `user` message made the delegate queue goes out
+            // now.
+            _ => self.update(|c, d, _| {
+                let reply = c.stream_reply(d, &req);
+                c.flush_sends(d);
+                reply
+            }),
+        };
         if let Some(reply) = reply {
             self.write(r, &reply).await;
         }
@@ -667,7 +696,7 @@ impl<T: Transport> Shared<T> {
     async fn exchange(&self, to: SocketAddr, join: bool) -> Result<PushPull, String> {
         let s = self.t.connect(to).await.map_err(|e| e.to_string())?;
         let mut s = BufReader::new(s);
-        let pp = self.core(|c, d, _| c.local_push_pull(d, join));
+        let pp = self.local_push_pull(join);
         let req = self
             .framing
             .seal_stream(&encode_push_pull(&pp))
@@ -682,10 +711,21 @@ impl<T: Transport> Shared<T> {
         decode_push_pull_reply(&msg, &self.framing.limits).map_err(|e| e.to_string())
     }
 
-    /// Verifies all or nothing, then applies the entries in batches with the lock released
-    /// between them (ruling M4b-Q52).
-    async fn merge(&self, remote: PushPull, join: bool) -> Result<(), super::MergeError> {
-        let mut m = self.update(|c, d, _| c.begin_merge(d, remote, join))?;
+    /// Verifies all or nothing without the lock, against the members copied page by page,
+    /// then applies the entries in batches with the lock released between them (gossip.md
+    /// §10.10; rulings M4b-Q52, M4b-Q84).
+    async fn merge(&self, remote: PushPull, join: bool) -> Result<(), MergeError> {
+        let local = self.pages();
+        verify_push_pull(&local, &remote.nodes)?;
+        // ruling: M4b-Q52 — the peer list is built only for the delegate's join check.
+        if join && let Some(me) = local.first() {
+            let peers = merge_peers(me, &remote.nodes, self.clock.monotonic());
+            self.delegate
+                .notify_merge(&peers)
+                .map_err(MergeError::Rejected)?;
+        }
+        drop(local);
+        let mut m = self.core(|c, _, _| c.begin_merge(remote, join));
         while !self.update(|c, d, now| c.merge_step(d, &mut m, now)) {
             tokio::task::yield_now().await;
         }

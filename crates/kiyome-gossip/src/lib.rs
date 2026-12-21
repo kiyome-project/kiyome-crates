@@ -49,6 +49,11 @@
 //!   data, so an on-path attacker can turn version 1 into 0. The receiver then strips PKCS#7
 //!   padding the sender never added: the message is dropped, or, when its last bytes look
 //!   like padding, opened up to 16 bytes short. The layout is the reference's (§8.5).
+//! - **Paged verification** (ruling M4b-Q84). Under the core lock the shell only copies the
+//!   member table in pages of 4096; protocol verification, the `notify_merge` peer list,
+//!   `local_state` and the reply encoding run without it. Pages taken between other updates
+//!   may miss or repeat a member, so a merge the reference refuses may pass here; the next
+//!   push/pull re-verifies. Each running merge and reply holds its own copy of the table.
 //! - **Blocked merges** (§10.10). Protocol verification covers every known member, so a member
 //!   announced with a current protocol outside the others' range makes every later push/pull
 //!   and join fail until it is dropped. Gossip encryption with `verify_incoming` is the defence.
