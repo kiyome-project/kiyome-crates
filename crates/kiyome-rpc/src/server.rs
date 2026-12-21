@@ -37,13 +37,19 @@ const MAX_STREAMS: usize = 65_536;
 /// Memory per session: each stream's reader buffers up to one value plus one 8 KiB read, and
 /// until its next read it still holds the values it returned from that buffer, whose copies the
 /// router has (up to `2 × (max_value + 8 KiB)` in all). yamux buffers up to a 256 KiB window per
-/// stream. Without a budget that is about `max_streams × (2 × (max_value + 8 KiB) + 256 KiB)`. `max_session_bytes` caps
-/// the readers' part for the whole session, so a session buffers at most about
-/// `max_session_bytes + max_streams × (256 KiB + 8 KiB)`, plus the replies being written.
+/// stream. A call's `ServiceMethod` is held outside the budget: decoded while the body arrives,
+/// the router's copy and the reply header, up to `3 × max_header` per stream.
+/// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
+/// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
+/// being written.
 #[derive(Clone)]
 pub struct SessionConfig {
     /// The largest msgpack value (header or body) a stream may send. Default 4 MiB.
     pub max_value: usize,
+    /// The largest request header. A header is read under `max_value`, then a larger one closes
+    /// its stream with [`ReadError::TooLarge`]: its `ServiceMethod` would be held while the body
+    /// arrives, given to the router and echoed in the reply, outside the budget. Default 64 KiB.
+    pub max_header: usize,
     /// The most streams open at once, 1 to 65536; anything else is refused with
     /// [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
     /// 0.14.1 answers the extra stream with a go-away, and [`serve_session`] then returns
@@ -66,6 +72,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             max_value: 4 << 20,
+            max_header: 64 << 10,
             max_streams: 256,
             max_session_bytes: 64 << 20,
             header_options: kiyome_codec::Options::default(),
@@ -78,6 +85,7 @@ impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
             .field("max_value", &self.max_value)
+            .field("max_header", &self.max_header)
             .field("max_streams", &self.max_streams)
             .field("max_session_bytes", &self.max_session_bytes)
             .field("header_options", &self.header_options)
@@ -243,7 +251,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: Router,
 {
-    let (max_value, options) = (cfg.max_value, cfg.header_options);
+    let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
     async move {
         let mut values = ValueReader::new(io, max_value).with_budget(budget);
         // ruling: docs/protocol/rpc.md documents no error behaviour for an oversized or
@@ -252,15 +260,21 @@ where
         // decodes, so a read or header failure closes the stream without a reply, and an
         // unknown method is the router's Err, answered in the rpc.md §3.1 form.
         let closed = loop {
-            let head = match values.next().await {
-                Ok(Some(head)) => head,
+            let raw = match values.next().await {
+                Ok(Some(raw)) if raw.len() > max_header => {
+                    let limit = max_header;
+                    break Some(StreamClosed::Read(ReadError::TooLarge { limit }));
+                }
+                Ok(Some(raw)) => raw,
                 Ok(None) => break None,
                 Err(e) => break Some(StreamClosed::Read(e)),
             };
-            let head = match kiyome_codec::from_slice::<RequestHeader>(&head) {
+            let head = match kiyome_codec::from_slice::<RequestHeader>(&raw) {
                 Ok(head) => head,
                 Err(e) => break Some(StreamClosed::Header(e)),
             };
+            // Not held while the body arrives: the reader stops counting it at its next read.
+            drop(raw);
             let body = match values.next().await {
                 Ok(Some(body)) => body,
                 Ok(None) => break Some(StreamClosed::Read(ReadError::Truncated)),
