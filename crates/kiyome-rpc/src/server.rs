@@ -34,9 +34,10 @@ const MAX_STREAMS: usize = 65_536;
 
 /// Limits, codec options and the stream report from the product (M4-Q2, M4-Q4, M4-Q5).
 ///
-/// Memory per session: each stream's reader holds up to one value plus the copy it hands to the
-/// router (about `2 × max_value`), and yamux buffers up to a 256 KiB window per stream. Without
-/// a budget that is about `max_streams × (2 × max_value + 256 KiB)`. `max_session_bytes` caps
+/// Memory per session: each stream's reader buffers up to one value plus one 8 KiB read, and
+/// until its next read it still holds the values it returned from that buffer, whose copies the
+/// router has (up to `2 × (max_value + 8 KiB)` in all). yamux buffers up to a 256 KiB window per
+/// stream. Without a budget that is about `max_streams × (2 × (max_value + 8 KiB) + 256 KiB)`. `max_session_bytes` caps
 /// the readers' part for the whole session, so a session buffers at most about
 /// `max_session_bytes + max_streams × (256 KiB + 8 KiB)`, plus the replies being written.
 #[derive(Clone)]
@@ -50,13 +51,14 @@ pub struct SessionConfig {
     pub max_streams: usize,
     /// The bytes all streams of a session may buffer together. A stream whose read the budget
     /// cannot cover is closed with [`ReadError::OverBudget`] (it does not wait). At least
-    /// `2 × max_value + 8 KiB`, so the largest value fits; less is refused with
-    /// [`SessionError::Config`]. Default 64 MiB.
+    /// `2 × (max_value + 8 KiB)`, what one stream can need (see above), so a lone stream is never
+    /// refused; less is refused with [`SessionError::Config`]. Default 64 MiB.
     pub max_session_bytes: usize,
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
     /// Called inline on the session task each time a stream ends, except for streams cut off
-    /// by the session's end. Must be cheap and must not block. Default: none.
+    /// by the session's end. Must be cheap, must not block and must not panic: a panic ends the
+    /// session (it unwinds out of [`serve_session`]). Default: none.
     pub report: Option<Arc<dyn Fn(StreamReport) + Send + Sync>>,
 }
 
@@ -111,7 +113,7 @@ pub enum StreamClosed {
     /// Writing the reply failed.
     #[error("write: {0}")]
     Write(io::Error),
-    /// The router panicked; the payload when it is a string.
+    /// The router panicked: the payload when it is a string, else "non-string panic payload".
     #[error("router panicked: {0}")]
     Panicked(String),
 }
@@ -149,9 +151,9 @@ pub async fn serve_session<R: Router>(
     if !(1..=MAX_STREAMS).contains(&cfg.max_streams) {
         return Err(SessionError::Config("max_streams must be 1 to 65536"));
     }
-    if cfg.max_session_bytes < cfg.max_value.saturating_mul(2).saturating_add(READ_CHUNK) {
+    if cfg.max_session_bytes < cfg.max_value.saturating_add(READ_CHUNK).saturating_mul(2) {
         return Err(SessionError::Config(
-            "max_session_bytes must be at least 2 x max_value + 8 KiB",
+            "max_session_bytes must be at least 2 x (max_value + 8 KiB)",
         ));
     }
     let mut mux = yamux::Config::default();
@@ -211,7 +213,7 @@ fn ended(
                 .downcast_ref::<&str>()
                 .map(|s| (*s).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
             (task, Some(StreamClosed::Panicked(text)))
         }
         Err(e) => {
