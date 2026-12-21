@@ -16,7 +16,7 @@ use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use imbl::OrdMap;
-use kiyome_state::{KEY_BUCKETS, Store, Watch, WatchSet, bucket};
+use kiyome_state::{KEY_BUCKETS, Store, Tables, Watch, WatchSet, bucket};
 use proptest::prelude::*;
 use tokio::time::timeout;
 
@@ -24,6 +24,10 @@ use tokio::time::timeout;
 enum T {
     A,
     B,
+}
+
+impl Tables for T {
+    type Key = str;
 }
 
 type S = Store<OrdMap<String, u64>, T>;
@@ -47,7 +51,7 @@ fn ready(w: &mut Watch) -> bool {
 }
 
 fn set(keys: &[&str], tables: &[T]) -> WatchSet<T> {
-    let mut ws = WatchSet::new();
+    let mut ws = WatchSet::<T>::new();
     for k in keys {
         ws.key(k);
     }

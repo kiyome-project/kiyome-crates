@@ -1,5 +1,6 @@
 //! The store, its readers and write transactions (STS-1, STS-3).
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use imbl::OrdMap;
 
-use crate::watch::{Hub, Slot, Watch, WatchSet, bucket};
+use crate::watch::{Hub, Slot, Tables, Watch, WatchSet, bucket};
 
 /// A state store error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,6 +66,29 @@ impl<D, T: Copy + Ord> State<D, T> {
     #[must_use]
     pub fn table_index(&self, table: T) -> u64 {
         self.table_index.get(&table).copied().unwrap_or(0)
+    }
+
+    /// The highest index of `tables` (0 if none was written): the index a
+    /// read over them reports. Takes tables or references to them.
+    #[must_use]
+    pub fn max_index(&self, tables: impl IntoIterator<Item = impl Borrow<T>>) -> u64 {
+        tables
+            .into_iter()
+            .map(|t| self.table_index(*t.borrow()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The Raft index of the last change to `key`'s bucket, or of the install
+    /// this state descends from if that is later (0 if neither). Never lower
+    /// than the key's real last change; may be higher, as keys share
+    /// buckets.
+    #[must_use]
+    pub fn key_index(&self, key: &T::Key) -> u64
+    where
+        T: Tables,
+    {
+        Slot::<T>::Bucket(bucket(key)).index(self)
     }
 
     /// The index of the install this state descends from (0 if none).
@@ -327,7 +351,10 @@ where
 
     /// Moves the index of `key`'s bucket to the transaction's index and wakes
     /// its watchers on commit.
-    pub fn touch_key<K: Hash + ?Sized>(&mut self, key: &K) {
+    pub fn touch_key(&mut self, key: &T::Key)
+    where
+        T: Tables,
+    {
         let b = bucket(key);
         self.state.bucket_index.insert(b, self.index);
         self.touched.insert(Slot::Bucket(b));
