@@ -264,6 +264,10 @@ pub fn write_archive<W: Write>(
     Ok(tar.into_inner()?.finish()?)
 }
 
+/// Bytes the whole decompressed archive may hold beyond its three members'
+/// limits: tar headers, padding and end blocks.
+const ARCHIVE_OVERHEAD: u64 = 64 * 1024;
+
 /// Size limits for [`read_archive_with_limits`]. Restoring a snapshot is a
 /// trust boundary, so a member larger than its limit is refused unread.
 ///
@@ -309,13 +313,27 @@ pub fn read_archive_with_limits<R: Read>(
 ) -> Result<Archive, ArchiveError> {
     let mut files: [Option<Vec<u8>>; 3] = [None, None, None];
     let gzip_failed = Rc::new(Cell::new(false));
+    let exceeded = Rc::new(Cell::new(false));
+    // The tar reader buffers GNU long-name and PAX entries itself, past the
+    // per-member checks below, so the whole decompressed stream is capped too.
+    let total = limits
+        .state_bin
+        .saturating_add(limits.small_member.saturating_mul(2))
+        .saturating_add(ARCHIVE_OVERHEAD);
     let mut tar = tar::Archive::new(Watched {
         inner: GzDecoder::new(input),
         failed: Rc::clone(&gzip_failed),
+        remaining: total,
+        exceeded: Rc::clone(&exceeded),
     });
     // An error while reading is gzip's if the decoder failed, else tar's.
     let fail = |e: std::io::Error| {
-        if gzip_failed.get() {
+        if exceeded.get() {
+            ArchiveError::TooLarge {
+                member: "archive",
+                limit: total,
+            }
+        } else if gzip_failed.get() {
             ArchiveError::Gzip(e)
         } else {
             ArchiveError::Tar(e)
@@ -386,14 +404,29 @@ pub fn read_archive_with_limits<R: Read>(
 /// A reader that notes whether its gzip decoder failed, so that
 /// [`read_archive`] can tell a body that is not gzip from gzip that holds
 /// no tar (the reference words them differently, plan Q101).
+/// It also stops the stream once more than `remaining` bytes were read.
 struct Watched<R> {
     inner: GzDecoder<R>,
     failed: Rc<Cell<bool>>,
+    remaining: u64,
+    exceeded: Rc<Cell<bool>>,
 }
 
 impl<R: Read> Read for Watched<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf).inspect_err(|_| self.failed.set(true))
+        let n = self
+            .inner
+            .read(buf)
+            .inspect_err(|_| self.failed.set(true))?;
+        let read = u64::try_from(n).unwrap_or(u64::MAX);
+        if read > self.remaining {
+            self.exceeded.set(true);
+            return Err(std::io::Error::other(
+                "snapshot archive exceeds its size limit",
+            ));
+        }
+        self.remaining -= read;
+        Ok(n)
     }
 }
 
