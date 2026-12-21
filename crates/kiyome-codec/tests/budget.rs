@@ -171,6 +171,56 @@ fn shared_budget_spans_calls() {
 }
 
 #[test]
+fn a_zero_budget_decodes_only_scalars() {
+    let mut b = Budget::new(0);
+    let s = to_vec(&"x").unwrap();
+    assert_eq!(
+        from_slice_partial_budget::<String>(&s, &mut b).unwrap(),
+        ("x".to_owned(), s.len())
+    );
+    assert_eq!(
+        from_slice_partial_budget::<Vec<u64>>(&[0x90], &mut b).unwrap_err(),
+        Error::Budget { limit: 0 }
+    );
+    assert_eq!(b.remaining(), 0);
+}
+
+#[test]
+fn a_truncated_decode_keeps_its_charge() {
+    // [1, 2, 3] cut after its first element: the array, the first element and the second,
+    // which is charged before it is read, cost 3 units.
+    let bytes = to_vec(&[1u64, 2, 3]).unwrap();
+    let mut b = Budget::new(10);
+    let saved = b.clone();
+    assert_eq!(
+        from_slice_partial_budget::<Vec<u64>>(&bytes[..2], &mut b).unwrap_err(),
+        Error::Truncated
+    );
+    assert_eq!(b.remaining(), 7);
+    // A clone is an independent snapshot: restoring it undoes the failed attempt.
+    assert_eq!(saved.remaining(), 10);
+    let mut b = saved;
+    from_slice_partial_budget::<Vec<u64>>(&bytes, &mut b).unwrap();
+    assert_eq!(b.remaining(), 6);
+}
+
+#[test]
+fn nested_single_arrays_cost_almost_two_units_a_byte() {
+    // n `0x91` (an array of one) and a closing `0x90`: n + 1 bytes, 2n + 1 units.
+    let n = 200;
+    let mut bytes = vec![0x91; n];
+    bytes.push(0x90);
+    assert_eq!(used::<Value>(&bytes), 2 * n as u64 + 1);
+    // So a budget of `len` rejects it, and so does `[[],[],[]]`: 4 bytes, 7 units.
+    let opts = budget(bytes.len() as u64);
+    assert!(matches!(
+        from_slice_with::<Value>(&bytes, opts),
+        Err(Error::Budget { .. })
+    ));
+    assert_eq!(used::<Value>(&[0x93, 0x90, 0x90, 0x90]), 7);
+}
+
+#[test]
 fn the_deserializer_takes_the_budget_from_its_options() {
     let bytes = to_vec(&[1u64, 2, 3]).unwrap(); // 4 units
     let mut d = Deserializer::with_options(&bytes, budget(3));
@@ -270,6 +320,21 @@ fn value_strategy() -> impl Strategy<Value = Value> {
     })
 }
 
+/// Values made mostly of empty collections, the densest input per unit.
+fn dense_strategy() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Nil),
+        Just(Value::Array(vec![])),
+        Just(Value::Map(vec![])),
+    ];
+    leaf.prop_recursive(6, 128, 8, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..8).prop_map(Value::Array),
+            proptest::collection::vec((inner.clone(), inner), 0..8).prop_map(Value::Map),
+        ]
+    })
+}
+
 proptest! {
     #[test]
     fn decoding_never_succeeds_over_the_budget(v in value_strategy(), limit in 0u64..80) {
@@ -295,7 +360,7 @@ proptest! {
 
 proptest! {
     #[test]
-    fn units_never_exceed_two_per_byte(v in value_strategy()) {
+    fn units_never_exceed_two_per_byte(v in prop_oneof![value_strategy(), dense_strategy()]) {
         let bytes = to_vec(&v).unwrap();
         let u = used::<Value>(&bytes);
         prop_assert_eq!(u, units(&v));

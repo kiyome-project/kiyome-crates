@@ -377,6 +377,32 @@ fn decode_budget_bounds_a_huge_array_header() {
     ));
 }
 
+// req: ARC-6
+#[test]
+fn densest_valid_alive_fits_the_len_budget() {
+    // Every byte field as a msgpack array of fixints, the densest form the decoder accepts,
+    // and an empty `Meta`: still at most one unit per byte, so the `len` budget passes it.
+    use kiyome_codec::Value;
+    let bytes_of = |b: &[u8]| Value::Array(b.iter().map(|&x| Value::Uint(x.into())).collect());
+    let body = kiyome_codec::to_vec(&Value::Map(vec![
+        (Value::str("Addr"), bytes_of(&[10, 0, 0, 1])),
+        (Value::str("Incarnation"), Value::Uint(1)),
+        (Value::str("Meta"), bytes_of(&[])),
+        (Value::str("Node"), Value::str("n")),
+        (Value::str("Port"), Value::Uint(7)),
+        (Value::str("Vsn"), bytes_of(&[1, 5, 2, 2, 5, 4])),
+    ]))
+    .unwrap();
+    let mut b = kiyome_codec::Budget::new(u64::MAX);
+    kiyome_codec::from_slice_partial_budget::<Value>(&body, &mut b).unwrap();
+    assert!(u64::MAX - b.remaining() <= body.len() as u64);
+    let Msg::Alive(alive) = decode(&[&[wire::ALIVE][..], &body].concat()).unwrap() else {
+        panic!("not an alive")
+    };
+    assert_eq!((alive.addr, alive.meta), (vec![10, 0, 0, 1], vec![]));
+    assert_eq!(alive.vsn, Vsn([1, 5, 2, 2, 5, 4]));
+}
+
 proptest! {
     // req: ARC-6
     #[test]

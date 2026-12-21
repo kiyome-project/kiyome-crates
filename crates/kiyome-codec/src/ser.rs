@@ -49,8 +49,11 @@ pub struct Options {
     /// attributes, may build values the deserializer does not see.
     ///
     /// The budget bounds decoded elements, not memory. Well-formed input
-    /// costs at most 2 units per byte, so `Some(2 · len)` never fires: use
-    /// `Some(len)` or an absolute cap. Pre-allocation is capped by the input
+    /// costs at most 2 units per byte, so `Some(2 · len)` never fires.
+    /// `Some(len)` is a floor, not a safe default: dense valid input costs
+    /// more than its length (`[[],[],[]]` is 4 bytes and 7 units), so it can
+    /// reject valid input. Use an absolute cap sized to the type, or a factor
+    /// chosen with that tradeoff in mind. Pre-allocation is capped by the input
     /// and the budget either way, but a one-byte `{}` still builds a
     /// defaulted struct, so the memory one input byte produces depends on
     /// the target type: products cap memory themselves.

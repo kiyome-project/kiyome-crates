@@ -20,10 +20,12 @@
 //! calls.
 //!
 //! The budget bounds decoded elements, not memory. Well-formed input costs
-//! at most 2 units per byte, so a budget of `2 · len` never fires: use `len`
-//! or an absolute cap. A one-byte `{}` still builds a defaulted struct, so
-//! products cap memory themselves (by the input size and the types they
-//! decode).
+//! at most 2 units per byte, so a budget of `2 · len` never fires. `len` is
+//! a floor, not a safe default: dense valid input costs more than its length
+//! (`[[],[],[]]` is 4 bytes and 7 units), so `len` can reject it. Use an
+//! absolute cap sized to the type, or a factor chosen with that tradeoff in
+//! mind. A one-byte `{}` still builds a defaulted struct, so products cap
+//! memory themselves (by the input size and the types they decode).
 //!
 //! [`Value`] is a generic value that keeps all of this, for framing layers,
 //! unknown snapshot records and tooling.
@@ -82,7 +84,9 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 
 /// [`from_slice`] with the decode budget of `opts`
 /// ([`Options::max_elements`]). The budget bounds decoded elements, not
-/// memory; `2 · len` never fires, so use `len` or an absolute cap.
+/// memory. `2 · len` never fires, and `len` can reject dense valid input
+/// (`[[],[],[]]` is 4 bytes and 7 units): use an absolute cap sized to the
+/// type, or a factor chosen with that tradeoff in mind.
 ///
 /// # Errors
 /// As [`from_slice`], and [`Error::Budget`] over the budget.
@@ -106,7 +110,9 @@ pub fn from_slice_partial<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<
 /// [`from_slice_partial`] with the decode budget of `opts`
 /// ([`Options::max_elements`]). The budget is per call; to share one across
 /// calls, use [`from_slice_partial_budget`]. It bounds decoded elements, not
-/// memory; `2 · len` never fires, so use `len` or an absolute cap.
+/// memory. `2 · len` never fires, and `len` can reject dense valid input
+/// (`[[],[],[]]` is 4 bytes and 7 units): use an absolute cap sized to the
+/// type, or a factor chosen with that tradeoff in mind.
 ///
 /// # Errors
 /// As [`from_slice_partial`], and [`Error::Budget`] over the budget.
@@ -122,6 +128,10 @@ pub fn from_slice_partial_with<'de, T: Deserialize<'de>>(
 /// [`from_slice_partial`] charging the units it uses to `budget`, so one
 /// budget bounds several calls (the values of one frame or stream). After
 /// [`Error::Budget`] the budget is 0.
+///
+/// A failed call keeps its charge. After [`Error::Truncated`], either buffer
+/// until the value is complete before calling again, or clone the [`Budget`]
+/// before the call and restore the clone before the retry.
 ///
 /// # Errors
 /// As [`from_slice_partial`], and [`Error::Budget`] over the budget.

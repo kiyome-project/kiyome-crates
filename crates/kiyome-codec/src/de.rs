@@ -17,8 +17,9 @@ pub const MAX_DEPTH: usize = 256;
 
 /// A decode budget shared across calls of
 /// [`from_slice_partial_budget`](crate::from_slice_partial_budget), in the
-/// units of [`Options::max_elements`]. Each call takes the units it uses;
-/// after [`Error::Budget`] none are left.
+/// units of [`Options::max_elements`]. Each call takes the units it uses,
+/// also when it fails; after [`Error::Budget`] none are left. Passing
+/// `&mut Budget` shares it; a clone is an independent snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
     left: u64,
