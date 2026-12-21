@@ -1,0 +1,17 @@
+# Facts of this capture run (CR-1, CR-2). Hand-built probes sent to a private Consul 2.1.1 cluster
+# (four agents: dc1 one server and two clients, dc2 one server joined over WAN; trace-level logs; gossip not encrypted; no published ports).
+# Network: podman `--internal` network with static IPs; no agent had egress. Torn down afterwards.
+# Probes ran from a python:3.15-slim container on the same network at 10.89.242.20.
+captured = "2026-12-21T13:58Z to 14:00Z"
+consul_image = "docker.io/hashicorp/consul:2.1.1@sha256:a88c5e1c766c8060c70310127b045ab9073b97e7bbeb81da63906c8e23738e04"
+consul_version = "Consul v2.1.1"
+# Files:
+#   ping-ack.hex              full reply datagram (150 bytes) to a bare UDP ping (probe-udp-frames.py, case `bare`). Coordinates vary per run.
+#   udp-frames.txt            requests (full hex) and reply summaries for seven framing cases against UDP 8301:
+#                             bare, hasCrc, hasCrc with a wrong checksum (no reply), compound of two pings (two replies),
+#                             compress (LZW) (one reply), hasCrc over compress over compound (two replies), ping for an unknown node name (no reply)
+#   pushpull-request.hex      stream bytes sent to TCP 8301 (probe-pushpull.py): push/pull type byte and header with Join false, Nodes 0, UserStateLen 0
+#   pushpull-response.hex     stream reply as received (a `compress` message)
+#   pushpull-response.plain.hex   the same after LZW decompression: push/pull header, three node states, then 656 bytes of Serf user state
+#   decode-pushpull.py        prints the decoded response (stdlib only)
+# Contents are node names gobs1..gobs3 on 10.89.242.0/24 and random node ids; nothing secret. Not normalised.

@@ -1,0 +1,25 @@
+[package]
+name = "kiyome-gossip"
+description = "Gossip membership: the memberlist wire, failure detection and dissemination (unsu docs/protocol/gossip.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kiyome-codec.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
+
+# serde_bytes is named only in `#[serde(with = "serde_bytes")]`, which machete does not see.
+[package.metadata.cargo-machete]
+ignored = ["serde_bytes"]
