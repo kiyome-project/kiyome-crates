@@ -20,5 +20,6 @@ pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve
 pub use net::{BoxIo, Io, Net, TokioNet};
 pub use rustls;
 pub use server::{
-    Reply, Router, SessionConfig, SessionError, StreamClosed, StreamReport, serve_session,
+    BodyDeadline, ErrorReply, Reply, Router, SessionConfig, SessionError, StreamClosed,
+    StreamReport, serve_session,
 };

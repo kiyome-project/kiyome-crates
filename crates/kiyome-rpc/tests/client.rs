@@ -46,7 +46,7 @@ struct TestRouter;
 impl Router for TestRouter {
     async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
         match method.as_str() {
-            "PreparedQuery.Get" => Err("Query not found".to_owned()),
+            "PreparedQuery.Get" => Err("Query not found".into()),
             "Test.Slow" => {
                 sleep(Duration::from_secs(1)).await;
                 Ok(body)
