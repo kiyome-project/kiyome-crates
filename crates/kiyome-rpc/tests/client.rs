@@ -42,7 +42,9 @@ const BODY: [u8; 4] = [0x81, 0xa1, b'K', 0x07];
 #[derive(Clone)]
 struct TestRouter;
 
-/// Set when a `Test.Guard` call starts, and when it is dropped (only one test calls it).
+/// Set when a `Test.Guard` call starts, and when it is dropped.
+// Statics, shared by every test in this binary: only `dropped_pool_call_cancels_the_router_call`
+// calls `Test.Guard`, so no other test may use them.
 static GUARD_STARTED: AtomicBool = AtomicBool::new(false);
 static GUARD_DROPPED: AtomicBool = AtomicBool::new(false);
 

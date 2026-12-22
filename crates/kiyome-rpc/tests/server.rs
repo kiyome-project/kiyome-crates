@@ -1335,7 +1335,7 @@ async fn body_charge_follows_the_router() {
         sleep(Duration::from_millis(500)).await;
         let available = shared.available_permits();
         if method == "Test.Keep" {
-            assert!(available <= MIB - (300 << 10), "{method}: {available}");
+            assert_eq!(available, MIB - (300 << 10), "{method}");
         } else {
             assert_eq!(available, MIB, "{method}");
         }
