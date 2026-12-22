@@ -1373,6 +1373,10 @@ impl Router for CallOnly {
     async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
         match method.as_str() {
             "Test.Err" => Err("nope".into()),
+            "Test.Keep" => {
+                sleep(Duration::from_secs(1)).await;
+                Ok(EMPTY_MAP.to_vec())
+            }
             "Test.Guard" => {
                 let _guard = OnDrop(Arc::clone(&self.dropped));
                 std::future::pending().await
@@ -1380,6 +1384,26 @@ impl Router for CallOnly {
             _ => Ok(body),
         }
     }
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn call_only_router_keeps_the_body_charge_until_the_call_ends() {
+    // ruling: M4c-Q107
+    const MIB: usize = 1 << 20;
+    let shared = Arc::new(tokio::sync::Semaphore::new(MIB));
+    let cfg = SessionConfig {
+        max_value: 400 << 10,
+        budget: Some(Arc::clone(&shared)),
+        ..CFG
+    };
+    let (client, _server) = session(CallOnly::default(), cfg);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Keep", &bin32(300 << 10)).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(shared.available_permits(), MIB - (300 << 10));
+    assert_eq!(s.recv().await, (ok(1, "Test.Keep"), EMPTY_MAP.to_vec()));
+    assert_eq!(shared.available_permits(), MIB);
 }
 
 // req: WIRE-004, ARC-6
