@@ -86,8 +86,8 @@
 //!   dropped. The delegate stashes up to `max_stashed` raw states (each up to the 20 MiB
 //!   `UserStateLen` of §8.7) for the pool loop. Each clock of a state is witnessed as at most
 //!   `clock + 2^32`, and the clocks after that step bound every merged status time, intent
-//!   and replayed event, and the ignore-old minimum, so a forged state moves a clock no
-//!   further than one forged message can (to at most `clock + 2^32 + 1`), and a node more
+//!   and replayed event, and the ignore-old minimum, so a forged state moves a clock by
+//!   at most 2^32 + 2 per state (an item exactly at the bound adds one tick), and a node more
 //!   than 2^32 behind needs several push/pulls to catch up. Every replayed event that is new
 //!   here is delivered, but rebroadcast only with an `event_rate` token; the event queue is
 //!   then pruned to `max(2 x members, queue_min_depth)`. A local event is refused once the
