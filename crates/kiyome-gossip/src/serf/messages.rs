@@ -275,6 +275,26 @@ pub struct MemberRecord {
     pub delegate_cur: u8,
 }
 
+/// A `_serf_conflict` response payload: `[6]` + the record, or msgpack nil when the node is
+/// unknown (gossip.md §13.7).
+#[must_use]
+pub fn encode_conflict_response(record: Option<&MemberRecord>) -> Vec<u8> {
+    let mut out = vec![CONFLICT_RESPONSE];
+    // shortcut: as in `encode_serf`, the codec fails only over 4 GiB.
+    out.extend(kiyome_codec::to_vec(&record).unwrap_or_default());
+    out
+}
+
+/// Reads a `_serf_conflict` response payload (gossip.md §13.7): `Some(None)` for nil, `None`
+/// when it is not `[6]` + a record or nil. The decode budget is `2 · len` (ruling M4b-Q93).
+#[must_use]
+pub fn decode_conflict_response(buf: &[u8]) -> Option<Option<MemberRecord>> {
+    match buf.split_first() {
+        Some((&CONFLICT_RESPONSE, body)) => partial(body).ok().map(|(r, _)| r),
+        _ => None,
+    }
+}
+
 /// A Serf message (gossip.md §12.2). Conflict responses and key messages are payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SerfMsg {

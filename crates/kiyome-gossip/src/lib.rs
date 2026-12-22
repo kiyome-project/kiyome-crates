@@ -111,6 +111,22 @@
 //!   then pruned to `max(2 x members, queue_min_depth)`. A local event is refused once the
 //!   event clock passes `u64::MAX - 2^32`. Gossip encryption with `verify_incoming` is the
 //!   defence.
+//! - **Serf name conflicts** (gossip.md §13.7, rulings M4b-Q83, M4b-Q88, M4b-Q111 proposed).
+//!   Anyone can forge `_serf_conflict` responses in a plaintext pool, and a lost resolution
+//!   shuts the node down. Only responses from members in the local table other than the local
+//!   node count, each name once, so the count is bounded by the table, and with fewer than
+//!   `SerfLimits::conflict_min_responses` (2) counted the node stays: a single forged
+//!   response, or a forged `alive` claiming the local name, cannot stop it alone. A forger who
+//!   answers under the names of more members than answer honestly, before they do, still
+//!   can. One resolution runs at a time. Every receiver answers a conflict query with its
+//!   record for the named node (address, tags, status), which a forged query's `Addr:Port`
+//!   receives within the `query_rate` bound above. Gossip encryption with `verify_incoming`
+//!   is the defence.
+//! - **Serf reap and reconnect** (gossip.md §13.6, ruling M4b-Q103). A member's own tag named
+//!   by `SerfConfig::reconnect_timeout_tag` sets how long it is kept once failed or left, so
+//!   a forged member can pick a short or a long stay; the local node is never reaped. A
+//!   reconnect asks the `Pool` to join a failed member's last address, at most once per
+//!   reconnect interval.
 
 mod awareness;
 mod config;

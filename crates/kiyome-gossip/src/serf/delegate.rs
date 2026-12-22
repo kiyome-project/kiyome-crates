@@ -1,4 +1,4 @@
-//! The memberlist [`Delegate`] that runs [`Serf`] (gossip.md §11.2, §12.1, §13.2).
+//! The memberlist [`Delegate`] that runs [`Serf`] (gossip.md §11.2, §12.1, §13.2, §13.7).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +7,7 @@ use kiyome_core::Clock;
 
 use super::state::Serf;
 use crate::memberlist::Delegate;
-use crate::members::MemberEvent;
+use crate::members::{Member, MemberEvent};
 
 /// Connects a [`Serf`] to memberlist. Memberlist callbacks carry no time, so it reads `now`
 /// from `clock`, the clock the shell gives the core (ruling M4b-Q87).
@@ -74,6 +74,12 @@ impl Delegate for SerfDelegate {
         if stash.len() < self.max_stashed {
             stash.push((state.to_vec(), join, ignore_old));
         }
+    }
+
+    /// Routes to [`Serf::on_conflict`] (gossip.md §13.7; ruling M4b-Q83).
+    fn notify_conflict(&self, existing: &Member, other: &Member) {
+        let now = self.clock.monotonic();
+        self.with(|s| s.on_conflict(existing, other, now));
     }
 
     fn notify_event(&self, ev: &MemberEvent) {
