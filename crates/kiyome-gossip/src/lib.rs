@@ -119,9 +119,10 @@
 //!   are dropped before they take a `query_responses` slot, so forgeries under unknown or
 //!   failed names cannot crowd out genuine replies, and the count is bounded by the table.
 //!   With fewer than `SerfLimits::conflict_min_responses` (1) counted the node stays, so a
-//!   forged `alive` claiming the local name with no reply does nothing. A forger answering
-//!   first under the names of more live members than answer honestly still wins. One
-//!   resolution runs at a time. Every receiver answers a conflict query with its record for
+//!   forged `alive` claiming the local name with no reply does nothing. `From` is not
+//!   authenticated, so one sender is counted once under each alive or leaving name it claims
+//!   before the real member answers; non-matching replies at least as many as matching ones
+//!   (a tie included) shut the node down. One resolution runs at a time. Every receiver answers a conflict query with its record for
 //!   the named node (address, tags, status), which a forged query's `Addr:Port` receives
 //!   within the `query_rate` bound above. Gossip encryption with `verify_incoming` is the
 //!   defence.
