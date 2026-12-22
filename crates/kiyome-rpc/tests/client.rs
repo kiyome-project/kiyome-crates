@@ -61,6 +61,8 @@ impl Router for TestRouter {
     async fn call(&self, method: String, body: Body, _peer: SocketAddr) -> Reply {
         match method.as_str() {
             "PreparedQuery.Get" => Err("Query not found".into()),
+            // A reply header of over 2 KiB.
+            "Test.BigError" => Err("x".repeat(2 << 10).into()),
             "Test.Slow" => {
                 sleep(Duration::from_secs(1)).await;
                 Ok(body.into_vec())
@@ -229,7 +231,9 @@ fn server_with<H: Handler<R>>(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>, han
 }
 
 /// A yamux server that answers each call wrongly: `Test.Seq` with the next call's `Seq`,
-/// `Test.Close` by closing the stream, anything else with a header that is not a map.
+/// `Test.Close` by closing the stream, `Test.Extra` with a reply and one byte more, `Test.Half`
+/// with a header and the first 4 KiB of a 16 KiB body, then nothing, anything else with a
+/// header that is not a map.
 #[derive(Clone)]
 struct Liar;
 
@@ -253,20 +257,37 @@ async fn lie(stream: yamux::Stream) {
     while let Ok(Some(head)) = r.next().await {
         let head: RequestHeader = kiyome_codec::from_slice(&head).unwrap();
         r.next().await.unwrap();
-        let mut reply = match head.service_method.as_str() {
-            "Test.Seq" => kiyome_codec::to_vec(&ResponseHeader {
+        let reply_head = |seq| {
+            kiyome_codec::to_vec(&ResponseHeader {
                 error: String::new(),
-                seq: head.seq + 1,
-                service_method: head.service_method,
+                seq,
+                service_method: head.service_method.clone(),
             })
-            .unwrap(),
+            .unwrap()
+        };
+        let mut reply = match head.service_method.as_str() {
+            "Test.Seq" => reply_head(head.seq + 1),
             "Test.Close" => break,
+            "Test.Extra" => {
+                let mut r = reply_head(head.seq);
+                r.push(0x80);
+                r
+            }
+            "Test.Half" => {
+                let mut r = reply_head(head.seq);
+                r.extend_from_slice(&[0xc6, 0, 0, 0x40, 0]);
+                r.resize(r.len() + (4 << 10), b'x');
+                r
+            }
             _ => vec![0x01],
         };
         reply.push(0x80);
         let io = r.get_mut();
         io.write_all(&reply).await.unwrap();
         io.flush().await.unwrap();
+        if head.service_method == "Test.Half" {
+            std::future::pending::<()>().await;
+        }
     }
     let _ = r.get_mut().shutdown().await;
 }
@@ -357,6 +378,8 @@ fn pool_config_new_has_the_defaults() {
     );
     assert_eq!(c.header_options, kiyome_codec::Options::default());
     assert!(c.reply_budget.is_none());
+    // ruling: M4c-Q106: the server's default request header limit.
+    assert_eq!(c.max_header, 64 << 10);
     let pool = format!("{:?}", Pool::new(TurmoilNet, c));
     assert!(pool.contains("addresses: 0"), "{pool}");
 }
@@ -815,4 +838,137 @@ fn idle_streams_hold_no_reply_charge() {
         assert_eq!(budget.available_permits(), REPLY_BUDGET);
     });
     assert_eq!(conns[0].syn, [1]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn dropped_held_reply_releases_its_charge() {
+    run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        let held = pool
+            .call_held(ADDR, "Test.Echo", &bin(24 << 10))
+            .await
+            .unwrap();
+        assert_eq!(budget.available_permits(), 40 << 10);
+        assert_eq!(
+            format!("{held:?}"),
+            "HeldReply { len: 24576, charged: 24576, .. }"
+        );
+        drop(held);
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+    });
+}
+
+/// Runs `client` against the [`Liar`] server.
+fn run_liar<F>(client: impl FnOnce() -> F + 'static)
+where
+    F: Future<Output = ()> + 'static,
+{
+    let mut sim = sim();
+    server_with(&mut sim, None, Liar);
+    sim.client("client", async move {
+        sleep(START).await;
+        client().await;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn half_read_reply_releases_its_charge_on_timeout_or_drop() {
+    run_liar(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                reply_budget: Some(Arc::clone(&budget)),
+                call_timeout: Duration::from_secs(1),
+                ..cfg(plain())
+            },
+        );
+        let timed_out = pool.call_held(ADDR, "Test.Half", &BODY).await;
+        assert!(
+            matches!(timed_out, Err(CallError::Timeout)),
+            "{timed_out:?}"
+        );
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        let mut call = Box::pin(pool.call_held(ADDR, "Test.Half", &BODY));
+        tokio::select! {
+            r = &mut call => panic!("{r:?}"),
+            () = sleep(Duration::from_millis(500)) => {}
+        }
+        assert!(
+            budget.available_permits() < REPLY_BUDGET,
+            "the half reply is charged"
+        );
+        drop(call);
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+    });
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn reply_header_over_the_limit_fails_the_call() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                max_header: 1 << 10,
+                ..cfg(plain())
+            },
+        );
+        let big = pool.call(ADDR, "Test.BigError", &BODY).await;
+        assert!(
+            matches!(
+                big,
+                Err(CallError::Read(ReadError::TooLarge { limit: 1024 }))
+            ),
+            "{big:?}"
+        );
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        sleep(START).await;
+    });
+    // ruling: M4c-Q106: the stream is reset; the session is kept.
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].syn, [1, 3]);
+    assert_eq!(conns[0].rst, [1]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn stream_with_bytes_past_its_reply_is_not_reused() {
+    run_liar(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        // ruling: M4c-Q106: reused, the second call would read the extra byte as its header.
+        for _ in 0..2 {
+            assert_eq!(pool.call(ADDR, "Test.Extra", &BODY).await.unwrap(), [0x80]);
+            assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        }
+    });
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn closed_session_releases_the_reply_budget() {
+    run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                reply_budget: Some(Arc::clone(&budget)),
+                call_timeout: Duration::from_secs(1),
+                ..cfg(plain())
+            },
+        );
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        // ruling: M4c-Q106: a silent timeout kills the session; its idle streams are dropped.
+        turmoil::partition("client", "server");
+        let cut = pool.call(ADDR, "Test.Echo", &BODY).await;
+        assert!(matches!(cut, Err(CallError::Timeout)), "{cut:?}");
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        turmoil::repair("client", "server");
+    });
 }
