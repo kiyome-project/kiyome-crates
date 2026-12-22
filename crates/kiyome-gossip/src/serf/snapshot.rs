@@ -22,6 +22,8 @@ const FLUSH: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(30);
 /// Bytes per alive member in the compaction threshold (gossip.md §14).
 const BYTES_PER_MEMBER: u64 = 2 * 128;
+/// The `leave` line (gossip.md §14).
+const LEAVE: &[u8] = b"leave\n";
 
 /// One line of the snapshot file (gossip.md §14).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +138,10 @@ pub struct Snapshot {
     /// What a compaction writes.
     state: Replay,
     line_max: usize,
+    /// `max_state_entries`: names recorded alive.
+    max_alive: usize,
+    /// `snapshot_size`: the file never grows past it (ruling M4b-Q114).
+    max_size: u64,
     min_compact: u64,
     /// The file size after the last compaction (ruling M4b-Q116).
     compacted: u64,
@@ -145,6 +151,9 @@ pub struct Snapshot {
     broken: bool,
     /// After a failed append or compaction, no compaction before this time.
     retry_at: Option<Duration>,
+    /// `leave` was called: nothing more is recorded and every compaction ends in `leave`.
+    leaving: bool,
+    /// The `leave` line is synced.
     left: bool,
 }
 
@@ -191,22 +200,32 @@ impl Snapshot {
             buf: Vec::new(),
             state: replay.clone(),
             line_max: limits.snapshot_line,
+            max_alive: limits.max_state_entries,
+            max_size: max,
             min_compact: u64::try_from(limits.snapshot_min_compact).unwrap_or(u64::MAX),
             compacted: 0,
             next_flush: FLUSH,
             // ruling: M4b-Q117 — a torn last line is compacted away before any append.
             broken: torn,
             retry_at: None,
+            leaving: false,
             left: false,
         };
         Ok((snap, replay))
     }
 
-    /// Buffers `r` for the next flush. Nothing is recorded after [`Snapshot::leave`], nor a
-    /// name that is empty or holds CR or LF, nor a line over `snapshot_line` (ruling M4b-Q79),
-    /// nor `Leave`, which only [`Snapshot::leave`] writes.
+    /// Buffers `r` for the next flush. Nothing is recorded once [`Snapshot::leave`] was
+    /// called, nor a name that is empty or holds CR or LF, nor a line over `snapshot_line`
+    /// (ruling M4b-Q79), nor a new alive name past `max_state_entries` (rulings M4b-Q79,
+    /// M4b-Q114), nor `Leave`, which only [`Snapshot::leave`] writes.
     pub fn record(&mut self, r: SnapshotRecord) {
-        if self.left || r == SnapshotRecord::Leave {
+        if self.leaving || r == SnapshotRecord::Leave {
+            return;
+        }
+        if let SnapshotRecord::Alive { name, .. } = &r
+            && self.state.alive.len() >= self.max_alive
+            && !self.state.alive.contains_key(name)
+        {
             return;
         }
         let Some(line) = format_record(&r).filter(|l| l.len() <= self.line_max) else {
@@ -214,13 +233,15 @@ impl Snapshot {
         };
         self.buf.extend_from_slice(line.as_bytes());
         self.buf.push(b'\n');
-        self.state.apply(r, usize::MAX);
+        self.state.apply(r, self.max_alive);
     }
 
     /// Writes the buffer once 500 ms have passed since the last flush, then compacts above
     /// `max(2 x 128 x alive, snapshot_min_compact, 2 x the size after the last compaction)`
-    /// bytes (gossip.md §14, ruling M4b-Q116). After a failed
-    /// append the file is only compacted, at most every 30 s, until a compaction succeeds.
+    /// bytes, at most `snapshot_size / 2` (gossip.md §14, rulings M4b-Q114, M4b-Q116). A
+    /// buffer that would take the file past `snapshot_size` is compacted instead of appended.
+    /// After a failed append the file is only compacted, at most every 30 s, until a
+    /// compaction succeeds.
     ///
     /// # Errors
     /// The error of a failed compaction; a failed append that a compaction repairs is not
@@ -230,17 +251,24 @@ impl Snapshot {
             return Ok(());
         }
         self.next_flush = now.saturating_add(FLUSH);
-        if self.broken {
+        let fits = self.fits(0);
+        if self.broken || !fits {
+            // The compaction below covers the buffered records.
             self.buf.clear();
         } else if self.append().is_err() {
             self.broken = true;
         }
         let members = u64::try_from(alive).unwrap_or(u64::MAX);
-        let over = self.size
-            > BYTES_PER_MEMBER
-                .saturating_mul(members)
-                .max(self.min_compact)
-                .max(self.compacted.saturating_mul(2));
+        // ruling: M4b-Q116 — at most half the size the file may reach (M4b-Q114); compactions
+        // write at most a quarter of it in alive lines, so a compacted file plus the appends
+        // up to the threshold stay below `snapshot_size`, and appends that would pass it are
+        // compacted instead, so the node never writes a file it would refuse at start.
+        let threshold = BYTES_PER_MEMBER
+            .saturating_mul(members)
+            .max(self.min_compact)
+            .max(self.compacted.saturating_mul(2))
+            .min(self.max_size / 2);
+        let over = !fits || self.size > threshold;
         if !(self.broken || over) || self.retry_at.is_some_and(|t| now < t) {
             return Ok(());
         }
@@ -252,23 +280,37 @@ impl Snapshot {
     /// Writes `leave` and syncs the file (gossip.md §14); nothing is recorded after it, and the
     /// alive set is cleared (ruling M4b-Q79).
     ///
+    /// ruling: M4b-Q117 — a requested leave survives I/O errors: when this fails, every later
+    /// compaction (the next due tick, or [`Snapshot::close`]) ends in `leave`.
+    ///
     /// # Errors
     /// Any I/O error.
     pub fn leave(&mut self) -> io::Result<()> {
         if self.left {
             return Ok(());
         }
+        self.leaving = true;
         self.state.alive.clear();
-        // A partial last line would swallow the `leave`.
-        if self.broken {
+        // A partial last line would swallow the `leave`; a compaction writes it.
+        if self.broken || !self.fits(LEAVE.len()) {
             self.compact()?;
+        } else {
+            self.buf.extend_from_slice(LEAVE);
+            if let Err(e) = self.append() {
+                self.broken = true;
+                return Err(e);
+            }
+            self.file.sync_all()?;
         }
-        self.buf.extend_from_slice(b"leave\n");
-        self.append()?;
-        self.file.sync_all()?;
-        // Only now: until the line is durable, a tick may still compact or append.
+        // Only now: until the line is durable, a tick may still compact.
         self.left = true;
         Ok(())
+    }
+
+    /// Whether the buffer plus `extra` bytes fit the file under `snapshot_size`.
+    fn fits(&self, extra: usize) -> bool {
+        let add = u64::try_from(self.buf.len().saturating_add(extra)).unwrap_or(u64::MAX);
+        self.size.saturating_add(add) <= self.max_size
     }
 
     /// Writes what is buffered, or compacts after a failed append, and syncs the file
@@ -277,7 +319,7 @@ impl Snapshot {
     /// # Errors
     /// Any I/O error.
     pub fn close(mut self) -> io::Result<()> {
-        if self.broken {
+        if self.broken || !self.fits(0) {
             self.compact()?;
         } else {
             self.append()?;
@@ -297,27 +339,40 @@ impl Snapshot {
         Ok(())
     }
 
-    /// One `alive:` line per alive member, then the three clocks, to `<path>.compact`, synced,
-    /// renamed over the file and the directory synced (gossip.md §14). The new file is then
-    /// appended to.
+    /// One `alive:` line per alive member, in name order while they fit a quarter of
+    /// `snapshot_size`, then the three clocks and, once [`Snapshot::leave`] was called,
+    /// `leave`, to `<path>.compact`, synced, renamed over the file and the directory synced
+    /// (gossip.md §14, rulings M4b-Q114, M4b-Q116, M4b-Q117). The new file is then appended
+    /// to.
     fn compact(&mut self) -> io::Result<()> {
         let s = &self.state;
+        let budget = usize::try_from(self.max_size / 4).unwrap_or(usize::MAX);
         let mut out = Vec::new();
-        let alive = s
-            .alive
-            .iter()
-            .map(|(name, addr)| SnapshotRecord::Alive {
+        let alive = s.alive.iter().filter_map(|(name, addr)| {
+            format_record(&SnapshotRecord::Alive {
                 name: name.clone(),
                 addr: *addr,
             })
-            .chain([
-                SnapshotRecord::Clock(s.clock),
-                SnapshotRecord::EventClock(s.event_clock),
-                SnapshotRecord::QueryClock(s.query_clock),
-            ]);
-        for line in alive.filter_map(|r| format_record(&r)) {
+        });
+        for line in alive {
+            // Dropping a name only shortens the rejoin list (gossip.md §13.6: one join will do).
+            if out.len().saturating_add(line.len()).saturating_add(1) > budget {
+                break;
+            }
             out.extend_from_slice(line.as_bytes());
             out.push(b'\n');
+        }
+        let clocks = [
+            SnapshotRecord::Clock(s.clock),
+            SnapshotRecord::EventClock(s.event_clock),
+            SnapshotRecord::QueryClock(s.query_clock),
+        ];
+        for line in clocks.iter().filter_map(format_record) {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+        if self.leaving {
+            out.extend_from_slice(LEAVE);
         }
         let mut tmp = self.path.as_os_str().to_owned();
         tmp.push(".compact");
@@ -408,6 +463,56 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn requested_leave_survives_a_failed_append() {
+        // ruling: M4b-Q117 — a leave whose append fails, even part way, is still written.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let compact = dir.path().join("s.compact");
+        let (mut snap, _) = Snapshot::open(&path, &SerfLimits::default()).unwrap();
+        snap.record(SnapshotRecord::Alive {
+            name: "n1".into(),
+            addr: "10.0.0.2:7000".parse().unwrap(),
+        });
+        snap.tick(FLUSH, 1).unwrap();
+        snap.file = File::open(&path).unwrap();
+        std::fs::create_dir(&compact).unwrap();
+        assert!(snap.leave().is_err());
+        assert!(snap.broken && !snap.left);
+        // As if the append wrote `lea` before it failed.
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"lea")
+            .unwrap();
+        // Nothing more is recorded; the compaction fails while `.compact` is in the way.
+        snap.record(SnapshotRecord::Alive {
+            name: "n2".into(),
+            addr: "10.0.0.3:7000".parse().unwrap(),
+        });
+        assert!(snap.tick(2 * FLUSH, 1).is_err());
+        std::fs::remove_dir(&compact).unwrap();
+        snap.tick(2 * FLUSH + RETRY, 1).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "clock: 0\nevent-clock: 0\nquery-clock: 0\nleave\n");
+        snap.close().unwrap();
+        let (_, r) = Snapshot::open(&path, &SerfLimits::default()).unwrap();
+        assert!(r.alive.is_empty());
+
+        // The same through `close` after a failed `leave`.
+        let path = dir.path().join("t");
+        let (mut snap, _) = Snapshot::open(&path, &SerfLimits::default()).unwrap();
+        snap.file = File::open(&path).unwrap();
+        assert!(snap.leave().is_err());
+        snap.close().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with("query-clock: 0\nleave\n")
+        );
+    }
 
     #[test]
     fn failed_append_is_repaired_by_compaction_at_most_every_30_s() {

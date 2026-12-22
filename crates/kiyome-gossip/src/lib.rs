@@ -139,8 +139,11 @@
 //!   events again. Whoever can write the file (mode 0600, the node's own user) can still,
 //!   by naming alive members, choose where the node rejoins. Compaction waits for twice the
 //!   size after the last compaction, so long network-sourced names cannot force a rewrite
-//!   every flush. Written records are buffered in memory for up to 500 ms; the alive set kept
-//!   for compaction mirrors the member table.
+//!   every flush, but never past half of `snapshot_size`; it writes alive lines in name order
+//!   up to a quarter of `snapshot_size`, and at most `max_state_entries` names are recorded,
+//!   so the node never writes a file it would refuse at start, at the cost of a shorter
+//!   rejoin list when names are long. Written records are buffered in memory for up to
+//!   500 ms; the alive set kept for compaction holds at most `max_state_entries` names.
 //! - **Serf reap and reconnect** (gossip.md §13.6, rulings M4b-Q103, M4b-Q112). A member's own
 //!   tag named by `SerfConfig::reconnect_timeout_tag` sets how long it is kept once failed or
 //!   left, clamped to the longer of the reconnect and tombstone timeouts, so a forged member
