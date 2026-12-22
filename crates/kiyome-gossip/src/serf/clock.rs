@@ -28,22 +28,26 @@ impl LamportClock {
         self.0
     }
 
-    /// Whether a received intent, event or query time `v` may be witnessed: [`Self::in_range`]
-    /// and at most 2^32 ahead of the clock.
+    /// Whether a received intent, event or query time `v` may be witnessed: at most
+    /// `u64::MAX - 2^32` and at most 2^32 ahead of the clock.
     ///
     /// ruling: M4b-Q102 — a single forged time cannot wrap the clock (M4b-Q12) or jump it so
     /// far that it freezes statuses; legitimate clocks advance by one per intent, event or
     /// query.
     #[must_use]
     pub fn plausible(&self, v: u64) -> bool {
-        Self::in_range(v) && v.saturating_sub(self.0) <= JUMP
+        v <= u64::MAX - JUMP && v.saturating_sub(self.0) <= JUMP
     }
 
-    /// Whether `v` is at most `u64::MAX - 2^32`, the only check on the clocks and times of a
-    /// push/pull state (gossip.md §12.4), so a fresh node can catch up (ruling M4b-Q102).
-    #[must_use]
-    pub const fn in_range(v: u64) -> bool {
-        v <= u64::MAX - JUMP
+    /// Witnesses a push/pull state clock `v` (gossip.md §12.4 step 1): nothing for 0 or above
+    /// `u64::MAX - 2^32`, otherwise `min(v - 1, clock + 2^32)`.
+    ///
+    /// ruling: M4b-Q105 — one state moves the clock as far as one message can; a node far
+    /// behind catches up over successive push/pulls.
+    pub fn catch_up(&mut self, v: u64) {
+        if v > 0 && v <= u64::MAX - JUMP {
+            self.witness((v - 1).min(self.0.saturating_add(JUMP)));
+        }
     }
 
     /// Unchanged when `v` is below the counter, otherwise `v + 1`.
