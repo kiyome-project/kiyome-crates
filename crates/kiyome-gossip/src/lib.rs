@@ -142,7 +142,9 @@
 //!   every flush, but never past half of `snapshot_size`; it writes alive lines in name order
 //!   up to a quarter of `snapshot_size`, and at most `max_state_entries` names are recorded,
 //!   so the node never writes a file it would refuse at start, at the cost of a shorter
-//!   rejoin list when names are long. Written records are buffered in memory for up to
+//!   rejoin list when names are long. Because names sort first, whoever can create members
+//!   (any sender in a plaintext pool) can fill that quarter with low-sorting names and crowd
+//!   genuine members out of the rejoin list. Written records are buffered in memory for up to
 //!   500 ms; the alive set kept for compaction holds at most `max_state_entries` names.
 //! - **Serf reap and reconnect** (gossip.md §13.6, rulings M4b-Q103, M4b-Q112). A member's own
 //!   tag named by `SerfConfig::reconnect_timeout_tag` sets how long it is kept once failed or

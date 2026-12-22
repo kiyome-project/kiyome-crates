@@ -253,8 +253,10 @@ impl Snapshot {
         self.next_flush = now.saturating_add(FLUSH);
         let fits = self.fits(0);
         if self.broken || !fits {
-            // The compaction below covers the buffered records.
+            // The compaction below covers the buffered records; until one succeeds they exist
+            // only in memory, so `close` must compact too.
             self.buf.clear();
+            self.broken = true;
         } else if self.append().is_err() {
             self.broken = true;
         }
@@ -292,15 +294,16 @@ impl Snapshot {
         self.leaving = true;
         self.state.alive.clear();
         // A partial last line would swallow the `leave`; a compaction writes it.
-        if self.broken || !self.fits(LEAVE.len()) {
-            self.compact()?;
+        let written = if self.broken || !self.fits(LEAVE.len()) {
+            self.compact()
         } else {
             self.buf.extend_from_slice(LEAVE);
-            if let Err(e) = self.append() {
-                self.broken = true;
-                return Err(e);
-            }
-            self.file.sync_all()?;
+            self.append().and_then(|()| self.file.sync_all())
+        };
+        if let Err(e) = written {
+            // The next compaction, at a tick or `close`, writes the `leave`.
+            self.broken = true;
+            return Err(e);
         }
         // Only now: until the line is durable, a tick may still compact.
         self.left = true;

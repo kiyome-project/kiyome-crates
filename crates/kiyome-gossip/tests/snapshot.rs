@@ -273,7 +273,7 @@ fn written_file_never_exceeds_the_size_it_would_refuse() {
     // rulings: M4b-Q114, M4b-Q116 — the node never writes a file it refuses at start.
     let (_dir, path) = file_with(b"");
     let mut limits = SerfLimits::default();
-    limits.snapshot_size = 400;
+    limits.snapshot_size = 512;
     limits.snapshot_min_compact = 1;
     limits.max_state_entries = 3;
     let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
@@ -283,7 +283,7 @@ fn written_file_never_exceeds_the_size_it_would_refuse() {
         snap.record(alive(&format!("n{i}"), "10.0.0.1:7000"));
     }
     snap.tick(S, 5).unwrap();
-    assert!(size() <= 400);
+    assert!(size() <= 512);
     let r = replay(read(&path).as_bytes(), &limits);
     assert_eq!(r.alive.keys().collect::<Vec<_>>(), ["n1", "n2", "n3"]);
     // A burst over the size in one flush window is compacted instead of appended.
@@ -291,7 +291,7 @@ fn written_file_never_exceeds_the_size_it_would_refuse() {
         snap.record(SnapshotRecord::Clock(v));
     }
     snap.tick(2 * S, 3).unwrap();
-    assert!(size() <= 400);
+    assert!(size() <= 512);
     assert_eq!(replay(read(&path).as_bytes(), &limits).clock, 99);
     // Long names: the compacted alive lines stay within a quarter of the size.
     snap.record(SnapshotRecord::NotAlive { name: "n1".into() });
@@ -303,10 +303,51 @@ fn written_file_never_exceeds_the_size_it_would_refuse() {
     for t in 3..10_u32 {
         snap.record(SnapshotRecord::Clock(100 + u64::from(t)));
         snap.tick(t * S, 3).unwrap();
-        assert!(size() <= 400);
+        assert!(size() <= 512);
     }
     snap.close().unwrap();
     assert!(Snapshot::open(&path, &limits).is_ok());
+}
+
+// req: WIRE-002
+#[test]
+fn failed_leave_is_written_by_close() {
+    // ruling: M4b-Q117 — every error in `leave` leaves the next compaction to write it.
+    let pad = format!("# {}\n", "x".repeat(500));
+    let (dir, path) = file_with(format!("clock: 1\n{pad}").as_bytes());
+    let mut limits = SerfLimits::default();
+    limits.snapshot_size = 512;
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    // `leave` does not fit, and its compaction fails while `.compact` is in the way.
+    let compact = dir.path().join("local.snapshot.compact");
+    std::fs::create_dir(&compact).unwrap();
+    assert!(snap.leave().is_err());
+    std::fs::remove_dir(&compact).unwrap();
+    snap.close().unwrap();
+    assert_eq!(
+        read(&path),
+        "clock: 1\nevent-clock: 0\nquery-clock: 0\nleave\n"
+    );
+}
+
+// req: WIRE-002
+#[test]
+fn records_dropped_for_size_are_written_by_close() {
+    // A buffer that does not fit is dropped for a compaction; when that compaction fails,
+    // `close` still compacts, so the records are not lost.
+    let (dir, path) = file_with(b"");
+    let mut limits = SerfLimits::default();
+    limits.snapshot_size = 512;
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    let compact = dir.path().join("local.snapshot.compact");
+    std::fs::create_dir(&compact).unwrap();
+    for v in 0..100 {
+        snap.record(SnapshotRecord::Clock(v));
+    }
+    assert!(snap.tick(S, 0).is_err());
+    std::fs::remove_dir(&compact).unwrap();
+    snap.close().unwrap();
+    assert_eq!(read(&path), "clock: 99\nevent-clock: 0\nquery-clock: 0\n");
 }
 
 // req: WIRE-002
