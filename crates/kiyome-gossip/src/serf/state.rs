@@ -16,7 +16,7 @@ use kiyome_core::rng::{below, shuffle};
 use kiyome_gotypes::duration::parse_go;
 use regex::RegexBuilder;
 
-use super::clock::LamportClock;
+use super::clock::{LamportClock, TOP};
 use super::config::{META_LIMIT, SerfConfig, SerfLimits};
 use super::messages::{
     EventEntry, EventSlot, Filter, JOIN, JoinIntent, LEAVE, LeaveIntent, MemberRecord, QUERY,
@@ -25,6 +25,7 @@ use super::messages::{
     decode_conflict_response, decode_filter, decode_serf, decode_state, encode_conflict_response,
     encode_filter, encode_serf,
 };
+use super::snapshot::{Replay, SnapshotRecord};
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
 use crate::memberlist::{ip_bytes, usable};
@@ -490,6 +491,14 @@ pub struct Serf {
     query_clock: LamportClock,
     /// The minimum accepted event time (gossip.md §13.4).
     event_min_time: u64,
+    /// The minimum accepted query time (gossip.md §13.5, §14).
+    query_min_time: u64,
+    /// Snapshot lines not yet polled (gossip.md §14).
+    snap: VecDeque<SnapshotRecord>,
+    /// The last member, event and query clock values handed to the snapshot.
+    snap_written: [u64; 3],
+    /// The alive set of the replayed snapshot (gossip.md §13.6 rejoin).
+    rejoin: BTreeMap<String, SocketAddr>,
     /// One slot per event time modulo its length (gossip.md §13.4).
     event_buffer: Vec<Option<EventSlot>>,
     event_rate: Rate,
@@ -547,6 +556,10 @@ impl Serf {
             event_clock: clock,
             query_clock: clock,
             event_min_time: 0,
+            query_min_time: 0,
+            snap: VecDeque::new(),
+            snap_written: [0; 3],
+            rejoin: BTreeMap::new(),
             event_buffer: vec![None; cfg.limits.event_buffer],
             event_rate: Rate::new(cfg.limits.event_rate),
             query_buffer: vec![None; cfg.limits.query_buffer],
@@ -591,6 +604,9 @@ impl Serf {
                 let ev = event(member.clone());
                 self.out.push_back(ev);
                 self.down_since.insert(m.name.clone(), now);
+                self.snap.push_back(SnapshotRecord::NotAlive {
+                    name: m.name.clone(),
+                });
             }
             MemberEvent::Update(m) => {
                 if let Some(member) = self.members.get_mut(&m.name) {
@@ -624,6 +640,10 @@ impl Serf {
             }
         };
         let ev = SerfEvent::MemberJoin(member.clone());
+        self.snap.push_back(SnapshotRecord::Alive {
+            name: member.name.clone(),
+            addr: member.addr,
+        });
         self.out.push_back(ev);
     }
 
@@ -713,6 +733,7 @@ impl Serf {
                 });
             }
         }
+        self.snap_clock(1, e.ltime);
         self.out.push_back(SerfEvent::User(UserEventInfo {
             ltime: e.ltime,
             name: e.name.clone(),
@@ -855,6 +876,9 @@ impl Serf {
             return false;
         }
         self.query_clock.witness(q.ltime);
+        if q.ltime < self.query_min_time {
+            return false;
+        }
         let limits = self.cfg.limits;
         let Some(slot) = slot_of(q.ltime, self.query_clock.time(), self.query_buffer.len())
             .and_then(|i| self.query_buffer.get_mut(i))
@@ -912,6 +936,7 @@ impl Serf {
             self.answer_conflict(&req, &q.payload);
         }
         if !q.name.starts_with(INTERNAL_QUERY) {
+            self.snap_clock(2, q.ltime);
             self.out.push_back(SerfEvent::Query(req));
         }
         true
@@ -1527,6 +1552,75 @@ impl Serf {
     /// The next event, oldest first.
     pub fn poll_event(&mut self) -> Option<SerfEvent> {
         self.out.pop_front()
+    }
+
+    /// The next snapshot line (gossip.md §14), oldest first: `alive` and `not-alive` for member
+    /// joins, leaves and failures, the time of each delivered user event or query above the
+    /// last one handed out, and, when none is waiting, the member clock minus 1 if above the
+    /// last one handed out. The caller drains it whether or not it keeps a snapshot.
+    pub fn poll_snapshot(&mut self) -> Option<SnapshotRecord> {
+        if let Some(r) = self.snap.pop_front() {
+            return Some(r);
+        }
+        let clock = self.member_clock.time().saturating_sub(1);
+        (clock > self.snap_written[0]).then(|| {
+            self.snap_written[0] = clock;
+            SnapshotRecord::Clock(clock)
+        })
+    }
+
+    /// Queues the event (`i` 1) or query (`i` 2) clock line for `ltime` when above the last.
+    fn snap_clock(&mut self, i: usize, ltime: u64) {
+        let Some(last) = self.snap_written.get_mut(i).filter(|last| ltime > **last) else {
+            return;
+        };
+        *last = ltime;
+        self.snap.push_back(if i == 1 {
+            SnapshotRecord::EventClock(ltime)
+        } else {
+            SnapshotRecord::QueryClock(ltime)
+        });
+    }
+
+    /// Restores a snapshot replay (gossip.md §12.3, §14): each clock witnesses its value, the
+    /// minimum accepted event and query times become the restored values plus 1, and the
+    /// alive set without the local node, at most `max_state_entries` names, is the rejoin list.
+    ///
+    /// ruling: M4b-Q102 — a value above `u64::MAX - 2^32` is not restored, so a corrupt file
+    /// cannot wrap a clock or leave it where every message is refused. No jump bound applies:
+    /// the file is the node's own and its values passed the M4b-Q102 and M4b-Q105 checks when
+    /// they were witnessed, while a bound relative to the fresh clock would refuse a pool
+    /// clock above 2^32.
+    pub fn restore(&mut self, r: &Replay) {
+        if r.clock <= TOP {
+            self.member_clock.witness(r.clock);
+            self.snap_written[0] = self.snap_written[0].max(r.clock);
+        }
+        if r.event_clock <= TOP {
+            self.event_clock.witness(r.event_clock);
+            self.event_min_time = self.event_min_time.max(r.event_clock + 1);
+            self.snap_written[1] = self.snap_written[1].max(r.event_clock);
+        }
+        if r.query_clock <= TOP {
+            self.query_clock.witness(r.query_clock);
+            self.query_min_time = self.query_min_time.max(r.query_clock + 1);
+            self.snap_written[2] = self.snap_written[2].max(r.query_clock);
+        }
+        self.rejoin = r
+            .alive
+            .iter()
+            .filter(|(name, _)| **name != self.name)
+            .take(self.cfg.limits.max_state_entries)
+            .map(|(name, addr)| (name.clone(), *addr))
+            .collect();
+    }
+
+    /// The rejoin list of the restored snapshot, in random order (gossip.md §13.6).
+    #[must_use]
+    pub fn rejoin_list(&self) -> Vec<(String, SocketAddr)> {
+        let mut list: Vec<_> = self.rejoin.iter().map(|(n, a)| (n.clone(), *a)).collect();
+        shuffle(self.rng.as_ref(), &mut list);
+        list
     }
 
     /// Best-effort datagrams to send (gossip.md §12.1), drained.
