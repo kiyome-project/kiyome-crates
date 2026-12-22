@@ -150,13 +150,12 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
     /// caller is expected to drop it by then). Until that read, a returned value's bytes are also
     /// still in the buffer, so both are counted: while a value is read, the reader needs up to
     /// about twice its size, and one reader may hold up to `2 × (max_value + 8 KiB)`.
-    /// [`take_charge`] hands a returned value's part to the caller instead. When the budget
-    /// cannot cover a read, [`next`] fails with [`ReadError::OverBudget`] at once rather than
+    /// The crate's `take_charge` hands a returned value's part to the caller instead. When the
+    /// budget cannot cover a read, [`next`] fails with [`ReadError::OverBudget`] at once rather than
     /// wait, so readers sharing a budget cannot deadlock on each other. A read takes at most
     /// 8 KiB, which may be buffered before it is counted.
     ///
     /// [`next`]: ValueReader::next
-    /// [`take_charge`]: ValueReader::take_charge
     #[must_use]
     pub fn with_budget(mut self, budget: Arc<Semaphore>) -> Self {
         self.budget = Some(budget);
@@ -189,8 +188,9 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
     /// Hands the caller the budget the last returned value holds, `len` bytes (its length), so
     /// it stays counted while the caller keeps the value. Drops every returned value from the
     /// buffer, as the next read would, and releases the charge of the others: after it the reader
-    /// holds charge only for unread buffered bytes. `None` without a budget.
-    pub fn take_charge(&mut self, len: usize) -> Option<OwnedSemaphorePermit> {
+    /// holds charge only for unread buffered bytes. `None` without a budget, or when `len`
+    /// exceeds the charge held; `len` must be the last value's length.
+    pub(crate) fn take_charge(&mut self, len: usize) -> Option<OwnedSemaphorePermit> {
         self.budget.as_ref()?;
         self.compact();
         let taken = self.held.as_mut()?.split(len);

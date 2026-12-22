@@ -808,14 +808,14 @@ fn held_reply_keeps_its_charge_until_dropped() {
         let pool = budget_pool(&budget);
         let body = bin(24 << 10);
         let held = pool.call_held(ADDR, "Test.Echo", &body).await.unwrap();
-        assert_eq!((held.body(), held.charged()), (&body[..], 24 << 10));
+        assert_eq!((&*held, held.charged()), (&body[..], 24 << 10));
         assert_eq!(budget.available_permits(), 40 << 10);
-        assert_eq!(held.into_body(), body);
+        assert_eq!(held.into_vec(), body);
         assert_eq!(budget.available_permits(), REPLY_BUDGET);
         // Without a budget nothing is charged.
         let pool = Pool::new(TurmoilNet, cfg(plain()));
         let held = pool.call_held(ADDR, "Test.Echo", &BODY).await.unwrap();
-        assert_eq!((held.body(), held.charged()), (&BODY[..], 0));
+        assert_eq!((&*held, held.charged()), (&BODY[..], 0));
         // An error reply holds nothing either.
         let pool = budget_pool(&budget);
         assert!(matches!(
@@ -952,7 +952,19 @@ fn stream_with_bytes_past_its_reply_is_not_reused() {
 
 // req: WIRE-004, ARC-6
 #[test]
-fn closed_session_releases_the_reply_budget() {
+fn stream_with_bytes_past_its_reply_is_not_reused_without_a_budget() {
+    run_liar(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        // ruling: M4c-Q106: the stream is reset, so the next call succeeds on a new one.
+        for _ in 0..2 {
+            assert_eq!(pool.call(ADDR, "Test.Extra", &BODY).await.unwrap(), [0x80]);
+        }
+    });
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn timed_out_call_releases_the_reply_budget_with_its_session() {
     run_plain(|| async {
         let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
         let pool = Pool::new(
