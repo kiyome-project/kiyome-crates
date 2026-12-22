@@ -14,13 +14,15 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Deref;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::codec::{EMPTY_MAP, READ_CHUNK, ReadError, RequestHeader, ResponseHeader, ValueReader};
@@ -78,13 +80,70 @@ pub struct BodyDeadline {
     pub text: String,
 }
 
+/// A request body: the raw msgpack bytes and the budget permits they were read with (ruling:
+/// M4c-Q88). The permits stay counted against [`SessionConfig::budget`] (or the session's own)
+/// until the body is released or dropped, so a router that holds a large body for long should
+/// release it once decoded.
+pub struct Body {
+    bytes: Vec<u8>,
+    charge: Option<OwnedSemaphorePermit>,
+}
+
+impl Body {
+    /// A body that holds no permits.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            charge: None,
+        }
+    }
+
+    /// Returns its permits to the budget; the bytes stay.
+    pub fn release(&mut self) {
+        self.charge = None;
+    }
+
+    /// The permits it holds: its length until released, 0 without a budget.
+    pub fn charged(&self) -> usize {
+        self.charge
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits)
+    }
+
+    /// The bytes; the permits are released.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Deref for Body {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Its length and charge, not its bytes.
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Body")
+            .field("len", &self.bytes.len())
+            .field("charged", &self.charged())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The product's method table and handlers.
 pub trait Router: Clone + Send + Sync + 'static {
-    /// Answers one call. `body` is the raw msgpack request body.
+    /// Answers one call. `body` is the raw msgpack request body, with its budget charge. The
+    /// call is dropped when the client resets the stream during it (ruling: M4c-Q89).
     fn call(
         &self,
         method: String,
-        body: Vec<u8>,
+        body: Body,
         peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send;
 }
@@ -99,10 +158,13 @@ const SESSION_MAX_STREAMS: usize = {
 /// Limits, codec options and the stream report from the product (M4-Q2, M4-Q4, M4-Q5).
 ///
 /// Memory per session: each stream's reader buffers up to one value plus one 8 KiB read, and
-/// until its next read it still holds the values it returned from that buffer, whose copies the
-/// router has (up to `2 × (max_value + 8 KiB)` in all). yamux buffers up to a 256 KiB window per
-/// stream. A call's `ServiceMethod` is held outside the budget: decoded while the body arrives,
-/// the router's copy and the reply header, up to `3 × max_header` per stream.
+/// while it reads a value it also holds the copy it returns, so a read needs up to about twice
+/// the value (up to `2 × (max_value + 8 KiB)` in all). The body's charge then goes to the router
+/// with the [`Body`] and stays counted until the router releases or drops it (ruling: M4c-Q88).
+/// During a router call the reader buffers at most `max_header` more bytes, charged like any
+/// read (ruling: M4c-Q103). yamux buffers up to a 256 KiB window per stream. A call's
+/// `ServiceMethod` is held outside the budget: decoded while the body arrives, the router's copy
+/// and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
 /// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
 /// being written. With a shared `budget` of B bytes, sessions together buffer at most about
@@ -122,9 +184,11 @@ pub struct SessionConfig {
     /// The most streams open at once, 1 to 65536 (16383 on 32-bit); anything else is refused
     /// with [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
     /// 0.14.1 answers the extra stream with a go-away, and [`serve_session`] then returns
-    /// `Ok(())` as for a client close. A stream the client reset keeps its slot until its
-    /// router call returns, so a client that resets streams and opens new ones can go over the
-    /// limit too. Default 256.
+    /// `Ok(())` as for a client close. A stream the client resets during a router call ends at
+    /// once and drops the call (ruling: M4c-Q89). One whose read during that call stopped (after
+    /// the client's FIN, `max_header` pipelined bytes or a read error; ruling: M4c-Q103) no
+    /// longer sees a reset and keeps its slot until its call returns, so a client that resets
+    /// such streams and opens new ones can go over the limit too. Default 256.
     pub max_streams: usize,
     /// The bytes all streams of a session may buffer together. A stream whose read the budget
     /// cannot cover is closed with [`ReadError::OverBudget`] (it does not wait). At least
@@ -231,6 +295,10 @@ pub enum StreamClosed {
     /// Writing the reply failed.
     #[error("write: {0}")]
     Write(io::Error),
+    /// The client reset the stream while its call ran, and the call was dropped (ruling:
+    /// M4c-Q89).
+    #[error("cancelled: the client reset the stream during the call")]
+    Cancelled,
     /// The router panicked: the payload when it is a string, else "non-string panic payload".
     #[error("router panicked: {0}")]
     Panicked(String),
@@ -254,7 +322,9 @@ pub enum SessionError {
 /// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
-/// of the [module docs](self). Opening more than `max_streams` streams ends the session, and so
+/// of the [module docs](self). A client's reset during a call drops the call and ends its stream
+/// with [`StreamClosed::Cancelled`]; a FIN does not, and the reply is still written (ruling:
+/// M4c-Q89). Opening more than `max_streams` streams ends the session, and so
 /// does `idle_timeout` without an open stream; both return `Ok(())`. A drained session
 /// ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
 /// session returns normally, every stream task has ended. When the future is dropped (the
@@ -371,17 +441,13 @@ fn ended(
 }
 
 /// Answers the calls of one stream in order until it ends; returns why the server closed it.
-fn serve_stream<S, R>(
-    io: S,
+fn serve_stream<R: Router>(
+    io: Compat<yamux::Stream>,
     peer: SocketAddr,
     router: R,
     cfg: &SessionConfig,
     budget: Arc<Semaphore>,
-) -> impl Future<Output = Option<StreamClosed>> + Send + 'static
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    R: Router,
-{
+) -> impl Future<Output = Option<StreamClosed>> + Send + 'static {
     let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
     let deadline = cfg.body_deadline.clone();
     let draining = cfg.draining.clone().unwrap_or_default();
@@ -411,7 +477,16 @@ where
                 None => Ok(values.next().await),
             };
             let reply = match body {
-                Ok(Ok(Some(body))) => router.call(head.service_method.clone(), body, peer).await,
+                Ok(Ok(Some(bytes))) => {
+                    // ruling: M4c-Q88: the router holds the body's charge.
+                    let charge = values.take_charge(bytes.len());
+                    let body = Body { bytes, charge };
+                    let call = router.call(head.service_method.clone(), body, peer);
+                    match watch(&mut values, max_header, call).await {
+                        Some(reply) => reply,
+                        None => break Some(StreamClosed::Cancelled),
+                    }
+                }
                 Ok(Ok(None)) => break Some(StreamClosed::Read(ReadError::Truncated)),
                 Ok(Err(e)) => break Some(StreamClosed::Read(e)),
                 Err(late) => Err(late),
@@ -451,5 +526,28 @@ where
         // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
         let _ = values.get_mut().shutdown().await;
         closed
+    }
+}
+
+/// Runs a router call while reading the stream to see a reset (ruling: M4c-Q89); `None` when
+/// the client reset it and the call was dropped. The read does not scan values: it buffers at
+/// most `limit` bytes, a pipelined next header, then stops until the reply (ruling: M4c-Q103).
+async fn watch(
+    values: &mut ValueReader<Compat<yamux::Stream>>,
+    limit: usize,
+    call: impl Future<Output = Reply>,
+) -> Option<Reply> {
+    let mut call = pin!(call);
+    let mut reading = true;
+    loop {
+        tokio::select! {
+            reply = &mut call => return Some(reply),
+            filled = values.fill(limit), if reading => match filled {
+                // yamux 0.14.1 reads a reset as EOF, like a FIN: only `is_closed` tells them apart.
+                Ok(true) if values.get_mut().get_ref().is_closed() => return None,
+                // A FIN, a full buffer or a read error (left for the next read to meet again).
+                _ => reading = false,
+            },
+        }
     }
 }

@@ -14,16 +14,16 @@ use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
-    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve,
-    serve_session,
+    Body, BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble,
+    ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial,
+    serve, serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, config, table, tls_config};
@@ -42,16 +42,34 @@ const BODY: [u8; 4] = [0x81, 0xa1, b'K', 0x07];
 #[derive(Clone)]
 struct TestRouter;
 
+/// Set when a `Test.Guard` call starts, and when it is dropped (only one test calls it).
+static GUARD_STARTED: AtomicBool = AtomicBool::new(false);
+static GUARD_DROPPED: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`GUARD_DROPPED`] when dropped.
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        GUARD_DROPPED.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Router for TestRouter {
-    async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
+    async fn call(&self, method: String, body: Body, _peer: SocketAddr) -> Reply {
         match method.as_str() {
             "PreparedQuery.Get" => Err("Query not found".into()),
             "Test.Slow" => {
                 sleep(Duration::from_secs(1)).await;
-                Ok(body)
+                Ok(body.into_vec())
             }
             "Test.Hang" => std::future::pending().await,
-            _ => Ok(body),
+            "Test.Guard" => {
+                let _guard = Guard;
+                GUARD_STARTED.store(true, Ordering::SeqCst);
+                std::future::pending().await
+            }
+            _ => Ok(body.into_vec()),
         }
     }
 }
@@ -474,6 +492,29 @@ fn timed_out_call_discards_its_stream() {
     assert_eq!(sorted(&conns[0].syn), [1, 3]);
     // Which stream the hanging call got depends on scheduling; it is the one reset.
     assert_eq!(conns[0].rst.len(), 1, "the timed-out stream is reset");
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn dropped_pool_call_cancels_the_router_call() {
+    run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        let started = async {
+            while !GUARD_STARTED.load(Ordering::SeqCst) {
+                sleep(TICK).await;
+            }
+        };
+        tokio::select! {
+            r = pool.call(ADDR, "Test.Guard", &BODY) => panic!("{r:?}"),
+            () = started => {}
+        }
+        // ruling: M4c-Q89: the dropped call's stream is reset, and the server drops the call.
+        sleep(10 * TICK).await;
+        assert!(
+            GUARD_DROPPED.load(Ordering::SeqCst),
+            "the router call is dropped"
+        );
+    });
 }
 
 // req: WIRE-004

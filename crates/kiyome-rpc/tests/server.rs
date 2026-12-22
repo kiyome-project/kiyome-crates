@@ -22,7 +22,7 @@ mod support;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    BodyDeadline, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError, Reply,
+    Body, BodyDeadline, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError, Reply,
     RequestHeader, ResponseHeader, Router, SessionConfig, SessionError, StreamClosed, StreamReport,
     ValueReader, serve, serve_session,
 };
@@ -80,6 +80,17 @@ const LONG: Duration = Duration::from_secs(60);
 #[derive(Clone, Default)]
 struct TestRouter {
     calls: Arc<Mutex<Vec<Call>>>,
+    /// `Test.Guard` calls dropped.
+    dropped: Arc<AtomicUsize>,
+}
+
+/// Counts its drop.
+struct OnDrop(Arc<AtomicUsize>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// A call the router saw: method and body.
@@ -105,33 +116,57 @@ impl Router for TestRouter {
     fn call(
         &self,
         method: String,
-        body: Vec<u8>,
+        mut body: Body,
         _peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send {
         self.calls
             .lock()
             .unwrap()
-            .push((method.clone(), body.clone()));
+            .push((method.clone(), body.to_vec()));
+        let dropped = Arc::clone(&self.dropped);
         async move {
             match method.as_str() {
                 "PreparedQuery.Get" => Err("Query not found".into()),
                 "Test.End" => Err(ErrorReply::end("x")),
                 "Test.Slow" => {
                     sleep(Duration::from_secs(10)).await;
-                    Ok(body)
+                    Ok(body.into_vec())
+                }
+                "Test.Sleep1" => {
+                    sleep(Duration::from_secs(1)).await;
+                    Ok(body.into_vec())
                 }
                 "Test.Sleep2" => {
                     sleep(Duration::from_secs(2)).await;
-                    Ok(body)
+                    Ok(body.into_vec())
                 }
                 "Test.Sleep30" => {
                     sleep(Duration::from_secs(30)).await;
-                    Ok(body)
+                    Ok(body.into_vec())
+                }
+                // Holds the body, and its charge, for 1 s.
+                "Test.Keep" => {
+                    assert_eq!(body.charged(), body.len());
+                    sleep(Duration::from_secs(1)).await;
+                    drop(body);
+                    Ok(EMPTY_MAP.to_vec())
+                }
+                // Releases the charge, then holds the bytes for 1 s.
+                "Test.Release" => {
+                    body.release();
+                    assert_eq!(body.charged(), 0);
+                    sleep(Duration::from_secs(1)).await;
+                    drop(body);
+                    Ok(EMPTY_MAP.to_vec())
+                }
+                "Test.Guard" => {
+                    let _guard = OnDrop(dropped);
+                    std::future::pending().await
                 }
                 "Test.Hang" => std::future::pending().await,
                 "Test.Panic" => panic!("boom"),
                 "Test.PanicAny" => std::panic::panic_any(42_u32),
-                _ => Ok(body),
+                _ => Ok(body.into_vec()),
             }
         }
     }
@@ -346,7 +381,7 @@ fn reader(data: &[u8], max: usize) -> ValueReader<Chunks> {
     ValueReader::new(chunks, max)
 }
 
-type Body = BTreeMap<String, (Vec<u64>, String, i64, bool, f64, Option<Vec<u8>>)>;
+type Payload = BTreeMap<String, (Vec<u64>, String, i64, bool, f64, Option<Vec<u8>>)>;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
@@ -372,7 +407,7 @@ proptest! {
     ) {
         let head = RequestHeader { seq, service_method: method };
         let head_bytes = kiyome_codec::to_vec(&head).unwrap();
-        let body: Body = body;
+        let body: Payload = body;
         let body_bytes = kiyome_codec::to_vec(&body).unwrap();
         let data = [head_bytes.clone(), body_bytes.clone()].concat();
         let mut r = ValueReader::new(Chunks { data, sizes, pos: 0, i: 0 }, 1 << 20);
@@ -1271,6 +1306,176 @@ async fn stream_reports_name_each_close() {
     );
     let mut u = client.stream().await;
     assert_eq!(u.call(5, "Test.Echo", &EMPTY_MAP).await.0.seq, 5);
+}
+
+/// A msgpack bin32 value of `len` bytes in all.
+fn bin32(len: usize) -> Vec<u8> {
+    let mut v = vec![0xc6];
+    v.extend_from_slice(&u32::try_from(len - 5).unwrap().to_be_bytes());
+    v.resize(len, b'x');
+    v
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn body_charge_follows_the_router() {
+    const MIB: usize = 1 << 20;
+    let shared = Arc::new(tokio::sync::Semaphore::new(MIB));
+    let cfg = SessionConfig {
+        max_value: 400 << 10,
+        budget: Some(Arc::clone(&shared)),
+        ..CFG
+    };
+    let (client, _server) = session(TestRouter::default(), cfg);
+    let body = bin32(300 << 10);
+    for (seq, method) in [(1, "Test.Keep"), (2, "Test.Release")] {
+        let mut s = client.stream().await;
+        s.send(seq, method, &body).await;
+        // The call runs for 1 s.
+        sleep(Duration::from_millis(500)).await;
+        let available = shared.available_permits();
+        if method == "Test.Keep" {
+            assert!(available <= MIB - (300 << 10), "{method}: {available}");
+        } else {
+            assert_eq!(available, MIB, "{method}");
+        }
+        assert_eq!(s.recv().await, (ok(seq, method), EMPTY_MAP.to_vec()));
+        assert_eq!(shared.available_permits(), MIB, "{method}: after the call");
+    }
+}
+
+// req: WIRE-004
+#[test]
+fn body_without_a_budget_holds_no_charge() {
+    let mut body = Body::new(vec![0x80]);
+    assert_eq!((body.charged(), &body[..]), (0, &[0x80][..]));
+    body.release();
+    assert_eq!(format!("{body:?}"), "Body { len: 1, charged: 0, .. }");
+    assert_eq!(body.into_vec(), [0x80]);
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn reset_stream_cancels_the_router_call() {
+    let router = TestRouter::default();
+    let (cfg, reports) = reporting(SessionConfig {
+        max_streams: 2,
+        ..CFG
+    });
+    let (client, _server) = session(router.clone(), cfg);
+    let mut a = client.stream().await;
+    a.send(1, "Test.Guard", &EMPTY_MAP).await;
+    router.wait_calls(1).await;
+    let mut b = client.stream().await;
+    assert_eq!(b.call(2, "Test.Echo", &EMPTY_MAP).await.0.seq, 2);
+    // rpc.md §2: a yamux client resets a stream by dropping it (RST, flags 0x8).
+    drop(a);
+    sleep(TICK).await;
+    assert_eq!(
+        router.dropped.load(Ordering::SeqCst),
+        1,
+        "the call is dropped"
+    );
+    {
+        let r = reports.lock().unwrap();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            matches!(r[0].closed, Some(StreamClosed::Cancelled)),
+            "{r:?}"
+        );
+    }
+    // The other stream is still served, and the reset one gave its slot back.
+    assert_eq!(b.call(3, "Test.Echo", &EMPTY_MAP).await.0.seq, 3);
+    let mut c = client.stream().await;
+    assert_eq!(c.call(4, "Test.Echo", &EMPTY_MAP).await.0.seq, 4);
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn fin_during_a_call_still_gets_the_reply() {
+    let (client, _server) = session(TestRouter::default(), CFG);
+    let mut s = client.stream().await;
+    let start = Instant::now();
+    s.send(1, "Test.Sleep1", &[0x01]).await;
+    s.0.get_mut().shutdown().await.unwrap();
+    assert_eq!(s.recv().await, (ok(1, "Test.Sleep1"), vec![0x01]));
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    s.fin().await;
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn pipelined_request_during_a_call_is_answered_after_it() {
+    let (client, _server) = session(TestRouter::default(), CFG);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Sleep1", &[0x01]).await;
+    sleep(Duration::from_millis(100)).await;
+    s.send(2, "Test.Echo", &[0x02]).await;
+    assert_eq!(s.recv().await, (ok(1, "Test.Sleep1"), vec![0x01]));
+    assert_eq!(s.recv().await, (ok(2, "Test.Echo"), vec![0x02]));
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn pipelining_during_a_call_buffers_at_most_max_header() {
+    const BUDGET: usize = 4 << 20;
+    let shared = Arc::new(tokio::sync::Semaphore::new(BUDGET));
+    let cfg = SessionConfig {
+        max_value: 64 << 10,
+        budget: Some(Arc::clone(&shared)),
+        ..CFG
+    };
+    let (client, _server) = session(TestRouter::default(), cfg.clone());
+    let mut s = client.stream().await;
+    s.send(1, "Test.Sleep1", &EMPTY_MAP).await;
+    // ruling: M4c-Q103: 1 MiB written during the call; the write stalls once unread.
+    let _ = timeout(Duration::from_millis(500), s.send_raw(&vec![0; 1 << 20])).await;
+    let held = BUDGET - shared.available_permits();
+    assert!(
+        held <= EMPTY_MAP.len() + cfg.max_header + 8 * 1024,
+        "{held}"
+    );
+    assert_eq!(s.recv().await, (ok(1, "Test.Sleep1"), EMPTY_MAP.to_vec()));
+}
+
+/// A bare yamux server: its inbound streams, from a connection driven on its own task.
+fn bare_server(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) -> mpsc::UnboundedReceiver<yamux::Stream> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut conn =
+        yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Server);
+    tokio::spawn(async move {
+        while let Some(Ok(s)) = poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+            let _ = tx.send(s);
+        }
+    });
+    rx
+}
+
+// req: ARC-6
+// yamux 0.14.1 reads a reset like a FIN, as EOF; only `Stream::is_closed` tells them apart
+// (ruling: M4c-Q89). A yamux bump that changes this fails here first.
+#[tokio::test(start_paused = true)]
+async fn reset_reads_as_eof_with_the_stream_closed() {
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let client = Client::new(a);
+    let mut inbound = bare_server(b);
+    for reset in [true, false] {
+        let mut s = client.stream().await;
+        s.send_raw(&EMPTY_MAP).await;
+        let mut t = inbound.recv().await.unwrap().compat();
+        let mut byte = [0];
+        t.read_exact(&mut byte).await.unwrap();
+        if reset {
+            // rpc.md §2: dropping a yamux stream sends RST (flags 0x8).
+            drop(s);
+        } else {
+            s.0.get_mut().shutdown().await.unwrap();
+        }
+        assert_eq!(t.read(&mut byte).await.unwrap(), 0, "reset: {reset}");
+        assert_eq!(t.get_ref().is_closed(), reset);
+    }
 }
 
 /// Serves each connection as a session that drains with the listener.
