@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use kiyome_codec::Value;
 use kiyome_rpc::{
-    Action, Body, Closed, Conn, DispatchTable, Handler, Reply, Report, Router, SessionConfig,
-    TokioNet, serve, serve_session,
+    Action, Closed, Conn, DispatchTable, Handler, Reply, Report, Router, SessionConfig, TokioNet,
+    serve, serve_session,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -68,10 +68,10 @@ impl Router for EchoRouter {
     fn call(
         &self,
         _method: String,
-        body: Body,
+        body: Vec<u8>,
         _peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send {
-        std::future::ready(Ok(body.into_vec()))
+        std::future::ready(Ok(body))
     }
 }
 

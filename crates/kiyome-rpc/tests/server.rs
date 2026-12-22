@@ -116,6 +116,15 @@ impl Router for TestRouter {
     fn call(
         &self,
         method: String,
+        body: Vec<u8>,
+        peer: SocketAddr,
+    ) -> impl Future<Output = Reply> + Send {
+        self.call_body(method, Body::new(body), peer)
+    }
+
+    fn call_body(
+        &self,
+        method: String,
         mut body: Body,
         _peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send {
@@ -1352,6 +1361,41 @@ fn body_without_a_budget_holds_no_charge() {
     body.release();
     assert_eq!(format!("{body:?}"), "Body { len: 1, charged: 0, .. }");
     assert_eq!(body.into_vec(), [0x80]);
+}
+
+/// A router written for `Router::call` alone (the v0.7.0 shape).
+#[derive(Clone, Default)]
+struct CallOnly {
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Router for CallOnly {
+    async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
+        match method.as_str() {
+            "Test.Err" => Err("nope".into()),
+            "Test.Guard" => {
+                let _guard = OnDrop(Arc::clone(&self.dropped));
+                std::future::pending().await
+            }
+            _ => Ok(body),
+        }
+    }
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn call_only_router_answers_errors_and_is_cancelled() {
+    // ruling: M4c-Q107
+    let router = CallOnly::default();
+    let (client, _server) = session(router.clone(), CFG);
+    let mut a = client.stream().await;
+    a.send(1, "Test.Guard", &EMPTY_MAP).await;
+    let mut b = client.stream().await;
+    assert_eq!(b.call(2, "Test.Echo", &EMPTY_MAP).await.0.seq, 2);
+    assert_eq!(b.call(3, "Test.Err", &EMPTY_MAP).await.0.error, "nope");
+    drop(a);
+    sleep(TICK).await;
+    assert_eq!(router.dropped.load(Ordering::SeqCst), 1);
 }
 
 // req: WIRE-004, ARC-6
