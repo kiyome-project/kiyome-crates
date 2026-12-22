@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use kiyome_core::Clock;
 
@@ -85,6 +86,16 @@ impl Delegate for SerfDelegate {
     fn notify_event(&self, ev: &MemberEvent) {
         let now = self.clock.monotonic();
         self.with(|s| s.on_member_event(ev, now));
+    }
+
+    /// The local coordinate (gossip.md §15.3).
+    fn ack_payload(&self) -> Vec<u8> {
+        self.with(|s| s.ack_payload())
+    }
+
+    /// Routes to [`Serf::on_ping_complete`] (gossip.md §15.3, §15.6).
+    fn notify_ping_complete(&self, node: &Member, rtt: Duration, payload: &[u8]) {
+        self.with(|s| s.on_ping_complete(&node.name, rtt, payload));
     }
 
     fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
