@@ -155,6 +155,7 @@
 
 mod awareness;
 mod config;
+mod coordinate;
 mod frame;
 mod keyring;
 mod limits;
@@ -191,6 +192,10 @@ pub mod internals {
         encode_push_pull, merge_peers, parse_join_addr, stream_reply_for_error, verify_push_pull,
     };
 
+    /// Vivaldi network coordinates (gossip.md §15).
+    pub mod coordinate {
+        pub use crate::coordinate::*;
+    }
     /// Awareness (gossip.md §10.4).
     pub mod awareness {
         pub use crate::awareness::*;

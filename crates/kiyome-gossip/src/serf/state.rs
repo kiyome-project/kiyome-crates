@@ -28,6 +28,9 @@ use super::messages::{
 use super::snapshot::{Replay, SnapshotRecord};
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
+use crate::coordinate::{
+    Coordinate, CoordinateClient, CoordinateConfig, decode_ack_payload, encode_ack_payload,
+};
 use crate::memberlist::{ip_bytes, usable};
 use crate::members::{Member, MemberEvent, ip_from};
 use crate::queue::{BroadcastId, BroadcastQueue};
@@ -540,6 +543,11 @@ pub struct Serf {
     next_queue_check: Duration,
     next_reap: Duration,
     next_reconnect: Duration,
+    /// The local coordinate (gossip.md §15), with the reference's default configuration.
+    coord: CoordinateClient,
+    /// The latest coordinate of each member (§15.6): at most one per member of `members`,
+    /// dropped on erase (ruling M4b-Q82).
+    coords: BTreeMap<String, Coordinate>,
 }
 
 impl Serf {
@@ -560,6 +568,8 @@ impl Serf {
         Self {
             name,
             lifecycle: Lifecycle::Alive,
+            // gossip.md §15: the library default, which Consul does not change.
+            coord: CoordinateClient::new(CoordinateConfig::default(), Arc::clone(&rng)),
             rng,
             gossip_interval: ml.gossip_interval,
             member_clock: clock,
@@ -594,6 +604,7 @@ impl Serf {
             next_queue_check: now.saturating_add(t.queue_check_interval),
             next_reap: now.saturating_add(t.reap_interval),
             next_reconnect: now.saturating_add(t.reconnect_interval),
+            coords: BTreeMap::new(),
             cfg,
         }
     }
@@ -1447,6 +1458,9 @@ impl Serf {
     fn erase(&mut self, name: &str) {
         self.prunes.remove(name);
         self.down_since.remove(name);
+        // ruling: M4b-Q82 — the latency filter and cached coordinate go with the member.
+        self.coords.remove(name);
+        self.coord.forget(name);
         self.out
             .extend(self.members.remove(name).map(SerfEvent::MemberReap));
     }
@@ -1551,6 +1565,43 @@ impl Serf {
     #[must_use]
     pub fn member(&self, name: &str) -> Option<&SerfMember> {
         self.members.get(name)
+    }
+
+    /// The local coordinate (gossip.md §15).
+    #[must_use]
+    pub fn coordinate(&self) -> Coordinate {
+        self.coord.get().clone()
+    }
+
+    /// The latest coordinate of `name`, the local one for the local node (gossip.md §15.6).
+    #[must_use]
+    pub fn coordinate_of(&self, name: &str) -> Option<Coordinate> {
+        if name == self.name {
+            return Some(self.coordinate());
+        }
+        self.coords.get(name).cloned()
+    }
+
+    /// The payload of an ack: the current local coordinate (gossip.md §15.3).
+    #[must_use]
+    pub fn ack_payload(&self) -> Vec<u8> {
+        encode_ack_payload(self.coord.get())
+    }
+
+    /// A direct ack from `node` arrived after `rtt` with `payload` (gossip.md §15.3; ruling
+    /// M4b-Q70). Only a member of the table, not the local node, is sampled and cached, so the
+    /// cache and the latency filters hold at most one entry per member. A payload that does
+    /// not decode or a sample the update rejects changes nothing (§15.3, §15.4).
+    pub fn on_ping_complete(&mut self, node: &str, rtt: Duration, payload: &[u8]) {
+        if node == self.name || !self.members.contains_key(node) {
+            return;
+        }
+        let Some(c) = decode_ack_payload(payload) else {
+            return;
+        };
+        if self.coord.update(node, &c, rtt).is_ok() {
+            self.coords.insert(node.to_owned(), c);
+        }
     }
 
     /// Sets the local tags and returns the meta to hand memberlist: `[0xff]` + the map
