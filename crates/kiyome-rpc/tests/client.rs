@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    Body, BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble,
-    ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial,
-    serve, serve_session,
+    BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
+    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve,
+    serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, config, table, tls_config};
@@ -58,14 +58,14 @@ impl Drop for Guard {
 }
 
 impl Router for TestRouter {
-    async fn call(&self, method: String, body: Body, _peer: SocketAddr) -> Reply {
+    async fn call(&self, method: String, body: Vec<u8>, _peer: SocketAddr) -> Reply {
         match method.as_str() {
             "PreparedQuery.Get" => Err("Query not found".into()),
             // A reply header of over 2 KiB.
             "Test.BigError" => Err("x".repeat(2 << 10).into()),
             "Test.Slow" => {
                 sleep(Duration::from_secs(1)).await;
-                Ok(body.into_vec())
+                Ok(body)
             }
             "Test.Hang" => std::future::pending().await,
             "Test.Guard" => {
@@ -73,7 +73,7 @@ impl Router for TestRouter {
                 GUARD_STARTED.store(true, Ordering::SeqCst);
                 std::future::pending().await
             }
-            _ => Ok(body.into_vec()),
+            _ => Ok(body),
         }
     }
 }

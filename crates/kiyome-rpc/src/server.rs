@@ -138,8 +138,28 @@ impl fmt::Debug for Body {
 }
 
 /// The product's method table and handlers.
+///
+/// The session calls [`call_body`](Router::call_body), whose default forwards to
+/// [`call`](Router::call), so a router written for `call` alone keeps working
+/// (ruling: M4c-Q107).
 pub trait Router: Clone + Send + Sync + 'static {
-    /// Answers one call. `body` is the raw msgpack request body, with its budget charge.
+    /// Answers one call; the compatibility path, planned for removal once both products
+    /// implement [`call_body`](Router::call_body). `body` is the raw msgpack request body.
+    ///
+    /// Reached through the default `call_body`, which takes the bytes with [`Body::into_vec`]:
+    /// the body's budget charge is released then, before this method runs, so a router that
+    /// implements only `call` holds its request bytes outside the listener budget while it works
+    /// (as in `v0.7.0`, where the reader's copy was dropped before the call). Cancel-safety is
+    /// as for `call_body`.
+    fn call(
+        &self,
+        method: String,
+        body: Vec<u8>,
+        peer: SocketAddr,
+    ) -> impl Future<Output = Reply> + Send;
+
+    /// Answers one call; the session always calls this. `body` is the raw msgpack request body,
+    /// with its budget charge. The default calls [`call`](Router::call) with `body.into_vec()`.
     ///
     /// The returned future may be dropped at any `.await`: the session drops it when the client
     /// resets the stream during the call (ruling: M4c-Q89), so keep state that must survive (a
@@ -148,12 +168,15 @@ pub trait Router: Clone + Send + Sync + 'static {
     /// client's FIN, once `max_header` bytes are buffered, or after a read error (ruling:
     /// M4c-Q103). A [`Body`] moved out of the call (into a spawned task, say) keeps its charge
     /// until it is released or dropped, even after the call itself was dropped.
-    fn call(
+    // ruling: M4c-Q107
+    fn call_body(
         &self,
         method: String,
         body: Body,
         peer: SocketAddr,
-    ) -> impl Future<Output = Reply> + Send;
+    ) -> impl Future<Output = Reply> + Send {
+        self.call(method, body.into_vec(), peer)
+    }
 }
 
 /// The most streams a session may allow at once: 65536, or fewer where a window of
@@ -339,7 +362,7 @@ pub enum SessionError {
 /// reply is still written (ruling: M4c-Q89). A reset is not seen once the stream's read during
 /// the call has stopped: after a FIN, once `max_header` bytes are buffered, or after a read error
 /// (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved out of the call
-/// keeps its charge until released or dropped ([`Router::call`]). Opening more than
+/// keeps its charge until released or dropped ([`Router::call_body`]). Opening more than
 /// `max_streams` streams ends the session, and so does `idle_timeout` without an open stream;
 /// both return `Ok(())`. A drained session ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
 /// session returns normally, every stream task has ended. When the future is dropped (the
@@ -496,7 +519,7 @@ fn serve_stream<R: Router>(
                     // ruling: M4c-Q88: the router holds the body's charge.
                     let charge = values.take_charge(bytes.len());
                     let body = Body { bytes, charge };
-                    let call = router.call(head.service_method.clone(), body, peer);
+                    let call = router.call_body(head.service_method.clone(), body, peer);
                     match watch(&mut values, max_header, call).await {
                         Some(reply) => reply,
                         None => break Some(StreamClosed::Cancelled),
