@@ -269,6 +269,48 @@ fn compaction_grows_with_the_last_compacted_size() {
 
 // req: WIRE-002
 #[test]
+fn written_file_never_exceeds_the_size_it_would_refuse() {
+    // rulings: M4b-Q114, M4b-Q116 — the node never writes a file it refuses at start.
+    let (_dir, path) = file_with(b"");
+    let mut limits = SerfLimits::default();
+    limits.snapshot_size = 400;
+    limits.snapshot_min_compact = 1;
+    limits.max_state_entries = 3;
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    let size = || std::fs::metadata(&path).unwrap().len();
+    // At most `max_state_entries` names are recorded.
+    for i in 1..=5_u8 {
+        snap.record(alive(&format!("n{i}"), "10.0.0.1:7000"));
+    }
+    snap.tick(S, 5).unwrap();
+    assert!(size() <= 400);
+    let r = replay(read(&path).as_bytes(), &limits);
+    assert_eq!(r.alive.keys().collect::<Vec<_>>(), ["n1", "n2", "n3"]);
+    // A burst over the size in one flush window is compacted instead of appended.
+    for v in 0..100 {
+        snap.record(SnapshotRecord::Clock(v));
+    }
+    snap.tick(2 * S, 3).unwrap();
+    assert!(size() <= 400);
+    assert_eq!(replay(read(&path).as_bytes(), &limits).clock, 99);
+    // Long names: the compacted alive lines stay within a quarter of the size.
+    snap.record(SnapshotRecord::NotAlive { name: "n1".into() });
+    snap.record(SnapshotRecord::NotAlive { name: "n2".into() });
+    snap.record(SnapshotRecord::NotAlive { name: "n3".into() });
+    for i in 1..=3_u8 {
+        snap.record(alive(&format!("{i}{}", "x".repeat(60)), "10.0.0.1:7000"));
+    }
+    for t in 3..10_u32 {
+        snap.record(SnapshotRecord::Clock(100 + u64::from(t)));
+        snap.tick(t * S, 3).unwrap();
+        assert!(size() <= 400);
+    }
+    snap.close().unwrap();
+    assert!(Snapshot::open(&path, &limits).is_ok());
+}
+
+// req: WIRE-002
+#[test]
 fn snapshot_path_must_be_a_regular_file() {
     // ruling: M4b-Q114
     let dir = tempfile::tempdir().unwrap();
