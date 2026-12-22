@@ -394,27 +394,97 @@ fn merging_state_witnesses_each_clock_minus_one() {
     };
     s.merge_remote_state(&push_pull(st), false, S);
     assert_eq!(clocks(&s), (10, 20, 1));
-    // ruling: M4b-Q102 — no jump check, so a fresh node catches up with clocks at 2^33.
+    // ruling: M4b-Q105 — a fresh node (clocks at 1) catches up with clocks at 2^33 in two
+    // merges: `min(v - 1, clock + 2^32)` each time.
     let far = 1u64 << 33;
     let mut fresh = serf();
-    let st = SerfPushPull {
+    let st = push_pull(SerfPushPull {
         ltime: far,
         event_ltime: far,
         query_ltime: far,
         ..SerfPushPull::default()
-    };
-    fresh.merge_remote_state(&push_pull(st), false, S);
+    });
+    fresh.merge_remote_state(&st, false, S);
+    let half = (1 << 32) + 2;
+    assert_eq!(clocks(&fresh), (half, half, half));
+    fresh.merge_remote_state(&st, false, S);
     assert_eq!(clocks(&fresh), (far, far, far));
-    // Values above `u64::MAX - 2^32` are refused; `u64::MAX - 2^32` itself is witnessed.
+}
+
+// req: WIRE-002
+#[test]
+fn forged_state_clocks_move_by_at_most_2_pow_32() {
+    // ruling: M4b-Q105 — the witnessed value is at most `clock + 2^32`, as for one message.
     let top = u64::MAX - (1 << 32);
+    let mut s = serf();
     let st = SerfPushPull {
-        ltime: top + 1,
+        ltime: top,
         event_ltime: top,
-        query_ltime: u64::MAX,
+        query_ltime: top,
         ..SerfPushPull::default()
     };
-    fresh.merge_remote_state(&push_pull(st), false, S);
-    assert_eq!(clocks(&fresh), (far, top, far));
+    s.merge_remote_state(&push_pull(st), false, S);
+    let moved = 1 + (1 << 32) + 1;
+    assert_eq!(clocks(&s), (moved, moved, moved));
+    // Above `u64::MAX - 2^32` nothing is witnessed (ruling M4b-Q102).
+    let mut s = serf();
+    let st = SerfPushPull {
+        ltime: top + 1,
+        event_ltime: u64::MAX,
+        query_ltime: top + 1,
+        ..SerfPushPull::default()
+    };
+    s.merge_remote_state(&push_pull(st), false, S);
+    assert_eq!(clocks(&s), (1, 1, 1));
+}
+
+// req: WIRE-002
+#[test]
+fn forged_status_time_far_above_the_state_clock_is_skipped() {
+    // ruling: M4b-Q105 — merged times pass the M4b-Q102 check after step 1.
+    let mut s = serf();
+    ml_join(&mut s, "n1", 2);
+    ml_join(&mut s, "n2", 3);
+    let st = SerfPushPull {
+        ltime: 10,
+        status_ltimes: BTreeMap::from([
+            ("n1".into(), 1 << 40),
+            ("n2".into(), u64::MAX),
+            ("n3".into(), 5),
+        ]),
+        left_members: vec!["n2".into()],
+        ..SerfPushPull::default()
+    };
+    s.merge_remote_state(&push_pull(st), false, S);
+    assert_eq!(s.member("n1").unwrap().status_ltime, 0);
+    // `u64::MAX + 1` does not exist: the leave is skipped (no wrap to 0).
+    let n2 = s.member("n2").unwrap();
+    assert_eq!((n2.status, n2.status_ltime), (MemberStatus::Alive, 0));
+    assert_eq!(clocks(&s).0, 10);
+    ml_join(&mut s, "n3", 4);
+    assert_eq!(s.member("n3").unwrap().status_ltime, 5);
+    // Replayed events and the ignore-old minimum are checked against the event clock too.
+    let mut s = serf();
+    s.set_join_ignore_old(true);
+    let mut slots = buffer(&[(1 << 32, "ok")]);
+    slots[3] = Some(EventSlot {
+        ltime: (1 << 40) + 3 * 512,
+        events: vec![EventEntry {
+            name: "far".into(),
+            payload: Vec::new(),
+        }],
+    });
+    let st = push_pull(SerfPushPull {
+        event_ltime: 1 << 40,
+        events: slots,
+        ..SerfPushPull::default()
+    });
+    s.merge_remote_state(&st, true, S);
+    let ok_after = clocks(&s).1;
+    assert_eq!(ok_after, (1 << 32) + 2);
+    // `EventLTime` 2^40 was implausible: no minimum, so the event at 2^32 was replayed; the
+    // one at 2^40 + 1536 was skipped.
+    assert_eq!(events(&mut s), vec![info(1 << 32, "ok", b"")]);
 }
 
 // req: WIRE-002
@@ -439,7 +509,7 @@ fn merging_state_applies_left_members_and_status_times() {
     assert_eq!((n2.status, n2.status_ltime), (MemberStatus::Alive, 6));
     ml_join(&mut s, "n3", 4);
     assert_eq!(s.member("n3").unwrap().status_ltime, 2);
-    // ruling: M4b-Q104 — what a merge applies is not rebroadcast.
+    // ruling: M4b-Q104 — merged intents are applied, not queued.
     assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
 }
 
@@ -505,11 +575,58 @@ fn merge_without_ignore_old_replays_every_slot() {
             info(4, "d", b"")
         ]
     );
-    // ruling: M4b-Q104 — replayed events are not rebroadcast.
-    assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
+    // ruling: M4b-Q104 — accepted replayed events are queued as `{CC false, ..}`.
+    let mut sent = queued(&mut s);
+    sent.sort();
+    let mut want = vec![
+        ev(1, "a", b""),
+        ev(2, "b", b""),
+        ev(2, "c", b""),
+        ev(4, "d", b""),
+    ];
+    want.sort();
+    assert_eq!(sent, want);
     // A second merge finds duplicates only.
     s.merge_remote_state(&st, true, S);
     assert_eq!(events(&mut s), []);
+    assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
+    // An accepted event whose encoding exceeds `user_event_size` is delivered, not queued.
+    let mut tight = serf_limits(|l| l.user_event_size = ev(1, "a", b"").len() - 1);
+    tight.merge_remote_state(&st, true, S);
+    assert_eq!(events(&mut tight).len(), 4);
+    assert_eq!(queued(&mut tight), Vec::<Vec<u8>>::new());
+}
+
+// req: EVT-001
+#[test]
+fn replay_takes_no_rate_token() {
+    // ruling: M4b-Q77, M4b-Q104 — 10 slots of 60 events at one `now`, past the 512 rate.
+    let entries: Vec<(u64, String)> = (1..=10)
+        .flat_map(|t| (0..60).map(move |i| (t, format!("e{i}"))))
+        .collect();
+    let refs: Vec<(u64, &str)> = entries.iter().map(|(t, n)| (*t, n.as_str())).collect();
+    let st = push_pull(SerfPushPull {
+        event_ltime: 11,
+        events: buffer(&refs),
+        ..SerfPushPull::default()
+    });
+    let mut s = serf();
+    s.merge_remote_state(&st, false, S);
+    assert_eq!(events(&mut s).len(), 600);
+    assert_eq!(queued(&mut s).len(), 600);
+}
+
+// req: EVT-001
+#[test]
+fn implausible_event_time_is_neither_delivered_nor_witnessed() {
+    // ruling: M4b-Q102 — at event clock 1, `2 + 2^32` is a jump and `1 + 2^32` is not.
+    let mut s = serf();
+    s.on_message(&ev(2 + (1 << 32), "far", b""), S);
+    assert_eq!(events(&mut s), []);
+    assert_eq!(clocks(&s).1, 1);
+    s.on_message(&ev(1 + (1 << 32), "near", b""), S);
+    assert_eq!(events(&mut s), vec![info(1 + (1 << 32), "near", b"")]);
+    assert_eq!(clocks(&s).1, 2 + (1 << 32));
 }
 
 // req: WIRE-002
@@ -549,8 +666,19 @@ fn undecodable_state_is_ignored() {
     let before = s.local_state();
     s.merge_remote_state(&huge, false, S);
     assert_eq!(s.local_state(), before);
-    // With the default limits the same state decodes.
+    // With the default limits the same state decodes, and about 2.3 MiB of nil slots exceeds
+    // `U` (2 197 520) though not `2·len`.
     assert!(begin_state_merge(&huge, false, false, &limits).is_ok());
+    let n: u32 = 2_300_000;
+    let mut huger = vec![2, 0x81];
+    huger.extend(key("Events"));
+    huger.push(0xdd);
+    huger.extend(n.to_be_bytes());
+    huger.resize(huger.len() + n as usize, 0xc0);
+    assert!(matches!(
+        begin_state_merge(&huger, false, false, &limits),
+        Err(SerfWireError::Decode(kiyome_codec::Error::Budget { .. }))
+    ));
 }
 
 // req: WIRE-002

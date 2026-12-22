@@ -78,16 +78,19 @@
 //!   `event_rate` (512) new events per second are accepted from gossip and rebroadcast;
 //!   events over the rate are dropped unrecorded, so a flood also crowds out legitimate
 //!   events. Event times pass the M4b-Q102 check as intents do.
-//! - **Serf push/pull state** (gossip.md §12.4, rulings M4b-Q75, M4b-Q84, M4b-Q98, M4b-Q102).
-//!   A state is decoded with the budget `min(2 x len, 2 x max_state_entries + event_buffer x
-//!   (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries` (1 048 576)
-//!   `StatusLTimes` plus `LeftMembers`, and slots past `event_buffer` are ignored; a decode
-//!   at that budget can still build a few million slots before they are dropped. The
-//!   delegate stashes up to `max_stashed` raw states (each up to the 20 MiB `UserStateLen`
-//!   of §8.7) for the pool loop. Its clocks are only checked against `u64::MAX - 2^32`, so
-//!   that a fresh node catches up: one forged state can move all three clocks that far, after
-//!   which the local node's own intents, events and queries carry times that peers applying
-//!   M4b-Q102 drop as jumps. Gossip encryption with `verify_incoming` is the defence.
+//! - **Serf push/pull state** (gossip.md §12.4, rulings M4b-Q75, M4b-Q84, M4b-Q98, M4b-Q104,
+//!   M4b-Q105). A state is decoded with the budget `min(2 x len, 2 x max_state_entries +
+//!   event_buffer x (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries`
+//!   (1 048 576) `StatusLTimes` plus `LeftMembers`, and slots past `event_buffer` are
+//!   ignored; a decode at that budget can still build a few million slots before they are
+//!   dropped. The delegate stashes up to `max_stashed` raw states (each up to the 20 MiB
+//!   `UserStateLen` of §8.7) for the pool loop. Each clock of a state is witnessed as at most
+//!   2^32 above the local clock, and its status times, replayed events and ignore-old minimum
+//!   then pass the M4b-Q102 check, so a forged state moves a clock as far as one forged
+//!   message can, and a node more than 2^32 behind needs several push/pulls to catch up.
+//!   Replayed events that are new here are rebroadcast without a rate token (up to the
+//!   whole buffer per state); the event queue is then pruned to `max(2 x members,
+//!   queue_min_depth)`. Gossip encryption with `verify_incoming` is the defence.
 
 mod awareness;
 mod config;

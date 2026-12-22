@@ -224,13 +224,13 @@ pub fn begin_state_merge(
     }
     let left: BTreeSet<&String> = s.left_members.iter().collect();
     // gossip.md §12.4 step 2: a leave at `StatusLTimes[name] + 1`.
-    let leaves = s.left_members.iter().map(|node| {
+    let leaves = s.left_members.iter().filter_map(|node| {
         let at = s.status_ltimes.get(node).copied().unwrap_or(0);
-        Work::Leave(LeaveIntent {
-            ltime: at.wrapping_add(1),
+        Some(Work::Leave(LeaveIntent {
+            ltime: at.checked_add(1)?,
             node: node.clone(),
             prune: false,
-        })
+        }))
     });
     // Step 3: a join for every other name.
     let joins = s
@@ -421,10 +421,8 @@ impl Serf {
                     self.intents.push(None, msg.to_vec());
                 }
             }
-            Ok(SerfMsg::UserEvent(e)) if self.event_clock.plausible(e.ltime) => {
-                if self.on_user_event(e, Some(now)) {
-                    self.events.push(None, msg.to_vec());
-                }
+            Ok(SerfMsg::UserEvent(e)) if self.on_user_event(&e, Some(now)) => {
+                self.events.push(None, msg.to_vec());
             }
             _ => {}
         }
@@ -432,10 +430,13 @@ impl Serf {
 
     /// gossip.md §13.4 receive; with `gossip_at`, the event also needs a token of the
     /// `event_rate` bucket (ruling M4b-Q77). True when it is recorded and delivered.
-    fn on_user_event(&mut self, e: UserEvent, gossip_at: Option<Duration>) -> bool {
+    fn on_user_event(&mut self, e: &UserEvent, gossip_at: Option<Duration>) -> bool {
         let limits = self.cfg.limits;
-        // ruling: M4b-Q74 — the received name plus payload too.
-        if e.name.len().saturating_add(e.payload.len()) > limits.user_event_size {
+        // ruling: M4b-Q102 — an implausible time is dropped before it is witnessed.
+        // ruling: M4b-Q74 — so is a name plus payload over `user_event_size`.
+        if !self.event_clock.plausible(e.ltime)
+            || e.name.len().saturating_add(e.payload.len()) > limits.user_event_size
+        {
             return false;
         }
         self.event_clock.witness(e.ltime);
@@ -456,32 +457,32 @@ impl Serf {
         else {
             return false;
         };
-        let entry = EventEntry {
-            name: e.name,
-            payload: e.payload,
-        };
         let same = slot.as_ref().filter(|s| s.ltime == e.ltime);
+        let dup = |x: &EventEntry| x.name == e.name && x.payload == e.payload;
         // ruling: M4b-Q75 — at most `slot_entries` per slot.
-        if same.is_some_and(|s| s.events.contains(&entry) || s.events.len() >= limits.slot_entries)
-        {
+        if same.is_some_and(|s| s.events.iter().any(dup) || s.events.len() >= limits.slot_entries) {
             return false;
         }
         if gossip_at.is_some_and(|now| !self.event_rate.take(now)) {
             return false;
         }
+        let entry = EventEntry {
+            name: e.name.clone(),
+            payload: e.payload.clone(),
+        };
         match slot {
-            Some(s) if s.ltime == e.ltime => s.events.push(entry.clone()),
+            Some(s) if s.ltime == e.ltime => s.events.push(entry),
             _ => {
                 *slot = Some(EventSlot {
                     ltime: e.ltime,
-                    events: vec![entry.clone()],
+                    events: vec![entry],
                 });
             }
         }
         self.out.push_back(SerfEvent::User(UserEventInfo {
             ltime: e.ltime,
-            name: entry.name,
-            payload: entry.payload,
+            name: e.name.clone(),
+            payload: e.payload.clone(),
             coalesce: e.cc,
         }));
         true
@@ -521,7 +522,7 @@ impl Serf {
             });
         }
         self.event_clock.increment();
-        self.on_user_event(e, None);
+        self.on_user_event(&e, None);
         self.events.push(None, msg);
         Ok(())
     }
@@ -572,41 +573,54 @@ impl Serf {
 
     /// Applies up to 4096 entries of `m` in the order of gossip.md §12.4; the first step also
     /// witnesses the clocks (step 1) and, for a join that ignores old events, raises the
-    /// minimum accepted event time (step 4, which only the replay of step 5 reads). What a
-    /// merge applies is not rebroadcast. Returns true once the merge is complete.
+    /// minimum accepted event time (step 4, which only the replay of step 5 reads). Merged
+    /// intents are not queued; replayed events that are accepted are (ruling M4b-Q104).
+    /// Returns true once the merge is complete.
     pub fn state_merge_step(&mut self, m: &mut StateMerge, now: Duration) -> bool {
         if let Some(c) = m.clocks.take() {
-            // ruling: M4b-Q102 — the state's clocks are only range-checked, so a fresh node
-            // catches up.
-            for (clock, v) in [
-                (&mut self.member_clock, c.member),
-                (&mut self.event_clock, c.event),
-                (&mut self.query_clock, c.query),
-            ] {
-                if v > 0 && LamportClock::in_range(v) {
-                    clock.witness(v - 1);
-                }
-            }
-            if c.ignore_old && LamportClock::in_range(c.event) {
+            // ruling: M4b-Q105 — each clock moves by at most 2^32 per state.
+            self.member_clock.catch_up(c.member);
+            self.event_clock.catch_up(c.event);
+            self.query_clock.catch_up(c.query);
+            if c.ignore_old && self.event_clock.plausible(c.event) {
                 self.event_min_time = self.event_min_time.max(c.event);
             }
         }
-        // ruling: M4b-Q104 — merged intents and replayed events are applied, not rebroadcast.
+        let mut queued = false;
+        // ruling: M4b-Q105 — after step 1, every time passes the M4b-Q102 check.
         for w in m.work.by_ref().take(STATE_BATCH) {
             match w {
-                Work::Leave(l) if LamportClock::in_range(l.ltime) => {
+                Work::Leave(l) if self.member_clock.plausible(l.ltime) => {
                     self.on_leave_intent(&l, now);
                 }
-                Work::Join(j) if LamportClock::in_range(j.ltime) => {
+                Work::Join(j) if self.member_clock.plausible(j.ltime) => {
                     self.on_join_intent(&j, now);
                 }
-                Work::Event(e) if LamportClock::in_range(e.ltime) => {
-                    self.on_user_event(e, None);
+                // ruling: M4b-Q104 — replay is the §13.4 receive handler, rebroadcast
+                // included, without a rate token.
+                Work::Event(e) if self.on_user_event(&e, None) => {
+                    let msg = encode_serf(&SerfMsg::UserEvent(e));
+                    if msg.len() <= self.cfg.limits.user_event_size {
+                        self.events.push(None, msg);
+                        queued = true;
+                    }
                 }
                 _ => {}
             }
         }
+        if queued {
+            let max = self.queue_max();
+            self.events.prune(max);
+        }
         m.work.as_slice().is_empty()
+    }
+
+    /// The depth the Serf queues are pruned to (gossip.md §11.1).
+    fn queue_max(&self) -> usize {
+        self.members
+            .len()
+            .saturating_mul(2)
+            .max(self.cfg.limits.queue_min_depth)
     }
 
     /// gossip.md §13.3 join intent; true when it is rebroadcast.
@@ -872,11 +886,7 @@ impl Serf {
         let t = self.cfg.timings;
         if now >= self.next_queue_check {
             self.next_queue_check = now.saturating_add(t.queue_check_interval);
-            let max = self
-                .members
-                .len()
-                .saturating_mul(2)
-                .max(self.cfg.limits.queue_min_depth);
+            let max = self.queue_max();
             for q in [&mut self.intents, &mut self.queries, &mut self.events] {
                 q.prune(max);
             }
