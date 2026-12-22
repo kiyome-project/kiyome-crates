@@ -14,7 +14,10 @@ use std::time::Duration;
 
 use kiyome_raft::kv::{KvConfig, KvRequest, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
-use kiyome_raft::network::{Connector, StreamNetworkFactory, serve};
+use kiyome_raft::network::{
+    Connector, MAX_FRAME, Request, Response, StreamNetworkFactory, frame_len, read_frame, serve,
+    write_frame,
+};
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 
 const PORT: u16 = 9000;
@@ -100,27 +103,68 @@ fn add_node(
     id: u64,
     snapshot_every: Option<u64>,
 ) {
+    add_node_with(sim, cluster, dir, id, snapshot_every, MAX_FRAME, None);
+}
+
+/// Encoded sizes of the `AppendEntries` frames with entries a node received.
+type Frames = Arc<Mutex<Vec<usize>>>;
+
+fn add_node_with(
+    sim: &mut turmoil::Sim<'_>,
+    cluster: &Cluster,
+    dir: &Path,
+    id: u64,
+    snapshot_every: Option<u64>,
+    max_frame: u32,
+    frames: Option<&Frames>,
+) {
     let cluster = cluster.clone();
+    let frames = frames.cloned();
     let path = dir.join(format!("{}.redb", host(id)));
     sim.host(host(id), move || {
         let cluster = cluster.clone();
+        let frames = frames.clone();
         let path = path.clone();
         async move {
             let store = RedbLogStore::<KvConfig>::open(&path)?;
             let sm = KvStateMachine::default();
-            let network = StreamNetworkFactory::new(TurmoilConnector);
+            let network = StreamNetworkFactory::new(TurmoilConnector).with_max_frame(max_frame);
             let raft = Raft::new(id, config(snapshot_every), network, store, sm.clone()).await?;
             cluster.0.lock().unwrap().insert(id, (raft.clone(), sm));
             let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
             loop {
                 let (stream, _) = listener.accept().await?;
                 let raft = raft.clone();
+                let frames = frames.clone();
                 tokio::spawn(async move {
-                    let _ = serve(&raft, stream).await;
+                    let _ = match frames {
+                        Some(frames) => serve_counted(&raft, stream, &frames).await,
+                        None => serve(&raft, stream).await,
+                    };
                 });
             }
         }
     });
+}
+
+/// [`serve`], recording the size of each `AppendEntries` frame that carries entries.
+async fn serve_counted(
+    raft: &Raft<KvConfig>,
+    mut stream: turmoil::net::TcpStream,
+    frames: &Frames,
+) -> std::io::Result<()> {
+    let request: Request<KvConfig> = read_frame(&mut stream).await?;
+    if let Request::Append(rpc) = &request
+        && !rpc.entries.is_empty()
+    {
+        frames.lock().unwrap().push(frame_len(&request)?);
+    }
+    let response: Response<KvConfig> = match request {
+        Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
+        Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
+        Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
+    };
+    write_frame(&mut stream, &response).await
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) -> Result {
@@ -359,4 +403,43 @@ fn lagging_node_catches_up_via_snapshot() {
         Ok(())
     });
     run_with_restarts(&mut sim, &cluster, &crash, &restart);
+}
+
+// req: RFT-002
+#[test]
+fn large_entries_replicate_under_the_frame_limit() {
+    const FRAME: u32 = 64 << 10;
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let n3_frames = Frames::default();
+    let mut sim = sim();
+    for id in NODES {
+        let frames = (id == 3).then_some(&n3_frames);
+        add_node_with(&mut sim, &cluster, dir.path(), id, None, FRAME, frames);
+    }
+    let (c, frames) = (cluster.clone(), Arc::clone(&n3_frames));
+    sim.client("test", async move {
+        initialize(&c).await?;
+        let rest = [1, 2];
+        for other in rest {
+            turmoil::partition(host(3), host(other));
+        }
+        let value = "x".repeat(10 << 10);
+        for i in 0..50 {
+            write(&c, &rest, &format!("k{i}"), &value).await?;
+        }
+
+        frames.lock().unwrap().clear();
+        for other in rest {
+            turmoil::repair(host(3), host(other));
+        }
+        let expected = (0..50).map(|i| (format!("k{i}"), value.clone())).collect();
+        converged(&c, &NODES, &expected).await?;
+
+        let frames = frames.lock().unwrap();
+        assert!(frames.len() >= 8, "{} frames", frames.len());
+        assert!(frames.iter().all(|n| *n <= FRAME as usize), "{frames:?}");
+        Ok(())
+    });
+    sim.run().unwrap();
 }
