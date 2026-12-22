@@ -125,6 +125,10 @@ pub enum SerfError {
     /// `force_leave` named the local node, which leaves with `begin_leave`.
     #[error("the local node cannot be forced out; leave it instead")]
     ForceLeaveSelf,
+    /// The event clock is above `u64::MAX - 2^32`, where peers drop every time (ruling
+    /// M4b-Q102).
+    #[error("the event clock is exhausted")]
+    ClockExhausted,
 }
 
 /// Where the local node is in its own leave (ruling M4b-Q103).
@@ -182,6 +186,9 @@ const STATE_BATCH: usize = 4096;
 pub struct StateMerge {
     /// Steps 1 and 4, for the first step.
     clocks: Option<Clocks>,
+    /// The member and event clocks after step 1: the highest times applied (ruling
+    /// M4b-Q105).
+    bounds: (u64, u64),
     /// Steps 2, 3 and 5, in order.
     work: std::vec::IntoIter<Work>,
 }
@@ -262,6 +269,7 @@ pub fn begin_state_merge(
             query: s.query_ltime,
             ignore_old: join && ignore_old,
         }),
+        bounds: (0, 0),
         work: work.into_iter(),
     })
 }
@@ -493,7 +501,8 @@ impl Serf {
     ///
     /// # Errors
     /// [`SerfError::EventTooLarge`] when the name plus payload, or the encoded message,
-    /// exceeds `user_event_size`; nothing changes.
+    /// exceeds `user_event_size`, and [`SerfError::ClockExhausted`] when the event clock is
+    /// above `u64::MAX - 2^32`; nothing changes.
     pub fn user_event(
         &mut self,
         name: &str,
@@ -508,8 +517,13 @@ impl Serf {
         if len > max {
             return Err(SerfError::EventTooLarge { len, max });
         }
+        let ltime = self.event_clock.time();
+        // ruling: M4b-Q102 — peers would drop a time this high, and the clock must not wrap.
+        if !self.event_clock.plausible(ltime) {
+            return Err(SerfError::ClockExhausted);
+        }
         let e = UserEvent {
-            ltime: self.event_clock.time(),
+            ltime,
             name: name.to_owned(),
             payload: payload.to_vec(),
             cc: coalesce,
@@ -582,25 +596,29 @@ impl Serf {
             self.member_clock.catch_up(c.member);
             self.event_clock.catch_up(c.event);
             self.query_clock.catch_up(c.query);
-            if c.ignore_old && self.event_clock.plausible(c.event) {
-                self.event_min_time = self.event_min_time.max(c.event);
+            if c.ignore_old {
+                // ruling: M4b-Q105 — never above the event clock.
+                let min = c.event.min(self.event_clock.time());
+                self.event_min_time = self.event_min_time.max(min);
             }
+            m.bounds = (self.member_clock.time(), self.event_clock.time());
         }
+        let (member, event) = m.bounds;
         let mut queued = false;
-        // ruling: M4b-Q105 — after step 1, every time passes the M4b-Q102 check.
+        // ruling: M4b-Q105 — a time above its clock's bound is skipped.
         for w in m.work.by_ref().take(STATE_BATCH) {
             match w {
-                Work::Leave(l) if self.member_clock.plausible(l.ltime) => {
+                Work::Leave(l) if l.ltime <= member => {
                     self.on_leave_intent(&l, now);
                 }
-                Work::Join(j) if self.member_clock.plausible(j.ltime) => {
+                Work::Join(j) if j.ltime <= member => {
                     self.on_join_intent(&j, now);
                 }
-                // ruling: M4b-Q104 — replay is the §13.4 receive handler, rebroadcast
-                // included, without a rate token.
-                Work::Event(e) if self.on_user_event(&e, None) => {
+                // ruling: M4b-Q104 — replay is the §13.4 receive handler; every accepted event
+                // is delivered, and queued only with an `event_rate` token.
+                Work::Event(e) if e.ltime <= event && self.on_user_event(&e, None) => {
                     let msg = encode_serf(&SerfMsg::UserEvent(e));
-                    if msg.len() <= self.cfg.limits.user_event_size {
+                    if msg.len() <= self.cfg.limits.user_event_size && self.event_rate.take(now) {
                         self.events.push(None, msg);
                         queued = true;
                     }
@@ -909,5 +927,67 @@ impl Serf {
             .copied()
             .chain([self.next_queue_check, self.next_reap])
             .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kiyome_testkit::SeededRng;
+
+    use super::*;
+    use crate::serf::config::SerfTimings;
+
+    // Arbitrary test values; no protocol fact involved.
+    const T: Duration = Duration::from_secs(1);
+
+    fn serf() -> Serf {
+        let timings = SerfTimings {
+            broadcast_timeout: T,
+            leave_propagate_delay: T,
+            reap_interval: T,
+            reconnect_interval: T,
+            reconnect_timeout: T,
+            tombstone_timeout: T,
+            recent_intent_timeout: T,
+            queue_check_interval: T,
+            query_timeout_mult: 1,
+        };
+        let ml = Timings {
+            gossip_interval: T,
+            gossip_nodes: 1,
+            probe_interval: T,
+            probe_timeout: T,
+            indirect_checks: 1,
+            retransmit_mult: 1,
+            suspicion_mult: 1,
+            suspicion_max_mult: 1,
+            awareness_max_mult: 1,
+            tcp_timeout: T,
+            push_pull_interval: T,
+            gossip_to_the_dead: T,
+            dead_node_reclaim: T,
+            tcp_fallback_ping: false,
+            handoff_queue_depth: 1,
+        };
+        let cfg = SerfConfig::new(BTreeMap::new(), timings).unwrap();
+        Serf::new("n0".into(), cfg, &ml, Arc::new(SeededRng::new(1)), T)
+    }
+
+    // req: EVT-001
+    #[test]
+    fn local_event_at_the_clock_ceiling_is_refused() {
+        // ruling: M4b-Q102 — no local event carries a time above `u64::MAX - 2^32`.
+        let top = u64::MAX - (1 << 32);
+        let mut s = serf();
+        s.event_clock.witness(top - 1);
+        s.user_event("e", b"", false, T).unwrap();
+        assert_eq!(s.event_clock.time(), top + 1);
+        assert_eq!(
+            s.user_event("e", b"", false, T),
+            Err(SerfError::ClockExhausted)
+        );
+        assert_eq!(s.event_clock.time(), top + 1);
     }
 }
