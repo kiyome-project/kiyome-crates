@@ -406,14 +406,19 @@ impl Snapshot {
         self.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
         self.compacted = self.size;
         self.buf.clear();
-        self.broken = false;
-        self.retry_at = None;
-        // The rename is durable only once the directory is synced.
+        // The rename is durable only once the directory is synced; until then the file stays
+        // broken, so the next due tick or `close` compacts again (not tested: a directory sync
+        // failure cannot be injected without a filesystem fault).
         let dir = match self.path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        File::open(dir)?.sync_all()
+        let synced = File::open(dir).and_then(|d| d.sync_all());
+        self.broken = synced.is_err();
+        if synced.is_ok() {
+            self.retry_at = None;
+        }
+        synced
     }
 }
 
