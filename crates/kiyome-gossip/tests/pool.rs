@@ -642,6 +642,37 @@ fn force_leave_turns_a_failed_member_left_everywhere() {
     assert!(reaped.is_some(), "every peer erases n3");
 }
 
+// req: WIRE-002
+#[test]
+fn force_leave_prune_on_a_failed_member_removes_it_at_once() {
+    let mut c = converged(4);
+    c.sim.crash("n3");
+    let peers = [0, 1, 2];
+    let failed = c.run_until(LIMIT, |c| {
+        peers
+            .iter()
+            .all(|&i| c.peers[i].status_of("n3") == Some(MemberStatus::Failed))
+    });
+    assert!(failed.is_some(), "n3 fails");
+    // gossip.md §13.3: leave with Prune on a failed member is left, then erased, at once.
+    let names = c.call(0, |p| async move {
+        p.force_leave("n3", true).await.unwrap();
+        // No await between the call and the read: no `left` state shows.
+        p.members().into_iter().map(|m| m.name).collect::<Vec<_>>()
+    });
+    assert!(!names.contains(&"n3".to_string()), "{names:?}");
+    let seen = c.peers[0]
+        .events_where(|e| is_member_event(e, "n3", leave_of) || is_member_event(e, "n3", reap_of));
+    assert!(
+        matches!(&seen[..], [(_, l), (_, r)] if leave_of(l).is_some() && reap_of(r).is_some()),
+        "member-leave, then member-reap: {seen:?}"
+    );
+    let gone = c.run_until(LIMIT, |c| {
+        peers.iter().all(|&i| c.peers[i].status_of("n3").is_none())
+    });
+    assert!(gone.is_some(), "every peer drops n3");
+}
+
 // req: CAT-003
 #[test]
 fn coordinates_are_sampled_from_probes() {
