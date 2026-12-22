@@ -125,8 +125,9 @@ impl Delegate for SerfDelegate {
         }
     }
 
-    /// The merge check, on the peers as Serf members; called without the Serf lock (ruling
-    /// M4b-Q92), and without the core lock (ruling M4b-Q84).
+    /// The merge check, on the peers as Serf members; never takes the Serf lock (ruling
+    /// M4b-Q92). For a join the shell calls it without the core lock (ruling M4b-Q84);
+    /// through [`Delegate::notify_alive`] it runs under the core lock.
     fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
         let Some(check) = &self.merge_check else {
             return Ok(());
