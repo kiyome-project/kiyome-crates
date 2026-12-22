@@ -13,7 +13,7 @@ pub mod net;
 pub mod server;
 mod tls;
 
-pub use client::{CallError, ClientTls, NoAlpn, Pool, PoolConfig, Preamble, dial};
+pub use client::{CallError, ClientTls, HeldReply, NoAlpn, Pool, PoolConfig, Preamble, dial};
 pub use codec::{EMPTY_MAP, ReadError, RequestHeader, ResponseHeader, ValueReader};
 pub use dispatch::{Action, DispatchTable};
 pub use listener::{Closed, Conn, Handler, ListenerConfig, Report, TlsInfo, serve};

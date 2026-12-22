@@ -356,6 +356,7 @@ fn pool_config_new_has_the_defaults() {
         )
     );
     assert_eq!(c.header_options, kiyome_codec::Options::default());
+    assert!(c.reply_budget.is_none());
     let pool = format!("{:?}", Pool::new(TurmoilNet, c));
     assert!(pool.contains("addresses: 0"), "{pool}");
 }
@@ -729,4 +730,89 @@ fn native_tls_without_negotiated_alpn_fails() {
         Ok(())
     });
     sim.run().unwrap();
+}
+
+/// The reply budget of the budget tests.
+const REPLY_BUDGET: usize = 64 << 10;
+
+/// A msgpack bin 32 value of exactly `len` bytes, header included.
+fn bin(len: usize) -> Vec<u8> {
+    let mut v = vec![0xc6];
+    v.extend_from_slice(&u32::try_from(len - 5).unwrap().to_be_bytes());
+    v.resize(len, b'x');
+    v
+}
+
+/// A pool over a plain server whose replies are charged to `budget`.
+fn budget_pool(budget: &Arc<tokio::sync::Semaphore>) -> Pool<TurmoilNet> {
+    Pool::new(
+        TurmoilNet,
+        PoolConfig {
+            reply_budget: Some(Arc::clone(budget)),
+            ..cfg(plain())
+        },
+    )
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn reply_over_the_budget_fails_the_call() {
+    let conns = run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        match pool.call(ADDR, "Test.Echo", &bin(100 << 10)).await {
+            Err(e @ CallError::Read(ReadError::OverBudget)) => {
+                assert_eq!(e.to_string(), "RPC reply: buffer budget exhausted");
+            }
+            other => panic!("{other:?}"),
+        }
+        let small = bin(1 << 10);
+        assert_eq!(pool.call(ADDR, "Test.Echo", &small).await.unwrap(), small);
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        sleep(START).await;
+    });
+    // The stream is reset; the session is kept.
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].syn, [1, 3]);
+    assert_eq!(conns[0].rst, [1]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn held_reply_keeps_its_charge_until_dropped() {
+    run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        let body = bin(24 << 10);
+        let held = pool.call_held(ADDR, "Test.Echo", &body).await.unwrap();
+        assert_eq!((held.body(), held.charged()), (&body[..], 24 << 10));
+        assert_eq!(budget.available_permits(), 40 << 10);
+        assert_eq!(held.into_body(), body);
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        // Without a budget nothing is charged.
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        let held = pool.call_held(ADDR, "Test.Echo", &BODY).await.unwrap();
+        assert_eq!((held.body(), held.charged()), (&BODY[..], 0));
+        // An error reply holds nothing either.
+        let pool = budget_pool(&budget);
+        assert!(matches!(
+            pool.call_held(ADDR, "PreparedQuery.Get", &BODY).await,
+            Err(CallError::Remote(_))
+        ));
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+    });
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn idle_streams_hold_no_reply_charge() {
+    let conns = run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        for _ in 0..5 {
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+    });
+    assert_eq!(conns[0].syn, [1]);
 }
