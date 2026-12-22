@@ -198,7 +198,7 @@ fn own_memberlist_leave_after_begin_leave_is_left_not_failed() {
     let mut s = serf();
     ml_join(&mut s, "n1", 2, S);
     events(&mut s);
-    s.begin_leave(S);
+    s.begin_leave(S).unwrap();
     assert_eq!(status(&s, LOCAL).unwrap().0, MemberStatus::Leaving);
     // ruling: M4b-Q31 — memberlist's leave turns the leaving local node into left.
     ml_leave(&mut s, LOCAL, 1, 2 * S);
@@ -318,18 +318,18 @@ fn graceful_leave_waits_only_when_another_member_is_alive() {
     let mut alone = serf();
     ml_join(&mut alone, "n1", 2, S);
     ml_leave(&mut alone, "n1", 2, S);
-    assert_eq!(alone.begin_leave(2 * S), None);
+    assert_eq!(alone.begin_leave(2 * S), Ok(None));
     assert_eq!(queued(&mut alone), Vec::<Vec<u8>>::new());
 
     // Before memberlist reported the local node there is no member to mark.
     let mut early = serf_with(SerfConfig::new(BTreeMap::new(), test_serf()).unwrap());
-    assert_eq!(early.begin_leave(S), None);
+    assert_eq!(early.begin_leave(S), Ok(None));
     early.finish_leave();
     assert_eq!(early.members().count(), 0);
 
     let mut s = serf();
     ml_join(&mut s, "n1", 2, S);
-    let id = s.begin_leave(2 * S).unwrap();
+    let id = s.begin_leave(2 * S).unwrap().unwrap();
     assert_eq!(status(&s, LOCAL), Some((MemberStatus::Leaving, 1)));
     // 2 members: the retransmit limit is 4 x ceil(log10 3) = 4 (§11.1).
     for _ in 0..3 {
@@ -408,7 +408,7 @@ fn forged_prune_for_us_never_erases_us() {
     let mut s = serf();
     ml_join(&mut s, "n1", 2, S);
     s.on_message(&leave(5, LOCAL, true), S);
-    s.begin_leave(S);
+    s.begin_leave(S).unwrap();
     s.on_message(&leave(50, LOCAL, true), S);
     ml_leave(&mut s, LOCAL, 1, 2 * S);
     s.finish_leave();
@@ -440,7 +440,7 @@ fn oversized_intent_is_dropped() {
     assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
     ml_join(&mut s, "u1", 2, S);
     assert_eq!(status(&s, "u1"), Some((MemberStatus::Alive, 0)));
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     assert!(
         queued(&mut s).contains(&join(1, LOCAL)),
         "the clock did not move"
@@ -463,7 +463,7 @@ fn lamport_jump_past_2_pow_32_or_max_is_dropped() {
     assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
     s.on_message(&leave(1 + jump, "c", false), S);
     assert_eq!(queued(&mut s), vec![leave(1 + jump, "c", false)]);
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     assert!(queued(&mut s).contains(&join(jump + 2, LOCAL)));
 
     // The top edge: nothing above `u64::MAX - 2^32`, however close the clock is.
@@ -481,13 +481,13 @@ fn lamport_jump_past_2_pow_32_or_max_is_dropped() {
 fn join_intent_witnesses_its_own_time() {
     let mut s = serf();
     // At start-up each clock is incremented once (§12.3): c = 1.
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     assert_eq!(status(&s, LOCAL), Some((MemberStatus::Alive, 1)));
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     assert_eq!(status(&s, LOCAL), Some((MemberStatus::Alive, 2)));
     // After witnessing 41 the clock is 42.
     s.on_message(&join(41, "n9"), S);
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     let q = queued(&mut s);
     assert!(q.contains(&join(1, LOCAL)) && q.contains(&join(2, LOCAL)));
     assert!(q.contains(&join(42, LOCAL)));
@@ -532,7 +532,7 @@ fn push_pull_state_as_a_message_has_no_effect() {
     assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
     assert_eq!(events(&mut s), []);
     // The member clock did not move: the next join intent still carries 1.
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     assert_eq!(status(&s, LOCAL), Some((MemberStatus::Alive, 1)));
     // Undecodable messages and other types change nothing either.
     s.on_message(&[], S);
@@ -782,7 +782,7 @@ fn delegate_routes_memberlist_callbacks() {
     }
     // A join intent travels as a piggybacked `user` message (§11.2) and is applied there.
     let now = p.now();
-    p.nodes[0].d.with(|s| s.join_intent(now));
+    p.nodes[0].d.with(|s| s.join_intent(now)).unwrap();
     p.run_for(S);
     let seen = p.nodes[1]
         .d

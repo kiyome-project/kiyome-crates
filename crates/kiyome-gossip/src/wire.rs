@@ -116,6 +116,8 @@ impl Vsn {
 }
 
 /// Member list `State` values (gossip.md §8.1).
+///
+/// Deliberately exhaustive: the wire value set of §8.1 (ruling M4b-Q95).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberState {
     /// 0.

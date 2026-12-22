@@ -69,9 +69,12 @@
 //!   cannot wrap the clock (M4b-Q12). Repeated forgeries can still advance it by up to 2^32
 //!   each, and about 2^32 of them would reach the top, where every received intent is
 //!   dropped; until the forger stops, a forged status time also makes later legitimate
-//!   intents look old. A forged leave naming
-//!   the local node is refuted while it has not begun to leave, and never prunes it (ruling
-//!   M4b-Q103). Gossip encryption with `verify_incoming` is the defence.
+//!   intents look old. There, as for events and queries, no local join or leave intent is
+//!   sent: [`Pool::join`] returns `JoinError::ClockExhausted` after memberlist joined, and
+//!   [`Pool::leave`] and [`Pool::force_leave`] return `SerfError::ClockExhausted` with
+//!   nothing changed. A forged leave naming the local node is refuted while it has not begun
+//!   to leave, and never prunes it (ruling M4b-Q103). Gossip encryption with
+//!   `verify_incoming` is the defence.
 //! - **Serf user events** (gossip.md §13.4, rulings M4b-Q74, M4b-Q75, M4b-Q77). A received
 //!   event over `SerfLimits::user_event_size` (512) bytes, as received or as name plus
 //!   payload, is dropped; the buffer has `event_buffer` (512) slots of at most
@@ -102,8 +105,10 @@
 //!   event_buffer x (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries`
 //!   (1 048 576) `StatusLTimes` plus `LeftMembers`, and slots past `event_buffer` are
 //!   ignored; a decode at that budget can still build a few million slots before they are
-//!   dropped. The delegate stashes up to `max_stashed` raw states (each up to the 20 MiB
-//!   `UserStateLen` of §8.7) for the pool loop. Each clock of a state is witnessed as at most
+//!   dropped. The delegate stashes up to `Limits::push_pulls` (128) raw states, each up to
+//!   the 20 MiB `UserStateLen` of §8.7 (about 2.5 GiB at the defaults), for the pool loop;
+//!   they are held after the push/pull permit is released, on top of the stream memory
+//!   above, so products should lower `push_pulls`. Each clock of a state is witnessed as at most
 //!   `clock + 2^32`, and the clocks after that step bound every merged status time, intent
 //!   and replayed event, and the ignore-old minimum, so a forged state moves a clock by
 //!   at most 2^32 + 2 per state (an item exactly at the bound adds one tick), and a node more
@@ -123,10 +128,10 @@
 //!   forged `alive` claiming the local name with no reply does nothing. `From` is not
 //!   authenticated, so one sender is counted once under each alive or leaving name it claims
 //!   before the real member answers; non-matching replies at least as many as matching ones
-//!   (a tie included) shut the node down. One resolution runs at a time. Every receiver answers a conflict query with its record for
-//!   the named node (address, tags, status), which a forged query's `Addr:Port` receives
-//!   within the `query_rate` bound above. Gossip encryption with `verify_incoming` is the
-//!   defence.
+//!   (a tie included) shut the node down. One resolution runs at a time. Every receiver
+//!   answers a conflict query with its record for the named node (address, tags, status),
+//!   which a forged query's `Addr:Port` receives within the `query_rate` bound above. Gossip
+//!   encryption with `verify_incoming` is the defence.
 //! - **Serf snapshot file** (gossip.md §14, rulings M4b-Q79, M4b-Q114 to M4b-Q117). The file
 //!   is read back at start as untrusted: a path that is not a regular file or a file over
 //!   `SerfLimits::snapshot_size` (1 GiB) is refused, lines over `snapshot_line` (4096) bytes
@@ -138,9 +143,10 @@
 //!   above `u64::MAX - 2^32` and at most 2^32 ahead, so a corrupt file cannot cut the node off
 //!   from Serf; a pool clock above 2^32 can then make a restarted node deliver some buffered
 //!   events again. Whoever can write the file (mode 0600, the node's own user) can still,
-//!   by naming alive members, choose where the node rejoins. Compaction waits for twice the
-//!   size after the last compaction, so long network-sourced names cannot force a rewrite
-//!   every flush, but never past half of `snapshot_size`; it writes alive lines in name order
+//!   by naming alive members, choose where the node rejoins. Compaction waits for
+//!   `snapshot_min_compact` (128 KiB) and for twice the size after the last compaction, so
+//!   long network-sourced names cannot force a rewrite every flush, but never past half of
+//!   `snapshot_size`; it writes alive lines in name order
 //!   up to a quarter of `snapshot_size`, and at most `max_state_entries` names are recorded,
 //!   so the node never writes a file it would refuse at start, at the cost of a shorter
 //!   rejoin list when names are long. Because names sort first, whoever can create members
@@ -152,11 +158,19 @@
 //!   left, clamped to the longer of the reconnect and tombstone timeouts, so a forged member
 //!   can pick a shorter stay but not an unbounded one; the local node is never reaped. A
 //!   reconnect asks the `Pool` to join a failed member's last address, at most once per
-//!   reconnect interval.
+//!   reconnect interval. Forged members therefore stay in Serf for `reconnect_timeout` or
+//!   `tombstone_timeout` after memberlist reaps them; when they take this node's
+//!   `StatusLTimes` plus `LeftMembers` past `max_state_entries`, peers refuse its push/pull
+//!   state whole (ruling M4b-Q75).
 //! - **Serf forgery** (gossip.md §12–§13, ruling M4b-Q83). In a plaintext pool anyone can forge
 //!   join and leave intents, user events, queries, responses and `_serf_conflict` responses;
 //!   a forged conflict response can shut a node down. The bullets above bound what each
 //!   forgery costs; gossip encryption with `verify_incoming` is the defence.
+//! - **Work under the Serf lock** (ruling M4b-Q92). Memberlist callbacks take the Serf lock,
+//!   so whatever holds it blocks the core: `local_state` encodes the whole Serf table for
+//!   every push/pull, and query relay targets, the alive count for query timeouts and
+//!   [`Pool::members`] walk it. At large tables this stalls probing and can make healthy
+//!   members look slow to answer.
 //! - **Network coordinates** (gossip.md §15.4, ruling M4b-Q121). In a plaintext pool any member
 //!   can move or reset another node's network coordinate (gossip.md §15.4 has no magnitude
 //!   bound; a finite huge remote coordinate forces a step-5 reset, and a node holding a huge

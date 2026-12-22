@@ -1,6 +1,6 @@
 [package]
 name = "kiyome-gossip"
-description = "Gossip membership: the memberlist wire, failure detection and dissemination (unsu docs/protocol/gossip.md)."
+description = "Gossip membership: the memberlist wire, failure detection and dissemination, Serf, and Vivaldi network coordinates (unsu docs/protocol/gossip.md)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

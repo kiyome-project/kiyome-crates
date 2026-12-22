@@ -68,6 +68,10 @@ pub enum JoinError {
     /// The member was stopped; nothing was tried.
     #[error("the member stopped")]
     Stopped,
+    /// From `Pool::join` only: memberlist joined, but the Serf member clock is above
+    /// `u64::MAX - 2^32`, so the join intent was not sent (ruling M4b-Q102).
+    #[error("joined, but the member clock is exhausted and no join intent was sent")]
+    ClockExhausted,
 }
 
 /// `<addr>: <error>; <addr>: <error>`.
@@ -243,7 +247,8 @@ impl<T: Transport> Memberlist<T> {
             tasks: TaskTracker::new(),
             stop: stop.clone(),
         });
-        // The local join event goes to the delegate now, not at the first timeout.
+        // The local join event goes to the delegate now, not at the first timeout (ruling
+        // M4b-Q122).
         s.core(|c, d, _| c.deliver_events(d));
         s.spawn(Arc::clone(&s).timer_loop());
         s.spawn(Arc::clone(&s).udp_loop());

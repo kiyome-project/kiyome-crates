@@ -831,7 +831,7 @@ fn broadcasts_take_intents_then_queries_then_events() {
     let mut s = serf();
     s.user_event("e", b"", false, S).unwrap();
     s.query("q", b"", QueryParams::default(), S).unwrap();
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     let kinds: Vec<u8> = s.broadcasts(2, usize::MAX).iter().map(|m| m[0]).collect();
     assert_eq!(kinds, vec![JOIN, QUERY, USER_EVENT]);
 }
