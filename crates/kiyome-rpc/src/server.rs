@@ -1,4 +1,13 @@
 //! The msgpack-RPC server over yamux (unsu `docs/protocol/rpc.md` §2 and §3).
+//!
+//! The error rules come from unsu `rpc.md` §9.2:
+//! - An endpoint's error ([`ErrorReply::from`]) is answered and the stream stays open (§3.1).
+//! - An error of the RPC layer ([`ErrorReply::end`]) is answered, then the stream is
+//!   half-closed (kind 1).
+//! - A header that does not decode ([`RequestHeader`]) or is over
+//!   [`SessionConfig::max_header`] gets no reply and a FIN (kind 2).
+//! - A body that does not arrive within [`SessionConfig::body_deadline`] is answered with the
+//!   deadline's text, then the stream is half-closed (kind 1).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -16,8 +25,56 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use crate::codec::{EMPTY_MAP, READ_CHUNK, ReadError, RequestHeader, ResponseHeader, ValueReader};
 use crate::net::BoxIo;
 
-/// A call's outcome: `Ok` is the product-encoded body, `Err` the `Error` text.
-pub type Reply = Result<Vec<u8>, String>;
+/// A call's outcome: `Ok` is the product-encoded body, `Err` the error reply.
+pub type Reply = Result<Vec<u8>, ErrorReply>;
+
+/// An error reply: the `Error` text in the response header and the empty map as the body
+/// (`rpc.md` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorReply {
+    /// The `Error` text.
+    pub text: String,
+    /// `true`: after the reply the stream is half-closed and serves no further call, as for an
+    /// error of the RPC layer (`rpc.md` §9.2 kind 1). `false`: the stream stays open, as for an
+    /// endpoint's error (§3.1).
+    pub end_stream: bool,
+}
+
+impl ErrorReply {
+    /// An error of the RPC layer: replies `text`, then half-closes the stream.
+    pub fn end(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            end_stream: true,
+        }
+    }
+}
+
+/// An endpoint's error: the stream stays open.
+impl From<String> for ErrorReply {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            end_stream: false,
+        }
+    }
+}
+
+/// An endpoint's error: the stream stays open.
+impl From<&str> for ErrorReply {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+/// How long a request body may take after its header (ruling M4c-Q4, `rpc.md` §9.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyDeadline {
+    /// The time from the end of the header to the end of the body.
+    pub after: Duration,
+    /// The `Error` text replied when it passes; the stream is then half-closed.
+    pub error: String,
+}
 
 /// The product's method table and handlers.
 pub trait Router: Clone + Send + Sync + 'static {
@@ -54,9 +111,11 @@ const SESSION_MAX_STREAMS: usize = {
 pub struct SessionConfig {
     /// The largest msgpack value (header or body) a stream may send. Default 4 MiB.
     pub max_value: usize,
-    /// The largest request header. A header is read under `max_value`, then a larger one closes
-    /// its stream with [`ReadError::TooLarge`]: its `ServiceMethod` would be held while the body
-    /// arrives, given to the router and echoed in the reply, outside the budget. Default 64 KiB.
+    /// The largest request header, the read bound of the header (or `max_value` when that is
+    /// smaller): a larger header closes its stream with [`ReadError::TooLarge`] and no reply as
+    /// soon as it announces its size, before it is buffered (`rpc.md` §9.2 kind 2). Its
+    /// `ServiceMethod` is held while the body arrives, given to the router and echoed in the
+    /// reply, outside the budget. Default 64 KiB.
     pub max_header: usize,
     /// The most streams open at once, 1 to 65536 (16383 on 32-bit); anything else is refused
     /// with [`SessionError::Config`]. A client that opens more ends the **whole session**: yamux
@@ -80,6 +139,10 @@ pub struct SessionConfig {
     /// timeout (such as [`PoolConfig::idle_timeout`](crate::PoolConfig::idle_timeout)): a call
     /// sent while the server ends the session fails. Default: `None`.
     pub idle_timeout: Option<Duration>,
+    /// The time a request body may take after its header. When it passes, the stream replies
+    /// the deadline's text with the request's `Seq` and the empty map as the body, then is
+    /// half-closed. A stream idle before a header is never cut by it. Default: `None`.
+    pub body_deadline: Option<BodyDeadline>,
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
     /// Called inline on the session task each time a stream ends, except for streams cut off
@@ -97,6 +160,7 @@ impl Default for SessionConfig {
             max_session_bytes: 64 << 20,
             budget: None,
             idle_timeout: None,
+            body_deadline: None,
             header_options: kiyome_codec::Options::default(),
             report: None,
         }
@@ -112,6 +176,7 @@ impl fmt::Debug for SessionConfig {
             .field("max_session_bytes", &self.max_session_bytes)
             .field("budget", &self.budget)
             .field("idle_timeout", &self.idle_timeout)
+            .field("body_deadline", &self.body_deadline)
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
             .finish()
@@ -137,9 +202,14 @@ pub enum StreamClosed {
     /// Reading a header or body failed: too large, over the budget, truncated, malformed or I/O.
     #[error("read: {0}")]
     Read(ReadError),
-    /// A header that is not `{Seq, ServiceMethod}`.
+    /// A header that does not decode as a [`RequestHeader`]: not a map, or a `Seq` or
+    /// `ServiceMethod` of another type. No reply was sent (`rpc.md` §9.2 kind 2).
     #[error("request header: {0}")]
     Header(kiyome_codec::Error),
+    /// An error reply that ends the stream was sent: [`ErrorReply::end`] or the
+    /// [`BodyDeadline`]. Its text (`rpc.md` §9.2 kind 1).
+    #[error("ended by the error reply: {0}")]
+    Ended(String),
     /// The response header could not be encoded.
     #[error("response header: {0}")]
     Encode(kiyome_codec::Error),
@@ -168,10 +238,10 @@ pub enum SessionError {
 ///
 /// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
-/// time; concurrency comes from streams (M4-Q3). A malformed or oversized value closes only its
-/// stream. Opening more than `max_streams` streams ends the session, and so does `idle_timeout`
-/// without an open stream; both return `Ok(())`. When the session ends, every stream task has
-/// ended.
+/// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
+/// of the [module docs](self). Opening more than `max_streams` streams ends the session, and so
+/// does `idle_timeout` without an open stream; both return `Ok(())`. When the session ends,
+/// every stream task has ended.
 ///
 /// # Errors
 /// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
@@ -285,19 +355,11 @@ where
     R: Router,
 {
     let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
+    let deadline = cfg.body_deadline.clone();
     async move {
         let mut values = ValueReader::new(io, max_value).with_budget(budget);
-        // ruling: docs/protocol/rpc.md documents no error behaviour for an oversized or
-        // malformed value, a missing or ill-formed ServiceMethod, or an unknown method; the
-        // protocol team is to record Consul's. Until then: no Seq is known before a header
-        // decodes, so a read or header failure closes the stream without a reply, and an
-        // unknown method is the router's Err, answered in the rpc.md §3.1 form.
         let closed = loop {
-            let raw = match values.next().await {
-                Ok(Some(raw)) if raw.len() > max_header => {
-                    let limit = max_header;
-                    break Some(StreamClosed::Read(ReadError::TooLarge { limit }));
-                }
+            let raw = match values.next_within(max_header).await {
                 Ok(Some(raw)) => raw,
                 Ok(None) => break None,
                 Err(e) => break Some(StreamClosed::Read(e)),
@@ -308,15 +370,22 @@ where
             };
             // Not held while the body arrives: the reader stops counting it at its next read.
             drop(raw);
-            let body = match values.next().await {
-                Ok(Some(body)) => body,
-                Ok(None) => break Some(StreamClosed::Read(ReadError::Truncated)),
-                Err(e) => break Some(StreamClosed::Read(e)),
+            let body = match &deadline {
+                Some(d) => tokio::time::timeout(d.after, values.next())
+                    .await
+                    .map_err(|_| ErrorReply::end(d.error.clone())),
+                None => Ok(values.next().await),
             };
-            let (error, body) = match router.call(head.service_method.clone(), body, peer).await {
-                Ok(body) => (String::new(), body),
+            let reply = match body {
+                Ok(Ok(Some(body))) => router.call(head.service_method.clone(), body, peer).await,
+                Ok(Ok(None)) => break Some(StreamClosed::Read(ReadError::Truncated)),
+                Ok(Err(e)) => break Some(StreamClosed::Read(e)),
+                Err(late) => Err(late),
+            };
+            let (error, body, end) = match reply {
+                Ok(body) => (String::new(), body, false),
                 // rpc.md §3.1: the error text in the header, an empty map as the body.
-                Err(error) => (error, EMPTY_MAP.to_vec()),
+                Err(e) => (e.text, EMPTY_MAP.to_vec(), e.end_stream),
             };
             let head = ResponseHeader {
                 error,
@@ -338,10 +407,11 @@ where
             {
                 break Some(StreamClosed::Write(e));
             }
+            if end {
+                break Some(StreamClosed::Ended(head.error));
+            }
         };
-        // shortcut: a stream closed for bad input ends with a FIN like a finished one, not a
-        // RST; the client sees the stream end either way, the product sees the report. Upgrade
-        // if a client must tell them apart.
+        // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
         let _ = values.get_mut().shutdown().await;
         closed
     }

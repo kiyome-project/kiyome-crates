@@ -4,7 +4,9 @@
 use std::io;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use kiyome_codec::Value;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -12,13 +14,47 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const EMPTY_MAP: [u8; 1] = [0x80];
 
 /// A request header, `{Seq, ServiceMethod}` (`rpc.md` §3). Other keys are ignored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// It decodes leniently, by the rules of unsu `rpc.md` §9.2 (ruling M4c-Q3): a missing `Seq` is
+/// 0, a missing or nil `ServiceMethod` is `""`, and a map with a nil key gives both defaults.
+/// A header that is not a map, or whose `Seq` is not a non-negative integer or whose
+/// `ServiceMethod` is not a string, fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RequestHeader {
     /// The call's sequence number, echoed in the response.
     pub seq: u64,
     /// `Service.Method`.
     pub service_method: String,
+}
+
+impl<'de> Deserialize<'de> for RequestHeader {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Value::Map(entries) = Value::deserialize(d)? else {
+            return Err(D::Error::custom("request header is not a map"));
+        };
+        let mut head = Self::default();
+        if entries.iter().any(|(k, _)| matches!(k, Value::Nil)) {
+            return Ok(head);
+        }
+        for (k, v) in &entries {
+            match (k.as_str(), v) {
+                (Some("Seq"), v) => {
+                    head.seq = v
+                        .as_u64()
+                        .ok_or_else(|| D::Error::custom("Seq is not an unsigned integer"))?;
+                }
+                (Some("ServiceMethod"), Value::Nil) => head.service_method.clear(),
+                (Some("ServiceMethod"), v) => {
+                    v.as_str()
+                        .ok_or_else(|| D::Error::custom("ServiceMethod is not a string"))?
+                        .clone_into(&mut head.service_method);
+                }
+                _ => {}
+            }
+        }
+        Ok(head)
+    }
 }
 
 /// A response header, `{Error, Seq, ServiceMethod}`: keys sorted, so `Error` comes first
@@ -135,8 +171,22 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
     /// # Errors
     /// See [`ReadError`]. After an error the stream is out of step: drop the reader.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
+        self.read(self.max_value).await
+    }
+
+    /// As [`next`](ValueReader::next), but the value may be at most `limit` bytes, or
+    /// `max_value` when that is smaller. A larger value fails with [`ReadError::TooLarge`] as soon
+    /// as it announces its size, before its bytes are buffered.
+    ///
+    /// # Errors
+    /// See [`ReadError`]. After an error the stream is out of step: drop the reader.
+    pub async fn next_within(&mut self, limit: usize) -> Result<Option<Vec<u8>>, ReadError> {
+        self.read(limit.min(self.max_value)).await
+    }
+
+    async fn read(&mut self, limit: usize) -> Result<Option<Vec<u8>>, ReadError> {
         loop {
-            if self.scan()? {
+            if self.scan(limit)? {
                 let value = self
                     .buf
                     .get(self.start..self.pos)
@@ -208,8 +258,8 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
         Ok(())
     }
 
-    /// Scans the buffered bytes; `true` once the current value is complete.
-    fn scan(&mut self) -> Result<bool, ReadError> {
+    /// Scans the buffered bytes under `limit`; `true` once the current value is complete.
+    fn scan(&mut self, limit: usize) -> Result<bool, ReadError> {
         loop {
             let avail = self.buf.len() - self.pos;
             let n = usize::try_from(self.skip).map_or(avail, |s| s.min(avail));
@@ -238,10 +288,8 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
                 Kind::Items(per) => self.left += n * per,
             }
             // Every value owed takes at least one byte, so this bounds the value before it arrives.
-            if (self.pos - self.start) as u64 + self.skip + self.left > self.max_value as u64 {
-                return Err(ReadError::TooLarge {
-                    limit: self.max_value,
-                });
+            if (self.pos - self.start) as u64 + self.skip + self.left > limit as u64 {
+                return Err(ReadError::TooLarge { limit });
             }
         }
     }

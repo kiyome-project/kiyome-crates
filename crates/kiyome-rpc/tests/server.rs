@@ -18,8 +18,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use kiyome_rpc::{
-    EMPTY_MAP, ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig,
-    SessionError, StreamClosed, StreamReport, ValueReader, serve_session,
+    BodyDeadline, EMPTY_MAP, ErrorReply, ReadError, Reply, RequestHeader, ResponseHeader, Router,
+    SessionConfig, SessionError, StreamClosed, StreamReport, ValueReader, serve_session,
 };
 use proptest::prelude::*;
 use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -36,6 +36,7 @@ const CFG: SessionConfig = SessionConfig {
     max_session_bytes: 1 << 20,
     budget: None,
     idle_timeout: None,
+    body_deadline: None,
     header_options: kiyome_codec::Options::consul(),
     report: None,
 };
@@ -105,7 +106,8 @@ impl Router for TestRouter {
             .push((method.clone(), body.clone()));
         async move {
             match method.as_str() {
-                "PreparedQuery.Get" => Err("Query not found".to_owned()),
+                "PreparedQuery.Get" => Err("Query not found".into()),
+                "Test.End" => Err(ErrorReply::end("x")),
                 "Test.Slow" => {
                     sleep(Duration::from_secs(10)).await;
                     Ok(body)
@@ -225,6 +227,13 @@ impl Calls {
     async fn closed(&mut self) {
         let next = timeout(LONG, self.0.next()).await.unwrap();
         assert!(!matches!(next, Ok(Some(_))), "stream still open: {next:?}");
+    }
+
+    /// The server half-closed the stream with a FIN (a clean EOF, no RST) and sent no byte
+    /// that is not a whole value already read.
+    async fn fin(&mut self) {
+        let next = timeout(LONG, self.0.next()).await.unwrap();
+        assert!(matches!(next, Ok(None)), "no clean EOF: {next:?}");
     }
 }
 
@@ -397,9 +406,9 @@ proptest! {
     }
 }
 
-// req: WIRE-007
-#[tokio::test]
-async fn error_reply_matches_the_recorded_bytes() {
+// req: WIRE-004, WIRE-007
+#[tokio::test(start_paused = true)]
+async fn endpoint_error_keeps_the_stream_open() {
     let (client, _server) = session(TestRouter::default(), CFG);
     let mut s = client.stream().await;
     s.send(70, "PreparedQuery.Get", &EMPTY_MAP).await;
@@ -513,7 +522,7 @@ async fn oversized_value_closes_only_its_stream() {
 
 // req: ARC-6
 // A header under max_value but over max_header would keep its ServiceMethod outside the budget.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn oversized_header_closes_only_its_stream() {
     let (cfg, reports) = reporting(SessionConfig {
         max_header: 64 << 10,
@@ -522,7 +531,9 @@ async fn oversized_header_closes_only_its_stream() {
     let router = TestRouter::default();
     let (client, server) = session(router.clone(), cfg);
     let mut big = client.stream().await;
-    big.send(1, &"x".repeat(1 << 20), &EMPTY_MAP).await;
+    // The server stops reading at the bound: the write may never finish once the window is spent.
+    let call = request(1, &"x".repeat(1 << 20), &EMPTY_MAP);
+    let _ = timeout(Duration::from_secs(1), big.0.get_mut().write_all(&call)).await;
     big.closed().await;
     assert_eq!(
         closes(&reports, 1).await,
@@ -575,29 +586,258 @@ async fn malformed_header_closes_the_stream() {
 }
 
 // req: WIRE-004
-#[tokio::test]
-async fn header_without_service_method_closes_the_stream() {
+// rpc.md §9.2: a missing ServiceMethod is the router's to answer; the stream stays open.
+#[tokio::test(start_paused = true)]
+async fn header_without_service_method_reaches_the_router() {
     let (cfg, reports) = reporting(CFG);
-    let (client, _server) = session(TestRouter::default(), cfg);
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
     let mut s = client.stream().await;
     // {"Seq": 1}
     s.send_raw(&[0x81, 0xa3, b'S', b'e', b'q', 0x01, 0x80])
         .await;
-    s.closed().await;
-    assert_eq!(
-        closes(&reports, 1).await,
-        [Some(
-            "request header: missing field `ServiceMethod`".to_owned()
-        )]
-    );
-    // Other keys are ignored, so a header with only Seq and ServiceMethod and one with an extra
-    // key both decode.
+    assert_eq!(s.recv().await, (ok(1, ""), vec![0x80]));
+    assert_eq!(s.call(2, "Test.Echo", &[0x80]).await.0.seq, 2);
+    // Other keys are ignored, a string one and an integer one, so a header with only Seq and
+    // ServiceMethod and one with extra keys both decode.
     let mut t = client.stream().await;
-    let mut extra = vec![0x83, 0xa3, b'F', b'o', b'o', 0xc0];
+    let mut extra = vec![0x84, 0xa3, b'F', b'o', b'o', 0xc0, 0x01, 0xa1, b'x'];
     extra.extend_from_slice(&request(5, "Test.Echo", &[0x80])[1..]);
     t.send_raw(&extra).await;
     assert_eq!(t.recv().await, (ok(5, "Test.Echo"), vec![0x80]));
     assert_eq!(t.call(6, "Test.Echo", &[0x80]).await.0.seq, 6);
+    let methods: Vec<_> = router.calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(methods, ["", "Test.Echo", "Test.Echo", "Test.Echo"]);
+    assert!(reports.lock().unwrap().is_empty());
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn missing_seq_and_service_method_reach_the_router_as_defaults() {
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), CFG);
+    let seq = [0xa3, b'S', b'e', b'q'];
+    let sm = [&[0xad][..], b"ServiceMethod"].concat();
+    let echo = [&[0xa9][..], b"Test.Echo"].concat();
+    // rpc.md §9.2 (M4c-Q3): header, then the reply's Seq; the router sees "" each time.
+    let cases: [(Vec<u8>, u64); 4] = [
+        (vec![0x80], 0),
+        ([&[0x81][..], &seq, &[0x07]].concat(), 7),
+        ([&[0x82][..], &seq, &[0x07], &sm, &[0xc0]].concat(), 7),
+        // A nil key: Seq 0 and "" whatever the other keys hold.
+        (
+            [&[0x83, 0xc0, 0x01][..], &seq, &[0x07], &sm, &echo].concat(),
+            0,
+        ),
+    ];
+    for (i, (head, want)) in cases.into_iter().enumerate() {
+        let mut s = client.stream().await;
+        s.send_raw(&[head, vec![0x80]].concat()).await;
+        assert_eq!(s.recv().await, (ok(want, ""), vec![0x80]), "case {i}");
+        // The stream stays open (rpc.md §9.2: not an error of this layer).
+        assert_eq!(s.call(9, "Test.Echo", &[0x80]).await.0.seq, 9, "case {i}");
+    }
+    let methods: Vec<_> = router.calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(methods, ["", "Test.Echo"].repeat(4));
+}
+
+// req: ARC-6
+// rpc.md §9.2 kind 2: a header that does not decode gets no reply and a FIN.
+#[tokio::test(start_paused = true)]
+async fn ill_typed_header_gets_no_reply() {
+    let (cfg, reports) = reporting(CFG);
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
+    let mut other = client.stream().await;
+    assert_eq!(other.call(1, "Test.Echo", &[0x80]).await.0.seq, 1);
+    let seq = [0xa3, b'S', b'e', b'q'];
+    let sm = [&[0xad][..], b"ServiceMethod"].concat();
+    let echo = [&[0xa9][..], b"Test.Echo"].concat();
+    let bad: [Vec<u8>; 5] = [
+        // ServiceMethod 7.
+        [&[0x82][..], &seq, &[0x01], &sm, &[0x07]].concat(),
+        // Seq "a".
+        [&[0x82][..], &seq, &[0xa1, b'a'], &sm, &echo].concat(),
+        // A string, an array.
+        vec![0xa1, b'x'],
+        vec![0x92, 0x01, 0x02],
+        // The byte c1.
+        vec![0xc1],
+    ];
+    for head in bad {
+        let mut s = client.stream().await;
+        s.send_raw(&[head.clone(), vec![0x80]].concat()).await;
+        s.fin().await;
+    }
+    closes(&reports, 5).await;
+    let kinds: Vec<_> = reports
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| match &r.closed {
+            Some(StreamClosed::Read(ReadError::Invalid(_))) => "invalid",
+            Some(StreamClosed::Header(_)) => "header",
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(kinds, ["header", "header", "header", "header", "invalid"]);
+    assert_eq!(router.calls().len(), 1);
+    assert_eq!(other.call(2, "Test.Echo", &[0x80]).await.0.seq, 2);
+}
+
+// req: ARC-6
+// rpc.md §9.2: an error of the RPC layer is answered, then the stream is half-closed.
+#[tokio::test(start_paused = true)]
+async fn layer_error_replies_then_half_closes() {
+    let (cfg, reports) = reporting(CFG);
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
+    let mut s = client.stream().await;
+    let reply = s.call(12, "Test.End", &[0x80]).await;
+    let want = ResponseHeader {
+        error: "x".to_owned(),
+        ..ok(12, "Test.End")
+    };
+    assert_eq!(reply, (want, EMPTY_MAP.to_vec()));
+    // A FIN, no RST.
+    s.fin().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some("ended by the error reply: x".to_owned())]
+    );
+    // A further request on it is not answered and never reaches the router.
+    let _ =
+        s.0.get_mut()
+            .write_all(&request(13, "Test.Echo", &[0x80]))
+            .await;
+    let _ = s.0.get_mut().flush().await;
+    s.closed().await;
+    // A new stream is.
+    let mut t = client.stream().await;
+    assert_eq!(t.call(14, "Test.Echo", &[0x80]).await.0.seq, 14);
+    let methods: Vec<_> = router.calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(methods, ["Test.End", "Test.Echo"]);
+}
+
+/// A request header `{Seq: seq, ServiceMethod: <n bytes as raw16>}`: n + 23 bytes (rpc.md §9.2).
+fn header16(seq: u8, n: u16) -> Vec<u8> {
+    assert!(seq < 0x80, "a positive fixint");
+    let head = [
+        &[0x82, 0xa3][..],
+        b"Seq",
+        &[seq, 0xad],
+        b"ServiceMethod",
+        &str16(n),
+    ]
+    .concat();
+    assert_eq!(head.len(), usize::from(n) + 23);
+    head
+}
+
+// req: ARC-6
+// rpc.md §9.2: 511- and 512-byte headers are answered, 513 bytes and 1 MiB are not.
+#[tokio::test(start_paused = true)]
+async fn header_over_max_header_is_refused_before_buffering() {
+    let (cfg, reports) = reporting(SessionConfig {
+        max_header: 512,
+        ..CFG
+    });
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
+    for (seq, n) in [(1, 488), (2, 489)] {
+        let mut s = client.stream().await;
+        s.send_raw(&[header16(seq, n), vec![0x80]].concat()).await;
+        let method = "x".repeat(usize::from(n));
+        assert_eq!(s.recv().await, (ok(u64::from(seq), &method), vec![0x80]));
+    }
+    let mut over = client.stream().await;
+    over.send_raw(&[header16(3, 490), vec![0x80]].concat())
+        .await;
+    over.fin().await;
+    assert_eq!(router.calls().len(), 2);
+    // The two answered streams were dropped by the client.
+    assert_eq!(closes(&reports, 3).await[..2], [None, None]);
+    assert!(matches!(
+        reports.lock().unwrap()[2].closed,
+        Some(StreamClosed::Read(ReadError::TooLarge { limit: 512 }))
+    ));
+
+    // A 1 MiB header under a large max_value, with a shared budget of exactly 512 + 8 KiB: the
+    // reader stops at the header bound, else it would overrun the budget (OverBudget).
+    let shared = Arc::new(tokio::sync::Semaphore::new(512 + 8 * 1024));
+    let (cfg, reports) = reporting(SessionConfig {
+        max_header: 512,
+        budget: Some(Arc::clone(&shared)),
+        ..CFG_4M
+    });
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
+    let mut big = client.stream().await;
+    let mut head = [&[0x82, 0xa3][..], b"Seq", &[0x04, 0xad], b"ServiceMethod"].concat();
+    head.push(0xdb);
+    head.extend_from_slice(&(1u32 << 20).to_be_bytes());
+    head.resize(head.len() + (1 << 20), b'x');
+    // The server stops reading: the write may never finish once the window is spent.
+    let _ = timeout(Duration::from_secs(1), big.0.get_mut().write_all(&head)).await;
+    big.fin().await;
+    closes(&reports, 1).await;
+    assert!(
+        matches!(
+            reports.lock().unwrap()[0].closed,
+            Some(StreamClosed::Read(ReadError::TooLarge { limit: 512 }))
+        ),
+        "{:?}",
+        reports.lock().unwrap()
+    );
+    assert_eq!(router.calls().len(), 0);
+    assert_eq!(shared.available_permits(), 512 + 8 * 1024);
+    let mut s = client.stream().await;
+    assert_eq!(s.call(5, "Test.Echo", &[0x80]).await.0.seq, 5);
+}
+
+// req: ARC-6
+// rpc.md §9.2: the body must arrive within the deadline from the end of the header.
+#[tokio::test(start_paused = true)]
+async fn body_deadline_replies_the_product_text() {
+    let (cfg, reports) = reporting(SessionConfig {
+        body_deadline: Some(BodyDeadline {
+            after: Duration::from_secs(5),
+            error: "deadline text".to_owned(),
+        }),
+        ..CFG
+    });
+    let router = TestRouter::default();
+    let (client, _server) = session(router.clone(), cfg);
+    // A header without its body.
+    let mut s = client.stream().await;
+    s.send_raw(&request(21, "Test.Echo", &[])).await;
+    let start = Instant::now();
+    let reply = s.recv().await;
+    let took = start.elapsed();
+    let tick = Duration::from_millis(1);
+    let after = Duration::from_secs(5);
+    assert!(took + tick >= after && took <= after + tick, "{took:?}");
+    let want = ResponseHeader {
+        error: "deadline text".to_owned(),
+        ..ok(21, "Test.Echo")
+    };
+    assert_eq!(reply, (want, EMPTY_MAP.to_vec()));
+    s.fin().await;
+    assert_eq!(
+        closes(&reports, 1).await,
+        [Some("ended by the error reply: deadline text".to_owned())]
+    );
+    assert_eq!(router.calls().len(), 0);
+    // A body 4.5 s after its header is answered, and the stream goes on.
+    let mut t = client.stream().await;
+    t.send_raw(&request(22, "Test.Echo", &[])).await;
+    sleep(Duration::from_millis(4500)).await;
+    t.send_raw(&[0x80]).await;
+    assert_eq!(t.recv().await, (ok(22, "Test.Echo"), vec![0x80]));
+    // A stream idle for 8 s before its header is not cut.
+    sleep(Duration::from_secs(8)).await;
+    assert_eq!(t.call(23, "Test.Echo", &[0x80]).await.0.seq, 23);
+    assert_eq!(reports.lock().unwrap().len(), 1);
 }
 
 // req: ARC-6
@@ -717,6 +957,17 @@ async fn value_reader_reports_each_failure() {
     // The limit is in the error, and an I/O error passes through.
     let err = reader(&str16(100), 50).next().await.unwrap_err();
     assert_eq!(err.to_string(), "msgpack value larger than 50 bytes");
+    // next_within reads under the smaller of its limit and max_value.
+    let mut r = reader(&[str16(40), str16(40)].concat(), 50);
+    assert_eq!(r.next_within(43).await.unwrap(), Some(str16(40)));
+    assert!(matches!(
+        r.next_within(42).await,
+        Err(ReadError::TooLarge { limit: 42 })
+    ));
+    assert!(matches!(
+        reader(&str16(100), 50).next_within(1000).await,
+        Err(ReadError::TooLarge { limit: 50 })
+    ));
     assert!(matches!(
         ValueReader::new(Broken, 10).next().await,
         Err(ReadError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset
@@ -847,6 +1098,7 @@ async fn out_of_range_config_is_refused() {
         ),
         (4 << 20, 64 << 10, 256, 64 << 20)
     );
+    assert!(d.body_deadline.is_none());
     assert!(format!("{d:?}").contains("report: false"));
 }
 
