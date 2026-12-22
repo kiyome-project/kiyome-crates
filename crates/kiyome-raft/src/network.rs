@@ -17,7 +17,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, Raft, RaftTypeConfig};
+use openraft::{BasicNode, LogId, Raft, RaftLogId, RaftTypeConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -71,6 +71,15 @@ where
     writer.write_u32(len).await?;
     writer.write_all(&bytes).await?;
     writer.flush().await
+}
+
+/// The encoded size of `value`: the payload length [`write_frame`] would send.
+///
+/// # Errors
+/// Fails on encoding errors.
+pub fn frame_len<T: Serialize>(value: &T) -> io::Result<usize> {
+    postcard::serialize_with_flavor(value, postcard::ser_flavors::Size::default())
+        .map_err(io::Error::other)
 }
 
 /// Reads one length-prefixed frame.
@@ -180,6 +189,7 @@ where
 #[derive(Debug, Clone)]
 pub struct StreamNetworkFactory<C, K> {
     connector: K,
+    max_frame: u32,
     _types: PhantomData<fn() -> C>,
 }
 
@@ -188,7 +198,17 @@ impl<C, K> StreamNetworkFactory<C, K> {
     pub fn new(connector: K) -> Self {
         Self {
             connector,
+            max_frame: MAX_FRAME,
             _types: PhantomData,
+        }
+    }
+
+    /// Bounds the `AppendEntries` frames the clients send (ruling: M4c-Q7, M4c-Q29).
+    #[must_use]
+    pub fn with_max_frame(self, max: u32) -> Self {
+        Self {
+            max_frame: max,
+            ..self
         }
     }
 }
@@ -203,6 +223,7 @@ where
     async fn new_client(&mut self, target: C::NodeId, node: &BasicNode) -> Self::Network {
         StreamNetwork {
             connector: self.connector.clone(),
+            max_frame: self.max_frame,
             target,
             addr: node.addr.clone(),
             _types: PhantomData,
@@ -214,6 +235,7 @@ where
 #[derive(Debug)]
 pub struct StreamNetwork<C: RaftTypeConfig, K> {
     connector: K,
+    max_frame: u32,
     target: C::NodeId,
     addr: String,
     _types: PhantomData<fn() -> C>,
@@ -266,6 +288,42 @@ where
         }
     }
 
+    /// Keeps the longest prefix of `rpc.entries` whose frame fits in `max_frame`
+    /// (ruling: M4c-Q7). Returns the last log id kept when entries were cut.
+    ///
+    /// # Errors
+    /// Fails when not even the first entry fits.
+    fn fit(&self, rpc: &mut AppendEntriesRequest<C>) -> io::Result<Option<LogId<C::NodeId>>> {
+        let header = Request::<C>::Append(AppendEntriesRequest {
+            vote: rpc.vote.clone(),
+            prev_log_id: rpc.prev_log_id.clone(),
+            leader_commit: rpc.leader_commit.clone(),
+            entries: Vec::new(),
+        });
+        // `header` counts the empty list's one length byte; a varint length takes at most 10.
+        let mut used = frame_len(&header)?.saturating_add(9);
+        let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
+        let mut keep = 0;
+        for entry in &rpc.entries {
+            used = used.saturating_add(frame_len(entry)?);
+            if used > max {
+                break;
+            }
+            keep += 1;
+        }
+        if keep == rpc.entries.len() {
+            return Ok(None);
+        }
+        rpc.entries.truncate(keep);
+        let last = rpc
+            .entries
+            .last()
+            .map(|e| e.get_log_id().clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "entry too large"))?;
+        rpc.leader_commit = rpc.leader_commit.clone().min(Some(last.clone()));
+        Ok(Some(last))
+    }
+
     fn unexpected<E: std::error::Error>() -> RPCError<C::NodeId, C::Node, E> {
         RPCError::Network(NetworkError::new(&io::Error::new(
             io::ErrorKind::InvalidData,
@@ -281,11 +339,18 @@ where
 {
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<C>,
+        mut rpc: AppendEntriesRequest<C>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<C::NodeId>, RPCError<C::NodeId, C::Node, RaftError<C::NodeId>>>
     {
+        let part = self
+            .fit(&mut rpc)
+            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         match self.call(Request::Append(rpc), &option).await {
+            // openraft sends the rest after a partial success (ruling: M4c-Q7).
+            Ok(Response::Append(Ok(AppendEntriesResponse::Success))) if part.is_some() => {
+                Ok(AppendEntriesResponse::PartialSuccess(part))
+            }
             Ok(Response::Append(Ok(resp))) => Ok(resp),
             Ok(Response::Append(Err(e))) => Err(RPCError::RemoteError(RemoteError::new(
                 self.target.clone(),
@@ -339,10 +404,10 @@ mod tests {
 
     use openraft::error::Fatal;
     use openraft::storage::SnapshotMeta;
-    use openraft::{BasicNode, Vote};
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Vote};
 
     use super::*;
-    use crate::kv::KvConfig;
+    use crate::kv::{KvConfig, KvRequest};
 
     type Responder = Arc<dyn Fn(Request<KvConfig>) -> Option<Response<KvConfig>> + Send + Sync>;
 
@@ -601,6 +666,128 @@ mod tests {
         assert!(checked_len(67_108_865, MAX_FRAME).is_err());
         assert_eq!(checked_len(8, 8).unwrap(), 8);
         assert!(checked_len(9, 8).is_err());
+    }
+
+    type Sent = Arc<std::sync::Mutex<Vec<(usize, AppendEntriesRequest<KvConfig>)>>>;
+
+    /// A peer behind `max` that records each `AppendEntries` frame (encoded size, request).
+    async fn recording(
+        max: u32,
+        reply: fn() -> AppendEntriesResponse<u64>,
+    ) -> (StreamNetwork<KvConfig, Fake>, Sent) {
+        let sent = Sent::default();
+        let log = Arc::clone(&sent);
+        let respond: Responder = Arc::new(move |req| {
+            let len = postcard::to_stdvec(&req).unwrap().len();
+            match req {
+                Request::Append(rpc) => log.lock().unwrap().push((len, rpc)),
+                _ => unreachable!("only AppendEntries is sent"),
+            }
+            Some(Response::Append(Ok(reply())))
+        });
+        let fake = Fake {
+            respond,
+            refuse: false,
+        };
+        let mut factory = StreamNetworkFactory::<KvConfig, _>::new(fake).with_max_frame(max);
+        (factory.new_client(2, &BasicNode::new("peer")).await, sent)
+    }
+
+    fn log_id(index: u64) -> LogId<u64> {
+        LogId::new(CommittedLeaderId::new(1, 1), index)
+    }
+
+    /// `n` entries from index 1 whose value is `value` bytes long.
+    fn entries(n: u64, value: usize) -> Vec<Entry<KvConfig>> {
+        (1..=n)
+            .map(|i| Entry {
+                log_id: log_id(i),
+                payload: EntryPayload::Normal(KvRequest::Set {
+                    key: "k".into(),
+                    value: "x".repeat(value),
+                }),
+            })
+            .collect()
+    }
+
+    fn append_of(entries: Vec<Entry<KvConfig>>) -> AppendEntriesRequest<KvConfig> {
+        AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: Some(log_id(0)),
+            entries,
+            leader_commit: Some(log_id(10)),
+        }
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn append_over_the_frame_limit_sends_the_first_part() {
+        let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
+        let all = entries(10, 92);
+        assert!(all.iter().all(|e| frame_len(e).unwrap() == 100));
+        let resp = net.append_entries(append_of(all), option()).await.unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let (len, part) = &sent[0];
+        assert!(*len <= 400, "{len}");
+        assert!(
+            (1..10).contains(&part.entries.len()),
+            "{}",
+            part.entries.len()
+        );
+        assert_eq!(part.prev_log_id, Some(log_id(0)));
+        let id = part.entries.last().unwrap().log_id;
+        assert_eq!(resp, AppendEntriesResponse::PartialSuccess(Some(id)));
+        assert!(part.leader_commit <= Some(id), "{:?}", part.leader_commit);
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn part_answered_conflict_returns_conflict() {
+        let (mut net, sent) = recording(400, || AppendEntriesResponse::Conflict).await;
+        let resp = net.append_entries(append_of(entries(10, 92)), option());
+        assert_eq!(resp.await.unwrap(), AppendEntriesResponse::Conflict);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn single_entry_over_the_limit_is_a_network_error() {
+        let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
+        let resp = net.append_entries(append_of(entries(1, 500)), option());
+        assert!(matches!(resp.await, Err(RPCError::Network(_))));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn heartbeat_is_one_frame() {
+        let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
+        let resp = net.append_entries(append_of(vec![]), option()).await;
+        assert_eq!(resp.unwrap(), AppendEntriesResponse::Success);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn append_that_fits_is_sent_whole() {
+        let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
+        let resp = net
+            .append_entries(append_of(entries(3, 92)), option())
+            .await;
+        assert_eq!(resp.unwrap(), AppendEntriesResponse::Success);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.entries.len(), 3);
+        assert_eq!(sent[0].1.leader_commit, Some(log_id(10)));
+    }
+
+    // req: RFT-002
+    #[test]
+    fn max_frame_defaults_to_max_frame() {
+        let factory = StreamNetworkFactory::<KvConfig, _>::new(TcpConnector);
+        assert_eq!(factory.max_frame, MAX_FRAME);
     }
 
     #[tokio::test]
