@@ -241,6 +241,14 @@ pub struct StreamNetwork<C: RaftTypeConfig, K> {
     _types: PhantomData<fn() -> C>,
 }
 
+/// The `leader_commit` of a part that ends at `last` (ruling: M4c-Q7).
+fn capped<NID: openraft::NodeId>(
+    commit: Option<&LogId<NID>>,
+    last: &LogId<NID>,
+) -> Option<LogId<NID>> {
+    commit.cloned().min(Some(last.clone()))
+}
+
 /// Why a call failed before a response arrived.
 enum CallError {
     Unreachable(io::Error),
@@ -297,21 +305,36 @@ where
         let header = Request::<C>::Append(AppendEntriesRequest {
             vote: rpc.vote.clone(),
             prev_log_id: rpc.prev_log_id.clone(),
-            leader_commit: rpc.leader_commit.clone(),
+            leader_commit: None,
             entries: Vec::new(),
         });
-        // `header` counts the empty list's one length byte; a varint length takes at most 10.
-        let mut used = frame_len(&header)?.saturating_add(9);
+        // postcard writes fields back to back: a part's frame is `header` with the empty list's
+        // length and the `None` commit swapped for the part's. Exact for any leader id.
+        let fixed = frame_len(&header)?
+            .saturating_sub(frame_len(&0_usize)?)
+            .saturating_sub(frame_len(&None::<LogId<C::NodeId>>)?);
         let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
-        let mut keep = 0;
-        for entry in &rpc.entries {
-            used = used.saturating_add(frame_len(entry)?);
+        let all = rpc.entries.len();
+        let (mut entries_len, mut keep) = (0_usize, 0);
+        for (i, entry) in rpc.entries.iter().enumerate() {
+            let count = i + 1;
+            entries_len = entries_len.saturating_add(frame_len(entry)?);
+            // A cut part carries `min(leader_commit, last)`; a whole request goes out unchanged.
+            let commit = if count == all {
+                rpc.leader_commit.clone()
+            } else {
+                capped(rpc.leader_commit.as_ref(), entry.get_log_id())
+            };
+            let used = fixed
+                .saturating_add(frame_len(&count)?)
+                .saturating_add(entries_len)
+                .saturating_add(frame_len(&commit)?);
             if used > max {
                 break;
             }
-            keep += 1;
+            keep = count;
         }
-        if keep == rpc.entries.len() {
+        if keep == all {
             return Ok(None);
         }
         rpc.entries.truncate(keep);
@@ -320,7 +343,7 @@ where
             .last()
             .map(|e| e.get_log_id().clone())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "entry too large"))?;
-        rpc.leader_commit = rpc.leader_commit.clone().min(Some(last.clone()));
+        rpc.leader_commit = capped(rpc.leader_commit.as_ref(), &last);
         Ok(Some(last))
     }
 
@@ -781,6 +804,87 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1.entries.len(), 3);
         assert_eq!(sent[0].1.leader_commit, Some(log_id(10)));
+    }
+
+    /// Term-1 entries led by node `u64::MAX` at high indexes, committed under term 2 by node 1:
+    /// `min(leader_commit, last)` encodes 17 bytes longer than `leader_commit`.
+    fn old_term_append(n: u64) -> AppendEntriesRequest<KvConfig> {
+        let old = |i| LogId::new(CommittedLeaderId::new(1, u64::MAX), (1 << 60) + i);
+        AppendEntriesRequest {
+            vote: Vote::new(2, 1),
+            prev_log_id: Some(old(0)),
+            entries: (1..=n)
+                .map(|i| Entry {
+                    log_id: old(i),
+                    payload: EntryPayload::Blank,
+                })
+                .collect(),
+            leader_commit: Some(LogId::new(CommittedLeaderId::new(2, 1), 1)),
+        }
+    }
+
+    /// The real frame of the first `k` entries of `rpc`, as M4c-Q7 says they are sent.
+    fn part_len(rpc: &AppendEntriesRequest<KvConfig>, k: usize) -> usize {
+        let mut part = rpc.clone();
+        part.entries.truncate(k);
+        if k < rpc.entries.len() {
+            part.leader_commit = part.leader_commit.min(Some(part.entries[k - 1].log_id));
+        }
+        postcard::to_stdvec(&Request::<KvConfig>::Append(part))
+            .unwrap()
+            .len()
+    }
+
+    /// Sends `rpc` under `max`: the response, and each written frame's (size, entry count).
+    async fn send_under(
+        rpc: &AppendEntriesRequest<KvConfig>,
+        max: usize,
+    ) -> (Option<AppendEntriesResponse<u64>>, Vec<(usize, usize)>) {
+        let max = u32::try_from(max).unwrap();
+        let (mut net, sent) = recording(max, || AppendEntriesResponse::Success).await;
+        let resp = net.append_entries(rpc.clone(), option()).await.ok();
+        let sent = sent.lock().unwrap();
+        (
+            resp,
+            sent.iter().map(|(n, p)| (*n, p.entries.len())).collect(),
+        )
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn frames_never_exceed_the_limit_for_any_leader_id() {
+        let rpc = old_term_append(10);
+        let lens: Vec<usize> = (1..=10).map(|k| part_len(&rpc, k)).collect();
+        for max in lens[0] - 1..=lens[9] + 1 {
+            let fit = lens.iter().take_while(|&&n| n <= max).count();
+            let want_resp = match fit {
+                0 => None,
+                10 => Some(AppendEntriesResponse::Success),
+                k => Some(AppendEntriesResponse::PartialSuccess(Some(
+                    rpc.entries[k - 1].log_id,
+                ))),
+            };
+            let want_sent: Vec<_> = (fit > 0)
+                .then(|| (lens[fit - 1], fit))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                send_under(&rpc, max).await,
+                (want_resp, want_sent),
+                "max {max}"
+            );
+        }
+
+        // Only the first entry fits, in a frame of exactly `max`.
+        let (resp, sent) = send_under(&rpc, lens[0]).await;
+        assert_eq!(sent, [(lens[0], 1)]);
+        let first = rpc.entries[0].log_id;
+        assert_eq!(
+            resp,
+            Some(AppendEntriesResponse::PartialSuccess(Some(first)))
+        );
+        // The exact boundary: five entries in a frame of exactly `max`.
+        assert_eq!(send_under(&rpc, lens[4]).await.1, [(lens[4], 5)]);
     }
 
     // req: RFT-002
