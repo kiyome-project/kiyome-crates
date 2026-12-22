@@ -553,14 +553,8 @@ impl Core {
             .map_or(from, |(ip, port)| SocketAddr::new(ip, port))
     }
 
-    /// ruling: M4b-Q47 — not unspecified, multicast or broadcast; loopback only when the
-    /// local advertise address is loopback.
     fn usable(&self, ip: IpAddr) -> bool {
-        let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
-        !ip.is_unspecified()
-            && !ip.is_multicast()
-            && !broadcast
-            && (!ip.is_loopback() || self.cfg.advertise.ip().is_loopback())
+        usable(ip, self.cfg.advertise.ip())
     }
 
     fn ping(&self, seq_no: u32, node: String) -> Msg {
@@ -938,7 +932,17 @@ fn random_below(rng: &dyn Rng, d: Duration) -> Duration {
     Duration::from_nanos(below(rng, nanos).unwrap_or(0))
 }
 
-pub(super) fn ip_bytes(a: SocketAddr) -> Vec<u8> {
+/// ruling: M4b-Q47 — not unspecified, multicast or broadcast; loopback only when the
+/// local advertise address `local` is loopback.
+pub(crate) fn usable(ip: IpAddr, local: IpAddr) -> bool {
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !broadcast
+        && (!ip.is_loopback() || local.is_loopback())
+}
+
+pub(crate) fn ip_bytes(a: SocketAddr) -> Vec<u8> {
     match a.ip() {
         IpAddr::V4(v4) => v4.octets().to_vec(),
         IpAddr::V6(v6) => v6.octets().to_vec(),

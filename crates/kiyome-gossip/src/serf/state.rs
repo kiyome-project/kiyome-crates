@@ -1,26 +1,32 @@
 //! The sans-I/O Serf: member status from memberlist events, join and leave intents, leave and
-//! force-leave, user events, the push/pull state and the three Serf queues (gossip.md §11.1,
-//! §11.2, §12.4, §13.1–§13.4).
+//! force-leave, user events, queries, the push/pull state and the three Serf queues
+//! (gossip.md §11.1, §11.2, §12.4, §13.1–§13.5).
 //!
 //! `now` is an argument from the caller's monotonic clock, as for the memberlist core.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kiyome_core::Rng;
+use kiyome_core::rng::shuffle;
+use regex::RegexBuilder;
 
 use super::clock::LamportClock;
 use super::config::{META_LIMIT, SerfConfig, SerfLimits};
 use super::messages::{
-    EventEntry, EventSlot, JOIN, JoinIntent, LEAVE, LeaveIntent, SerfMsg, SerfPushPull,
-    SerfWireError, USER_EVENT, UserEvent, decode_serf, decode_state, encode_serf,
+    EventEntry, EventSlot, Filter, JOIN, JoinIntent, LEAVE, LeaveIntent, QUERY, QUERY_FLAG_ACK,
+    QUERY_FLAG_NO_BROADCAST, QUERY_RESPONSE, Query, QueryResponse, RELAY, RelayAddr, RelayHeader,
+    SerfMsg, SerfPushPull, SerfWireError, USER_EVENT, UserEvent, decode_filter, decode_serf,
+    decode_state, encode_filter, encode_serf,
 };
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
-use crate::members::{Member, MemberEvent};
+use crate::memberlist::{ip_bytes, usable};
+use crate::members::{Member, MemberEvent, ip_from};
 use crate::queue::{BroadcastId, BroadcastQueue};
 use crate::wire::Vsn;
 
@@ -94,6 +100,118 @@ pub enum SerfEvent {
     MemberReap(SerfMember),
     /// A user event was accepted (gossip.md §13.4).
     User(UserEventInfo),
+    /// A query applies here (gossip.md §13.5); answer it with [`Serf::respond`].
+    Query(QueryRequest),
+}
+
+/// `_serf_` queries are internal and never shown (gossip.md §13.5).
+const INTERNAL_QUERY: &str = "_serf_"; // gossip.md §13.5
+/// `Vsn` index of the Serf protocol max, and the least that relays (gossip.md §8.1, §13.5).
+const VSN_SERF_MAX: usize = 4; // gossip.md §8.1
+const RELAY_MIN_PROTOCOL: u8 = 5; // gossip.md §13.5
+/// `Vsn` index of the Serf protocol current, and the least that queries (gossip.md §8.1,
+/// §13.5).
+const VSN_SERF_CUR: usize = 5; // gossip.md §8.1
+const QUERY_MIN_PROTOCOL: u8 = 4; // gossip.md §13.5
+
+/// How [`Serf::query`] sends a query (gossip.md §12.2, §13.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryParams {
+    /// Filters, all of which must match at a member for the query to apply there.
+    pub filters: Vec<Filter>,
+    /// Ask every member the query applies to for an ack.
+    pub request_ack: bool,
+    /// Members each ack and response is relayed through.
+    pub relay_factor: u8,
+    /// `None` is [`default_query_timeout`] over the alive members.
+    pub timeout: Option<Duration>,
+}
+
+/// A query sent by [`Serf::query`]: its `LTime` and `ID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueryId {
+    /// Query clock time.
+    pub ltime: u64,
+    /// Random 31-bit id.
+    pub id: u32,
+}
+
+/// A query that applies here (gossip.md §13.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryRequest {
+    /// Query clock time.
+    pub ltime: u64,
+    /// Query id.
+    pub id: u32,
+    /// Query name.
+    pub name: String,
+    /// Query payload.
+    pub payload: Vec<u8>,
+    /// The querying node.
+    pub source_node: String,
+    /// [`Serf::respond`] is refused from this time on (receipt plus `Timeout`).
+    pub deadline: Duration,
+    /// The query's `Addr:Port`, where acks and responses go.
+    to: SocketAddr,
+    /// `RelayFactor`, clamped to `max_relay_factor` (ruling M4b-Q76).
+    relay_factor: u8,
+    responded: Responded,
+}
+
+/// Whether a [`QueryRequest`] was answered. Clones share it, and equality ignores it.
+#[derive(Debug, Clone, Default)]
+struct Responded(Arc<AtomicBool>);
+
+impl PartialEq for Responded {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Responded {}
+
+/// An ack or response to a query sent by [`Serf::query`] (gossip.md §13.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryReply {
+    /// The query reached `from` and applies there.
+    Ack {
+        /// The responding node.
+        from: String,
+    },
+    /// `from` answered.
+    Response {
+        /// The responding node.
+        from: String,
+        /// Response payload.
+        payload: Vec<u8>,
+    },
+}
+
+/// A local query collecting acks and responses until its deadline (gossip.md §13.5).
+#[derive(Debug)]
+struct Pending {
+    deadline: Duration,
+    acks: BTreeSet<String>,
+    responses: BTreeSet<String>,
+}
+
+/// The default query timeout (gossip.md §13.5): `gossip_interval x mult x ceil(log10(alive +
+/// 1))`.
+#[must_use]
+pub fn default_query_timeout(gossip_interval: Duration, mult: u32, alive: usize) -> Duration {
+    // ceil(log10(n + 1)) is the number of decimal digits of n, and 0 for 0.
+    let digits = alive.checked_ilog10().map_or(0, |d| d.saturating_add(1));
+    gossip_interval.saturating_mul(mult).saturating_mul(digits)
+}
+
+/// The slot of `ltime` in a buffer of `len` slots whose clock is at `clock`, or `None` when
+/// it is more than `len` behind (gossip.md §13.4, §13.5: the length is the window).
+fn slot_of(ltime: u64, clock: u64, len: usize) -> Option<usize> {
+    let window = u64::try_from(len).unwrap_or(u64::MAX);
+    if clock > window && ltime < clock.saturating_sub(window) {
+        return None;
+    }
+    usize::try_from(ltime.checked_rem(window)?).ok()
 }
 
 /// A user event (gossip.md §12.2, §13.4).
@@ -125,10 +243,36 @@ pub enum SerfError {
     /// `force_leave` named the local node, which leaves with `begin_leave`.
     #[error("the local node cannot be forced out; leave it instead")]
     ForceLeaveSelf,
-    /// The event clock is above `u64::MAX - 2^32`, where peers drop every time (ruling
-    /// M4b-Q102).
-    #[error("the event clock is exhausted")]
+    /// The event or query clock is above `u64::MAX - 2^32`, where peers drop every time
+    /// (ruling M4b-Q102).
+    #[error("the clock is exhausted")]
     ClockExhausted,
+    /// An encoded query over `SerfLimits::query_size` (gossip.md §13.5).
+    #[error("query of {len} bytes, over {max}")]
+    QueryTooLarge {
+        /// The encoded query, bytes.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// The local Serf protocol (`Vsn[5]`, 0 before memberlist reported the local member) is
+    /// below 4, the least that sends queries (gossip.md §13.5).
+    #[error("Serf protocol {0} is too old for queries")]
+    ProtocolTooOld(u8),
+    /// An encoded response over `SerfLimits::query_response_size` (gossip.md §13.5).
+    #[error("query response of {len} bytes, over {max}")]
+    ResponseTooLarge {
+        /// The encoded response, bytes.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// The query was answered already (gossip.md §13.5: at most once).
+    #[error("the query was answered already")]
+    AlreadyResponded,
+    /// The query's deadline passed.
+    #[error("the query's deadline passed")]
+    DeadlinePassed,
 }
 
 /// Where the local node is in its own leave (ruling M4b-Q103).
@@ -281,11 +425,9 @@ pub struct Serf {
     /// Set only by `begin_leave` and `finish_leave` (ruling M4b-Q103).
     lifecycle: Lifecycle,
     cfg: SerfConfig,
-    #[expect(
-        dead_code,
-        reason = "queries and reconnect draw from it (Tasks 21, 22)"
-    )]
     rng: Arc<dyn Rng>,
+    /// memberlist's gossip interval, for the default query timeout (gossip.md §13.5).
+    gossip_interval: Duration,
     member_clock: LamportClock,
     event_clock: LamportClock,
     query_clock: LamportClock,
@@ -294,6 +436,13 @@ pub struct Serf {
     /// One slot per event time modulo its length (gossip.md §13.4).
     event_buffer: Vec<Option<EventSlot>>,
     event_rate: Rate,
+    /// The query ids seen at each query time modulo its length (gossip.md §13.5).
+    query_buffer: Vec<Option<(u64, Vec<u32>)>>,
+    query_rate: Rate,
+    relay_rate: Rate,
+    /// Local queries collecting replies.
+    pending: BTreeMap<QueryId, Pending>,
+    replies: VecDeque<(QueryId, QueryReply)>,
     /// The ignore-old mark of the running join (gossip.md §12.4 step 4, ruling M4b-Q81).
     join_ignore_old: bool,
     members: BTreeMap<String, SerfMember>,
@@ -330,12 +479,18 @@ impl Serf {
             name,
             lifecycle: Lifecycle::Alive,
             rng,
+            gossip_interval: ml.gossip_interval,
             member_clock: clock,
             event_clock: clock,
             query_clock: clock,
             event_min_time: 0,
             event_buffer: vec![None; cfg.limits.event_buffer],
             event_rate: Rate::new(cfg.limits.event_rate),
+            query_buffer: vec![None; cfg.limits.query_buffer],
+            query_rate: Rate::new(cfg.limits.query_rate),
+            relay_rate: Rate::new(cfg.limits.relay_rate),
+            pending: BTreeMap::new(),
+            replies: VecDeque::new(),
             join_ignore_old: false,
             members: BTreeMap::new(),
             recent: BTreeMap::new(),
@@ -403,10 +558,10 @@ impl Serf {
         self.out.push_back(ev);
     }
 
-    /// Handles a Serf message, the bytes after the memberlist `user` type (gossip.md §12.1).
-    /// An intent or user event accepted as new is rebroadcast with the received bytes
-    /// (§11.2). The push/pull state is not a `user` message and does not decode here
-    /// (ruling M4b-Q98).
+    /// Handles a Serf message, the bytes after the memberlist `user` type (gossip.md §12.1),
+    /// from a datagram or a stream. An intent, user event or query accepted as new is
+    /// rebroadcast with the received bytes (§11.2). The push/pull state is not a `user`
+    /// message and does not decode here (ruling M4b-Q98).
     pub fn on_message(&mut self, msg: &[u8], now: Duration) {
         // ruling: M4b-Q101 — an intent over `intent_size` bytes, trailing bytes included,
         // could never be sent on; it is dropped before its decode.
@@ -415,6 +570,9 @@ impl Serf {
         match msg.first() {
             Some(&(JOIN | LEAVE)) if msg.len() > limits.intent_size => return,
             Some(&USER_EVENT) if msg.len() > limits.user_event_size => return,
+            // ruling: M4b-Q74 — and a query, response or relay over its limit.
+            Some(&QUERY) if msg.len() > limits.query_size => return,
+            Some(&(QUERY_RESPONSE | RELAY)) if msg.len() > limits.query_response_size => return,
             _ => {}
         }
         match decode_serf(msg) {
@@ -432,6 +590,14 @@ impl Serf {
             Ok(SerfMsg::UserEvent(e)) if self.on_user_event(&e, Some(now)) => {
                 self.events.push(None, msg.to_vec());
             }
+            // gossip.md §13.5: rebroadcast unless asked not to, even if the filters do not match.
+            Ok(SerfMsg::Query(q))
+                if self.on_query(&q, now, true) && q.flags & QUERY_FLAG_NO_BROADCAST == 0 =>
+            {
+                self.queries.push(None, msg.to_vec());
+            }
+            Ok(SerfMsg::QueryResponse(r)) => self.on_response(r, now),
+            Ok(SerfMsg::Relay(h, inner)) => self.on_relay(&h, inner, now),
             _ => {}
         }
     }
@@ -451,16 +617,7 @@ impl Serf {
         if e.ltime < self.event_min_time {
             return false;
         }
-        // gossip.md §13.4: the buffer length (512) is both the slot count and the window.
-        let window = u64::try_from(self.event_buffer.len()).unwrap_or(u64::MAX);
-        let clock = self.event_clock.time();
-        if clock > window && e.ltime < clock.saturating_sub(window) {
-            return false;
-        }
-        let Some(slot) = e
-            .ltime
-            .checked_rem(window)
-            .and_then(|i| usize::try_from(i).ok())
+        let Some(slot) = slot_of(e.ltime, self.event_clock.time(), self.event_buffer.len())
             .and_then(|i| self.event_buffer.get_mut(i))
         else {
             return false;
@@ -539,6 +696,310 @@ impl Serf {
         self.on_user_event(&e, None);
         self.events.push(None, msg);
         Ok(())
+    }
+
+    /// Sends a query (gossip.md §13.5): a random 31-bit `ID`, `LTime` the query clock read
+    /// before the local handling (which witnesses it), and the local member's address, port
+    /// and name. The local node handles it as any member does, then it is queued; acks and
+    /// responses arrive through [`Serf::poll_reply`] until the timeout.
+    ///
+    /// # Errors
+    /// [`SerfError::ProtocolTooOld`] below Serf protocol 4, [`SerfError::ClockExhausted`]
+    /// when the query clock is above `u64::MAX - 2^32` (ruling M4b-Q102) and
+    /// [`SerfError::QueryTooLarge`] for an encoded query over `query_size`; nothing changes.
+    pub fn query(
+        &mut self,
+        name: &str,
+        payload: &[u8],
+        params: QueryParams,
+        now: Duration,
+    ) -> Result<QueryId, SerfError> {
+        let local = self.members.get(&self.name);
+        let addr = local.map_or(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), |m| m.addr);
+        let vsn = local.and_then(|m| m.vsn.0.get(VSN_SERF_CUR).copied());
+        let vsn = vsn.unwrap_or(0);
+        if vsn < QUERY_MIN_PROTOCOL {
+            return Err(SerfError::ProtocolTooOld(vsn));
+        }
+        let ltime = self.query_clock.time();
+        if !self.query_clock.plausible(ltime) {
+            return Err(SerfError::ClockExhausted);
+        }
+        let alive = self
+            .members
+            .values()
+            .filter(|m| m.status == MemberStatus::Alive);
+        let timeout = params.timeout.unwrap_or_else(|| {
+            let mult = self.cfg.timings.query_timeout_mult;
+            default_query_timeout(self.gossip_interval, mult, alive.count())
+        });
+        let q = Query {
+            ltime,
+            // gossip.md §13.5: a random non-negative 31-bit number.
+            id: u32::try_from(self.rng.next_u64() >> 33).unwrap_or(0),
+            addr: ip_bytes(addr),
+            port: addr.port(),
+            source_node: self.name.clone(),
+            filters: params
+                .filters
+                .into_iter()
+                .map(|f| encode_filter(&f))
+                .collect(),
+            flags: if params.request_ack {
+                QUERY_FLAG_ACK
+            } else {
+                0
+            },
+            relay_factor: params.relay_factor,
+            timeout: i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX),
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+        };
+        let msg = encode_serf(&SerfMsg::Query(q.clone()));
+        let max = self.cfg.limits.query_size;
+        if msg.len() > max {
+            return Err(SerfError::QueryTooLarge {
+                len: msg.len(),
+                max,
+            });
+        }
+        let id = QueryId { ltime, id: q.id };
+        let pending = Pending {
+            deadline: now.saturating_add(timeout),
+            acks: BTreeSet::new(),
+            responses: BTreeSet::new(),
+        };
+        self.pending.insert(id, pending);
+        self.on_query(&q, now, false);
+        self.queries.push(None, msg);
+        Ok(id)
+    }
+
+    /// gossip.md §13.5 receive; one that arrives by gossip also needs a `query_rate` token
+    /// (ruling M4b-Q77). True when it is new and recorded, whether its filters match or not.
+    fn on_query(&mut self, q: &Query, now: Duration, gossip: bool) -> bool {
+        // ruling: M4b-Q102 — an implausible time is dropped before it is witnessed.
+        if !self.query_clock.plausible(q.ltime) {
+            return false;
+        }
+        self.query_clock.witness(q.ltime);
+        let limits = self.cfg.limits;
+        let Some(slot) = slot_of(q.ltime, self.query_clock.time(), self.query_buffer.len())
+            .and_then(|i| self.query_buffer.get_mut(i))
+        else {
+            return false;
+        };
+        let same = slot.as_ref().filter(|(t, _)| *t == q.ltime);
+        // ruling: M4b-Q75 — at most `slot_entries` ids per slot.
+        if same.is_some_and(|(_, ids)| ids.contains(&q.id) || ids.len() >= limits.slot_entries) {
+            return false;
+        }
+        if gossip && !self.query_rate.take(now) {
+            return false;
+        }
+        match slot {
+            Some((t, ids)) if *t == q.ltime => ids.push(q.id),
+            _ => *slot = Some((q.ltime, vec![q.id])),
+        }
+        if !self.filters_match(&q.filters) {
+            return true;
+        }
+        let req = QueryRequest {
+            ltime: q.ltime,
+            id: q.id,
+            name: q.name.clone(),
+            payload: q.payload.clone(),
+            source_node: q.source_node.clone(),
+            deadline: now
+                .saturating_add(Duration::from_nanos(u64::try_from(q.timeout).unwrap_or(0))),
+            // An `Addr` that is not 4 or 16 bytes names no address, so the core drops the
+            // sends (ruling M4b-Q47).
+            to: SocketAddr::new(
+                ip_from(&q.addr).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                q.port,
+            ),
+            // ruling: M4b-Q76 — clamped.
+            relay_factor: q.relay_factor.min(limits.max_relay_factor),
+            responded: Responded::default(),
+        };
+        if q.flags & QUERY_FLAG_ACK != 0 {
+            let ack = QueryResponse {
+                ltime: q.ltime,
+                id: q.id,
+                from: self.name.clone(),
+                flags: QUERY_FLAG_ACK,
+                payload: Vec::new(),
+            };
+            // An ack over `query_response_size` (only a local name near 1 KiB) is not sent.
+            let _ = self.reply(&req, ack);
+        }
+        if !q.name.starts_with(INTERNAL_QUERY) {
+            self.out.push_back(SerfEvent::Query(req));
+        }
+        true
+    }
+
+    /// Whether every filter matches here (gossip.md §13.5).
+    fn filters_match(&self, filters: &[Vec<u8>]) -> bool {
+        filters.iter().all(|f| match decode_filter(f) {
+            Some(Filter::Nodes(nodes)) => nodes.contains(&self.name),
+            Some(Filter::Tag { tag, expr }) => {
+                let value = self.cfg.tags.get(&tag).map_or("", String::as_str);
+                // ruling: M4b-Q86 — compiled size capped at `regex_size`; an expression that
+                // does not compile does not match.
+                RegexBuilder::new(&expr)
+                    .size_limit(self.cfg.limits.regex_size)
+                    .build()
+                    .is_ok_and(|re| re.is_match(value))
+            }
+            None => false,
+        })
+    }
+
+    /// Sends `r` to the query's `Addr:Port` and through its relays (gossip.md §13.5).
+    fn reply(&mut self, q: &QueryRequest, r: QueryResponse) -> Result<(), SerfError> {
+        let max = self.cfg.limits.query_response_size;
+        let msg = encode_serf(&SerfMsg::QueryResponse(r));
+        if msg.len() > max {
+            return Err(SerfError::ResponseTooLarge {
+                len: msg.len(),
+                max,
+            });
+        }
+        let targets = self.relay_targets(q.relay_factor);
+        let header = RelayHeader {
+            dest_addr: RelayAddr {
+                ip: ip_bytes(q.to),
+                port: i64::from(q.to.port()),
+                zone: String::new(),
+            },
+            dest_name: q.source_node.clone(),
+        };
+        let relay = encode_serf(&SerfMsg::Relay(header, msg.clone()));
+        self.sends.push((q.to, msg));
+        // ruling: M4b-Q76 — a relay over the limit is skipped; the direct response still goes.
+        if relay.len() <= max {
+            self.sends
+                .extend(targets.into_iter().map(|to| (to, relay.clone())));
+        }
+        Ok(())
+    }
+
+    /// `factor` random members that are alive, have Serf protocol max 5 or more and are not
+    /// the local node, when at least `factor + 1` members are known (gossip.md §13.5).
+    fn relay_targets(&self, factor: u8) -> Vec<SocketAddr> {
+        let n = usize::from(factor);
+        if n == 0 || self.members.len() <= n {
+            return Vec::new();
+        }
+        let mut targets: Vec<SocketAddr> = self
+            .members
+            .values()
+            .filter(|m| {
+                m.status == MemberStatus::Alive
+                    && m.name != self.name
+                    && m.vsn.0.get(VSN_SERF_MAX) >= Some(&RELAY_MIN_PROTOCOL)
+            })
+            .map(|m| m.addr)
+            .collect();
+        shuffle(self.rng.as_ref(), &mut targets);
+        targets.truncate(n);
+        targets
+    }
+
+    /// Answers `q` (gossip.md §13.5): a response sent to the query's `Addr:Port` and relayed
+    /// through `RelayFactor` members; a relay over `query_response_size` is skipped (ruling
+    /// M4b-Q76).
+    ///
+    /// # Errors
+    /// [`SerfError::DeadlinePassed`] from `q.deadline` on, [`SerfError::AlreadyResponded`]
+    /// after a response was sent, and [`SerfError::ResponseTooLarge`] for an encoded response
+    /// over `query_response_size`; nothing is sent.
+    pub fn respond(
+        &mut self,
+        q: &QueryRequest,
+        payload: &[u8],
+        now: Duration,
+    ) -> Result<(), SerfError> {
+        if now >= q.deadline {
+            return Err(SerfError::DeadlinePassed);
+        }
+        if q.responded.0.load(Ordering::Relaxed) {
+            return Err(SerfError::AlreadyResponded);
+        }
+        let r = QueryResponse {
+            ltime: q.ltime,
+            id: q.id,
+            from: self.name.clone(),
+            flags: 0,
+            payload: payload.to_vec(),
+        };
+        self.reply(q, r)?;
+        q.responded.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// gossip.md §13.5 receiving responses: by `LTime` and `ID`, before the deadline, one ack
+    /// and one response per node, and at most `query_responses` in all (ruling M4b-Q78).
+    fn on_response(&mut self, r: QueryResponse, now: Duration) {
+        let id = QueryId {
+            ltime: r.ltime,
+            id: r.id,
+        };
+        let cap = self.cfg.limits.query_responses;
+        let Some(p) = self.pending.get_mut(&id).filter(|p| now < p.deadline) else {
+            return;
+        };
+        if p.acks.len().saturating_add(p.responses.len()) >= cap {
+            return;
+        }
+        let ack = r.flags & QUERY_FLAG_ACK != 0;
+        let counted = if ack { &mut p.acks } else { &mut p.responses };
+        if !counted.insert(r.from.clone()) {
+            return;
+        }
+        let reply = if ack {
+            QueryReply::Ack { from: r.from }
+        } else {
+            QueryReply::Response {
+                from: r.from,
+                payload: r.payload,
+            }
+        };
+        self.replies.push_back((id, reply));
+    }
+
+    /// Forwards a relay's inner message to `DestAddr` (gossip.md §13.5) when it is a
+    /// queryResponse, `DestAddr` passes the M4b-Q47 filter and a `relay_rate` token is left
+    /// (rulings M4b-Q76, M4b-Q77).
+    fn on_relay(&mut self, h: &RelayHeader, inner: Vec<u8>, now: Duration) {
+        if !matches!(decode_serf(&inner), Ok(SerfMsg::QueryResponse(_))) {
+            return;
+        }
+        let local = self
+            .members
+            .get(&self.name)
+            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |m| m.addr.ip());
+        let ip = ip_from(&h.dest_addr.ip).filter(|ip| usable(*ip, local));
+        // ruling: M4b-Q41 — port 0 names no destination.
+        let port = u16::try_from(h.dest_addr.port).ok().filter(|p| *p != 0);
+        if let Some((ip, port)) = ip.zip(port)
+            && self.relay_rate.take(now)
+        {
+            self.sends.push((SocketAddr::new(ip, port), inner));
+        }
+    }
+
+    /// The next ack or response to a local query, oldest first.
+    pub fn poll_reply(&mut self) -> Option<(QueryId, QueryReply)> {
+        self.replies.pop_front()
+    }
+
+    /// Whether the query `id` stopped collecting replies: its timeout ran in
+    /// [`Serf::handle_timeout`], or it is unknown.
+    #[must_use]
+    pub fn query_done(&self, id: QueryId) -> bool {
+        !self.pending.contains_key(&id)
     }
 
     /// The push/pull user state, `[2]` + the §12.4 body: the three clocks, every member's
@@ -884,9 +1345,11 @@ impl Serf {
         std::mem::take(&mut self.sends)
     }
 
-    /// Runs what is due at `now`: due prunes, the queue check (gossip.md §11.1 Pruning) and
-    /// the reap tick, which drops intents held past the recent intent timeout (§13.6).
+    /// Runs what is due at `now`: due prunes, query timeouts (gossip.md §13.5), the queue
+    /// check (§11.1 Pruning) and the reap tick, which drops intents held past the recent
+    /// intent timeout (§13.6).
     pub fn handle_timeout(&mut self, now: Duration) {
+        self.pending.retain(|_, p| p.deadline > now);
         let due: Vec<String> = self
             .prunes
             .iter()
@@ -924,6 +1387,7 @@ impl Serf {
     pub fn poll_deadline(&self) -> Option<Duration> {
         self.prunes
             .values()
+            .chain(self.pending.values().map(|p| &p.deadline))
             .copied()
             .chain([self.next_queue_check, self.next_reap])
             .min()
@@ -989,5 +1453,30 @@ mod tests {
             Err(SerfError::ClockExhausted)
         );
         assert_eq!(s.event_clock.time(), top + 1);
+    }
+
+    // req: WIRE-002
+    #[test]
+    fn local_query_at_the_clock_ceiling_is_refused() {
+        // ruling: M4b-Q102 — as for events.
+        let top = u64::MAX - (1 << 32);
+        let mut s = serf();
+        let local = Member::new(
+            "n0".into(),
+            SocketAddr::from(([10, 0, 0, 1], 1)),
+            Vec::new(),
+            Vsn([1, 5, 2, 2, 5, 4]), // gossip.md §8.1 obs
+            1,
+            crate::wire::MemberState::Alive,
+            T,
+        );
+        s.on_member_event(&MemberEvent::Join(local), T);
+        s.query_clock.witness(top - 1);
+        s.query("q", b"", QueryParams::default(), T).unwrap();
+        assert_eq!(
+            s.query("q", b"", QueryParams::default(), T),
+            Err(SerfError::ClockExhausted)
+        );
+        assert_eq!(s.query_clock.time(), top + 1);
     }
 }

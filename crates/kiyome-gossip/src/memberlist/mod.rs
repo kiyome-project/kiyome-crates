@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use self::core::{Core, Transmit};
+pub(crate) use self::core::{ip_bytes, usable};
 pub use self::pushpull::{
     AddrError, Merge, MergeError, ProtocolKind, PushPull, PushPullError, StreamRequest,
     decode_push_pull, decode_push_pull_reply, decode_stream_request, encode_push_pull, merge_peers,
