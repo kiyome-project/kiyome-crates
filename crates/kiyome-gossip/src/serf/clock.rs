@@ -1,6 +1,8 @@
 //! Lamport clocks (gossip.md §12.3).
 
 const JUMP: u64 = 1 << 32; // ruling: M4b-Q102
+/// The highest time a clock accepts (ruling M4b-Q102).
+pub(crate) const TOP: u64 = u64::MAX - JUMP;
 
 /// A Lamport clock: a `u64` counter (gossip.md §12.3). Serf keeps three: members, events and
 /// queries.
@@ -36,7 +38,7 @@ impl LamportClock {
     /// query.
     #[must_use]
     pub fn plausible(&self, v: u64) -> bool {
-        v <= u64::MAX - JUMP && v.saturating_sub(self.0) <= JUMP
+        v <= TOP && v.saturating_sub(self.0) <= JUMP
     }
 
     /// Witnesses a push/pull state clock `v` (gossip.md §12.4 step 1): nothing for 0 or above
@@ -45,7 +47,7 @@ impl LamportClock {
     /// ruling: M4b-Q105 — one state moves the clock as far as one message can; a node far
     /// behind catches up over successive push/pulls.
     pub fn catch_up(&mut self, v: u64) {
-        if v > 0 && v <= u64::MAX - JUMP {
+        if v > 0 && v <= TOP {
             self.witness((v - 1).min(self.0.saturating_add(JUMP)));
         }
     }

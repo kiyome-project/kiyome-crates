@@ -70,8 +70,10 @@ pub struct SerfLimits {
     pub query_rate: u32,
     /// Relays forwarded, per second.
     pub relay_rate: u32,
-    /// Snapshot line, bytes.
+    /// Snapshot line, bytes, without its newline.
     pub snapshot_line: usize,
+    /// Snapshot file, bytes, above which it is refused at start.
+    pub snapshot_size: usize,
     /// Events the pool's event stream holds.
     pub event_stream: usize,
     /// Compiled tag filter expression, bytes.
@@ -102,6 +104,7 @@ impl Default for SerfLimits {
             query_rate: 64,                // ruling: M4b-Q77
             relay_rate: 256,               // ruling: M4b-Q77
             snapshot_line: 4096,           // ruling: M4b-Q79
+            snapshot_size: 1 << 30,        // ruling: proposed in M4b Task 23 (file bound)
             event_stream: 4096,            // ruling: M4b-Q80
             regex_size: 1 << 20,           // ruling: M4b-Q86
             query_filters: 16,             // ruling: M4b-Q110
@@ -131,6 +134,7 @@ impl SerfLimits {
             ("query_rate", self.query_rate == 0),
             ("relay_rate", self.relay_rate == 0),
             ("snapshot_line", self.snapshot_line == 0),
+            ("snapshot_size", self.snapshot_size == 0),
             ("event_stream", self.event_stream == 0),
             ("regex_size", self.regex_size == 0),
             ("query_filters", self.query_filters == 0),
