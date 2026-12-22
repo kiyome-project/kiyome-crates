@@ -799,3 +799,25 @@ fn entries_that_could_not_be_gossiped_are_ignored() {
     assert_eq!(state(&c, &long), None);
     assert_eq!(state(&c, "ok"), Some(MemberState::Alive));
 }
+
+// req: WIRE-002
+#[test]
+fn pushpull_entry_refused_by_hook_is_skipped_rest_applied() {
+    // gossip.md §10.10 step 3: each alive entry passes the alive hook, also with `Join` false.
+    let mut c = core();
+    let d = Recorder {
+        refuse_alive: Some("r2".into()),
+        ..Recorder::default()
+    };
+    let pp = push_pull(
+        false,
+        vec![
+            node("r1", addr(2), MemberState::Alive, 1),
+            node("r2", addr(3), MemberState::Alive, 1),
+        ],
+    );
+    merge(&mut c, &d, pp).unwrap();
+    assert_eq!(state(&c, "r1"), Some(MemberState::Alive));
+    assert_eq!(state(&c, "r2"), None);
+    assert_eq!(*d.merges.lock().unwrap(), vec![(b"serf".to_vec(), false)]);
+}

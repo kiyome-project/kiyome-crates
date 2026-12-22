@@ -212,6 +212,18 @@ impl Members {
     /// not visible here (`Vsn` pads a short one), so the `alive` and push/pull decodes drop a
     /// `Vsn` under six bytes before this is called (§8.8, §10.10).
     pub fn on_alive(&mut self, m: &Alive, now: Duration, bootstrap: bool) -> Effects {
+        self.on_alive_with(m, now, bootstrap, |_| Ok(()))
+    }
+
+    /// [`Members::on_alive`] with the alive hook of §10.6: `hook` gets a remote `alive` as a
+    /// member built from the message and may refuse it, which drops it with no effect.
+    pub fn on_alive_with(
+        &mut self,
+        m: &Alive,
+        now: Duration,
+        bootstrap: bool,
+        hook: impl FnOnce(&Member) -> Result<(), String>,
+    ) -> Effects {
         self.charge(1);
         let is_local = m.node == self.local.name;
         if is_local && self.left {
@@ -228,6 +240,20 @@ impl Members {
         let Some(addr) = addr_of(&self.local, &m.addr, m.port) else {
             return Effects::default();
         };
+        // The hook needs the parsed address; an unparsable one is dropped either way (§13.8).
+        // ruling: M4b-Q130 — not for alives about the local node.
+        let claimant = Member {
+            name: m.node.clone(),
+            addr,
+            meta: m.meta.clone(),
+            vsn: m.vsn,
+            incarnation: m.incarnation,
+            state: MemberState::Alive,
+            state_change: now,
+        };
+        if !is_local && hook(&claimant).is_err() {
+            return Effects::default();
+        }
 
         let mut fx = Effects::default();
         let mut replaced = false;
@@ -237,15 +263,6 @@ impl Members {
                 let reclaimable = old.state == MemberState::Left
                     || (old.state == MemberState::Dead && dead_for > self.cfg.dead_node_reclaim);
                 if !reclaimable {
-                    let claimant = Member {
-                        name: m.node.clone(),
-                        addr,
-                        meta: m.meta.clone(),
-                        vsn: m.vsn,
-                        incarnation: m.incarnation,
-                        state: MemberState::Alive,
-                        state_change: now,
-                    };
                     fx.conflict = Some((old.clone(), claimant));
                     return fx;
                 }

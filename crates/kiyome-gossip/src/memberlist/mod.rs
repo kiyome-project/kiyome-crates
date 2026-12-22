@@ -20,8 +20,9 @@ pub use self::shell::{JoinError, LeaveError, Memberlist, MetaError, StartError};
 use crate::members::{Member, MemberEvent};
 
 /// What the layer above memberlist (Serf, M4b-2) plugs in. Synchronous, called under the
-/// core's lock, except [`Delegate::local_state`] and [`Delegate::notify_merge`], which the
-/// shell calls without it (ruling M4b-Q84); every method has a do-nothing default.
+/// core's lock (so [`Delegate::notify_alive`] is too), except [`Delegate::local_state`] and
+/// [`Delegate::notify_merge`], which the shell calls without it (ruling M4b-Q84); every method
+/// has a do-nothing default.
 pub trait Delegate: Send + Sync {
     /// A `user` message arrived (gossip.md §8.1 type 8): the bytes after the type byte.
     fn notify_msg(&self, msg: &[u8]) {
@@ -66,6 +67,18 @@ pub trait Delegate: Send + Sync {
     /// The reason, which fails the exchange.
     fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
         let _ = peers;
+        Ok(())
+    }
+
+    /// May refuse a remote `alive`, gossiped or a push/pull entry, join or periodic (gossip.md
+    /// §10.6 alive hook, §10.10 merge step 3); a refused one is dropped with no effect. `peer`
+    /// is built from the message. Never called for alives about the local node (ruling
+    /// M4b-Q130).
+    ///
+    /// # Errors
+    /// The reason, which drops that one message.
+    fn notify_alive(&self, peer: &Member) -> Result<(), String> {
+        let _ = peer;
         Ok(())
     }
 

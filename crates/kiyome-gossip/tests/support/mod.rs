@@ -115,6 +115,8 @@ pub struct Recorder {
     /// When set, `notify_merge` rejects with this reason.
     pub reject: Option<String>,
     pub merge_checks: Mutex<Vec<Vec<Member>>>,
+    /// `notify_alive` refuses alives about this member.
+    pub refuse_alive: Option<String>,
     pub merges: Mutex<Vec<(Vec<u8>, bool)>>,
     /// When set, every `user` message is queued back to this address for `take_sends`.
     pub echo_to: Mutex<Option<SocketAddr>>,
@@ -162,6 +164,12 @@ impl Delegate for Recorder {
     fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
         self.merge_checks.lock().unwrap().push(peers.to_vec());
         self.reject.clone().map_or(Ok(()), Err)
+    }
+    fn notify_alive(&self, peer: &Member) -> Result<(), String> {
+        match &self.refuse_alive {
+            Some(name) if *name == peer.name => Err("refused".into()),
+            _ => Ok(()),
+        }
     }
 }
 

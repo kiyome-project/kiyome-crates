@@ -11,11 +11,13 @@ use super::state::{Serf, SerfMember};
 use crate::memberlist::Delegate;
 use crate::members::{Member, MemberEvent};
 
-/// The product's check of the members a join would merge (gossip.md §10.10 merge step 2): each
-/// peer as a [`SerfMember`], alive, tags decoded. An `Err` refuses the join with its reason.
+/// The product's check of the members a join would merge (gossip.md §10.10 merge step 2) and
+/// of every remote `alive` (§10.6 alive hook, §13.8): each peer as a [`SerfMember`], alive, tags
+/// decoded. An `Err` refuses the join, or drops that one `alive`, with its reason.
 ///
-/// It runs on a runtime worker during the push/pull merge and must not block: a slow check
-/// stalls that worker and the merge.
+/// It must not block: a slow check stalls the merge or the packet path. For an `alive` it runs
+/// under the memberlist core lock, so it must not call into the `Pool` or the `Memberlist`
+/// (deadlock).
 pub type MergeCheck = Arc<dyn Fn(&[SerfMember]) -> Result<(), String> + Send + Sync>;
 
 /// Connects a [`Serf`] to memberlist. Memberlist callbacks carry no time, so it reads `now`
@@ -57,8 +59,10 @@ impl SerfDelegate {
         }
     }
 
-    /// Runs `check` on the members of every join (gossip.md §10.10 merge step 2), without the
-    /// Serf lock (ruling M4b-Q92).
+    /// Runs `check` on the members of every join (gossip.md §10.10 merge step 2) and on every
+    /// remote `alive` (§13.8), without the Serf lock (ruling M4b-Q92). For an `alive` it runs
+    /// under the memberlist core lock, so it must not call into the `Pool` or the `Memberlist`
+    /// (deadlock).
     #[must_use]
     pub fn with_merge_check(mut self, check: MergeCheck) -> Self {
         self.merge_check = Some(check);
@@ -129,6 +133,12 @@ impl Delegate for SerfDelegate {
         };
         let members: Vec<SerfMember> = peers.iter().map(SerfMember::from_memberlist).collect();
         check(&members)
+    }
+
+    /// The merge check on one member (gossip.md §13.8 single alive); called under the core
+    /// lock, without the Serf lock (ruling M4b-Q92).
+    fn notify_alive(&self, peer: &Member) -> Result<(), String> {
+        self.notify_merge(std::slice::from_ref(peer))
     }
 
     /// Routes to [`Serf::on_conflict`] (gossip.md §13.7; ruling M4b-Q83).

@@ -51,7 +51,9 @@ pub struct PoolConfig {
     /// The keyring file (gossip.md §8.5): loaded at start, rewritten by every
     /// [`PoolKeyring`] change; `None` keeps no file.
     pub keyring_path: Option<PathBuf>,
-    /// Checks the members of every join (gossip.md §10.10 merge step 2).
+    /// Checks the members of every join (gossip.md §10.10 merge step 2) and every remote
+    /// `alive` (§13.8). For an `alive` it is called under the memberlist core lock, so it must
+    /// not call into the [`Pool`] or the `Memberlist` (deadlock).
     pub merge_check: Option<MergeCheck>,
 }
 
@@ -319,6 +321,9 @@ impl Delegate for Waking {
     }
     fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
         self.serf.notify_merge(peers)
+    }
+    fn notify_alive(&self, peer: &Member) -> Result<(), String> {
+        self.serf.notify_alive(peer)
     }
     fn notify_conflict(&self, existing: &Member, other: &Member) {
         self.serf.notify_conflict(existing, other);

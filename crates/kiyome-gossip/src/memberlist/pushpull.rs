@@ -536,7 +536,9 @@ impl Core {
                     if !self.alive_fits(&alive) {
                         continue;
                     }
-                    self.members.on_alive(&alive, now, false)
+                    // gossip.md §10.10 step 3: each alive entry passes the alive hook.
+                    self.members
+                        .on_alive_with(&alive, now, false, |p| d.notify_alive(p))
                 }
                 Some(MemberState::Left) => {
                     let dead = Dead {

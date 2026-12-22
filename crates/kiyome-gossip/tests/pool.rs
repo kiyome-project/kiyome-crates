@@ -273,6 +273,43 @@ fn merge_check_rejects_a_join() {
 
 // req: WIRE-002
 #[test]
+fn merge_check_keeps_out_gossiped_alive() {
+    // gossip.md §13.8 single alive: a member the check refuses at join is also kept out when
+    // its alive arrives by gossip or a periodic push/pull. n0 (A) admits only servers; n1 (B)
+    // is one, n2 (C) is not.
+    let mut c = PoolCluster::with(3, TICK, |s| {
+        let role = if s.name == "n2" { "client" } else { "server" };
+        s.tags = tags(&[("role", role)]);
+        if s.name == "n0" {
+            s.merge_check = Some(Arc::new(|peers: &[SerfMember]| {
+                match peers
+                    .iter()
+                    .find(|m| m.tags.get("role").map(String::as_str) != Some("server"))
+                {
+                    Some(m) => Err(format!("{} is not a server", m.name)),
+                    None => Ok(()),
+                }
+            }));
+        }
+    });
+    // A joins B while B is alone, then C joins B.
+    c.join(0, &["n1"]).unwrap();
+    c.join(2, &["n1"]).unwrap();
+    // A join now sees C in B's set and is refused.
+    let err = c.join(0, &["n1"]).unwrap_err();
+    assert!(err.to_string().contains("n2 is not a server"), "{err}");
+    // C's alive reaches A by gossip and by push/pull (30 s interval); it never gets in.
+    let leaked = c.run_until(Duration::from_secs(90), |c| {
+        c.peers[0].member("n2").is_some()
+    });
+    assert_eq!(leaked, None, "A must never list C");
+    assert_eq!(c.peers[0].status_of("n1"), Some(MemberStatus::Alive));
+    // B does list C, so C's alive was there to gossip.
+    assert_eq!(c.peers[1].status_of("n2"), Some(MemberStatus::Alive));
+}
+
+// req: WIRE-002
+#[test]
 fn leave_completes_when_the_broadcast_times_out() {
     let mut c = converged(3);
     // Every datagram n0 sends waits: the peers stay listed, and no broadcast leaves.
