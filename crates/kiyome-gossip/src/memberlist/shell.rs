@@ -65,6 +65,9 @@ pub enum JoinError {
     /// `err` reply, gossip.md §8.6).
     #[error("no join address succeeded: {}", list(.0))]
     NoneSucceeded(Vec<(String, String)>),
+    /// The member was stopped; nothing was tried.
+    #[error("the member stopped")]
+    Stopped,
 }
 
 /// `<addr>: <error>; <addr>: <error>`.
@@ -240,6 +243,8 @@ impl<T: Transport> Memberlist<T> {
             tasks: TaskTracker::new(),
             stop: stop.clone(),
         });
+        // The local join event goes to the delegate now, not at the first timeout.
+        s.core(|c, d, _| c.deliver_events(d));
         s.spawn(Arc::clone(&s).timer_loop());
         s.spawn(Arc::clone(&s).udp_loop());
         s.spawn(Arc::clone(&s).accept_loop(listener));
@@ -263,8 +268,12 @@ impl<T: Transport> Memberlist<T> {
     /// peer has already merged our state: a failed join can still leave this node known there.
     ///
     /// # Errors
-    /// [`JoinError::NoneSucceeded`] when no exchange succeeded, a failed merge included.
+    /// [`JoinError::NoneSucceeded`] when no exchange succeeded, a failed merge included, and
+    /// [`JoinError::Stopped`] once the member was stopped.
     pub async fn join(&self, addrs: &[String]) -> Result<usize, JoinError> {
+        if self.s.stop.is_cancelled() {
+            return Err(JoinError::Stopped);
+        }
         let mut ok = 0usize;
         let mut errs = Vec::new();
         for a in addrs {
@@ -277,6 +286,16 @@ impl<T: Transport> Memberlist<T> {
             return Err(JoinError::NoneSucceeded(errs));
         }
         Ok(ok)
+    }
+
+    /// One join exchange with `to` (gossip.md §10.10); with `name`, the reply must list it as
+    /// alive at `to` (ruling M4b-Q57). For names that a join address cannot carry, such as one
+    /// holding `/`.
+    pub(crate) async fn join_addr(&self, name: Option<&str>, to: SocketAddr) -> Result<(), String> {
+        if self.s.stop.is_cancelled() {
+            return Err(JoinError::Stopped.to_string());
+        }
+        self.s.push_pull(to, true, name).await
     }
 
     /// The exchanges with every address of one join address: the count that succeeded, or

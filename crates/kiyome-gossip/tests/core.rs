@@ -27,7 +27,7 @@ use kiyome_gossip::internals::{Core, PushPull, Transmit};
 use kiyome_gossip::{ConfigError, MemberlistConfig};
 use kiyome_gossip::{Keyring, KeyringHandle, SecretKey};
 use kiyome_testkit::SeededRng;
-use support::{MS, Pool, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
+use support::{Board, MS, S, VSN, addr, alive_msg, ip_bytes, plain, test_lan};
 
 fn ping_to(name: &str, seq_no: u32) -> Msg {
     Msg::Ping(Ping {
@@ -38,7 +38,7 @@ fn ping_to(name: &str, seq_no: u32) -> Msg {
 }
 
 /// Pings sent by node `from`: `(at, to, ping)`.
-fn pings(p: &Pool, from: usize) -> Vec<(Duration, SocketAddr, Ping)> {
+fn pings(p: &Board, from: usize) -> Vec<(Duration, SocketAddr, Ping)> {
     p.packets()
         .into_iter()
         .filter(|(_, f, ..)| *f == from)
@@ -56,7 +56,7 @@ fn vsn_max(max: u8) -> Vsn {
 }
 
 /// Steps the pool until `done` holds, at most until `limit`.
-fn step_until(p: &mut Pool, limit: Duration, mut done: impl FnMut(&Pool) -> bool) {
+fn step_until(p: &mut Board, limit: Duration, mut done: impl FnMut(&Board) -> bool) {
     while !done(p) {
         assert!(p.step(limit), "condition not reached by {limit:?}");
     }
@@ -116,7 +116,7 @@ fn config_checks_meta_length_and_vsn() {
 #[test]
 fn core_starts_at_incarnation_1_and_queues_its_alive() {
     // gossip.md §9.1 first incarnation 1, §10.1 announces itself.
-    let mut p = Pool::new(2, 1);
+    let mut p = Board::new(2, 1);
     assert_eq!(p.nodes[0].core.local().incarnation, 1);
     assert_eq!(p.nodes[0].core.local().state, MemberState::Alive);
     p.join_all();
@@ -133,7 +133,7 @@ fn core_starts_at_incarnation_1_and_queues_its_alive() {
 // req: WIRE-002
 #[test]
 fn ping_is_answered_with_the_delegate_payload() {
-    let mut p = Pool::new(1, 1);
+    let mut p = Board::new(1, 1);
     p.nodes[0].d.payload = b"coord".to_vec();
     p.send(0, addr(9), &ping_to("n0", 9));
     p.flush();
@@ -159,7 +159,7 @@ fn ping_is_answered_with_the_delegate_payload() {
 #[test]
 fn ping_for_another_name_is_dropped() {
     // gossip.md §8.2 obs, §10.3: a non-empty Node that is not ours is dropped.
-    let mut p = Pool::new(1, 1);
+    let mut p = Board::new(1, 1);
     p.send(0, addr(9), &ping_to("other", 1));
     p.flush();
     assert_eq!(p.packets().len(), 0);
@@ -173,7 +173,7 @@ fn ping_for_another_name_is_dropped() {
 #[test]
 fn ack_goes_to_source_addr_when_present() {
     // gossip.md §8.3: SourceAddr:SourcePort when both are present, else the datagram source.
-    let mut p = Pool::new(1, 1);
+    let mut p = Board::new(1, 1);
     let with_source = Msg::Ping(Ping {
         seq_no: 1,
         node: "n0".into(),
@@ -202,7 +202,7 @@ fn seq_nos_are_random_and_reproducible() {
     // gossip.md §10.3 step 2; ruling M4b-Q35 (revised): every SeqNo is drawn from the injected
     // Rng, so one ping does not reveal the next.
     let seqs = |seed| {
-        let mut p = Pool::new(1, seed);
+        let mut p = Board::new(1, seed);
         p.introduce(0, "b", addr(2), VSN, true);
         p.introduce(0, "c", addr(3), VSN, true);
         p.run_for(5 * S);
@@ -266,7 +266,7 @@ fn seq_no_skips_outstanding_values() {
 #[test]
 fn probe_round_robin_skips_self_dead_and_left() {
     // gossip.md §10.2: one member per tick, a pass skips self, dead and left.
-    let mut p = Pool::new(1, 4);
+    let mut p = Board::new(1, 4);
     for (name, i) in [("b", 2), ("c", 3), ("d", 4), ("e", 5)] {
         p.introduce(0, name, addr(i), VSN, true);
     }
@@ -292,7 +292,7 @@ fn probe_round_robin_skips_self_dead_and_left() {
 #[test]
 fn missing_ack_triggers_indirect_probe_through_3_peers() {
     // gossip.md §10.3 step 5, §9.1 indirect probe peers 3.
-    let mut p = Pool::new(1, 5);
+    let mut p = Board::new(1, 5);
     p.introduce(0, "p1", addr(2), vsn_max(5), true);
     p.introduce(0, "p2", addr(3), vsn_max(4), true);
     p.introduce(0, "p3", addr(4), vsn_max(3), true);
@@ -330,7 +330,7 @@ fn missing_ack_triggers_indirect_probe_through_3_peers() {
 #[test]
 fn relay_acks_with_requester_seq_and_nacks_after_its_probe_timeout() {
     // gossip.md §10.3 relay side.
-    let mut p = Pool::new(1, 6);
+    let mut p = Board::new(1, 6);
     p.fakes.insert(addr(5));
     let req = |seq_no, target: SocketAddr| {
         Msg::IndirectPing(IndirectPing {
@@ -384,7 +384,7 @@ fn relay_acks_with_requester_seq_and_nacks_after_its_probe_timeout() {
     );
 }
 
-fn stream_pings(p: &Pool) -> Vec<(Duration, Transmit)> {
+fn stream_pings(p: &Board) -> Vec<(Duration, Transmit)> {
     p.log
         .iter()
         .filter(|s| matches!(s.t, Transmit::StreamPing { .. }))
@@ -397,7 +397,7 @@ fn stream_pings(p: &Pool) -> Vec<(Duration, Transmit)> {
 fn tcp_fallback_is_requested_for_protocol_3_and_up() {
     // gossip.md §10.3 step 5: TCP pings on and the target's protocol max >= 3.
     for (max, fallback, expected) in [(3, true, true), (2, true, false), (5, false, false)] {
-        let mut p = Pool::with(1, 7, &plain(), |c| c.timings.tcp_fallback_ping = fallback);
+        let mut p = Board::with(1, 7, &plain(), |c| c.timings.tcp_fallback_ping = fallback);
         p.introduce(0, "t", addr(5), vsn_max(max), false);
         p.run_for(2 * S);
         let (sent, _, ping) = pings(&p, 0)[0].clone();
@@ -425,7 +425,7 @@ fn tcp_fallback_is_requested_for_protocol_3_and_up() {
 fn stream_ping_success_saves_the_probe() {
     // gossip.md §10.3 step 6.
     for ok in [true, false] {
-        let mut p = Pool::new(1, 8);
+        let mut p = Board::new(1, 8);
         p.introduce(0, "t", addr(5), vsn_max(3), false);
         step_until(&mut p, 5 * S, |p| !stream_pings(p).is_empty());
         let Transmit::StreamPing {
@@ -452,7 +452,7 @@ fn stream_ping_success_saves_the_probe() {
 fn failed_probe_raises_awareness_by_missing_nacks() {
     // gossip.md §10.4: +1 per missing nack, or +1 if no nack was expected.
     for (max, want) in [(5, 3), (3, 1)] {
-        let mut p = Pool::new(1, 9);
+        let mut p = Board::new(1, 9);
         for i in 2..=4 {
             p.introduce(0, &format!("p{i}"), addr(i), vsn_max(max), true);
         }
@@ -469,7 +469,7 @@ fn failed_probe_raises_awareness_by_missing_nacks() {
 fn awareness_scales_the_probe_deadline() {
     // gossip.md §10.3 step 1, §10.4: deadline = probe interval x (score + 1). The silent target
     // fails each probe with no nack expected, so the score is 0, 1, 2 at the first three.
-    let mut p = Pool::new(1, 9);
+    let mut p = Board::new(1, 9);
     p.introduce(0, "t", addr(5), vsn_max(3), false);
     p.run_for(10 * S);
     let waits: Vec<Duration> = stream_pings(&p)
@@ -489,7 +489,7 @@ fn awareness_scales_the_probe_deadline() {
 #[test]
 fn probe_tick_during_a_probe_starts_no_second_probe() {
     // ruling M4b-Q39: the second probe (score 1) runs 2 s, so the tick 1 s into it is skipped.
-    let mut p = Pool::new(1, 9);
+    let mut p = Board::new(1, 9);
     p.introduce(0, "t", addr(5), VSN, false);
     p.run_for(10 * S);
     let at: Vec<Duration> = pings(&p, 0).into_iter().map(|(at, ..)| at).collect();
@@ -504,7 +504,7 @@ fn probe_tick_during_a_probe_starts_no_second_probe() {
 fn missed_ticks_are_skipped() {
     // ruling M4b-Q40: a late call runs each tick once and schedules the next after `now`, so a
     // shell that calls again while the deadline is due sends one round, not a burst.
-    let mut p = Pool::new(2, 25);
+    let mut p = Board::new(2, 25);
     p.join_all();
     p.flush();
     p.clock.advance(10 * S);
@@ -540,7 +540,7 @@ fn missed_ticks_are_skipped() {
 #[test]
 fn suspect_target_gets_ping_plus_suspect_compound() {
     // gossip.md §10.3 step 2, §11.2: the compound goes without extras.
-    let mut p = Pool::new(1, 10);
+    let mut p = Board::new(1, 10);
     p.introduce(0, "t", addr(5), VSN, false);
     p.send(
         0,
@@ -572,7 +572,7 @@ fn suspect_target_gets_ping_plus_suspect_compound() {
 #[test]
 fn three_core_pool_marks_a_silent_member_dead_after_four_seconds() {
     // gossip.md §10.5 obs: n = 3, k = 0, timeout 4 x 1 x 1 s = 4 s from the first suspicion.
-    let mut p = Pool::new(3, 11);
+    let mut p = Board::new(3, 11);
     p.join_all();
     p.run_for(5 * S);
     assert_eq!(p.state(0, "n2"), Some(MemberState::Alive));
@@ -598,7 +598,7 @@ fn three_core_pool_marks_a_silent_member_dead_after_four_seconds() {
 #[test]
 fn direct_ack_payload_reaches_the_delegate() {
     // gossip.md §10.3 step 3.
-    let mut p = Pool::new(2, 12);
+    let mut p = Board::new(2, 12);
     p.nodes[1].d.payload = b"coord".to_vec();
     p.join_all();
     p.run_for(3 * S);
@@ -624,7 +624,7 @@ fn is_gossip(ms: &[Msg]) -> bool {
 #[test]
 fn gossip_tick_sends_to_at_most_gossip_nodes_and_stops_when_queue_empty() {
     // gossip.md §10.9, §9.1 gossip nodes 3.
-    let mut p = Pool::new(6, 13);
+    let mut p = Board::new(6, 13);
     p.join_all();
     p.run_for(40 * S);
     let mut per_tick: BTreeMap<(Duration, usize), BTreeSet<SocketAddr>> = BTreeMap::new();
@@ -643,7 +643,7 @@ fn gossip_tick_sends_to_at_most_gossip_nodes_and_stops_when_queue_empty() {
 #[test]
 fn dead_member_gets_gossip_only_within_the_window() {
     // gossip.md §10.9, §9.1 gossip-to-the-dead window 30 s.
-    let mut p = Pool::new(1, 14);
+    let mut p = Board::new(1, 14);
     p.nodes[0].d.broadcasts = vec![b"\x01serf".to_vec()];
     p.introduce(0, "b", addr(2), VSN, true);
     p.send(
@@ -682,7 +682,7 @@ fn piggyback_respects_the_budget_with_label_and_encryption() {
     // gossip.md §11.2: 1400 bytes with the label header and the 29-byte encryption overhead;
     // the CRC is neither counted nor sent (ruling M4b-Q7).
     let f = secure();
-    let mut p = Pool::with(4, 15, &f, |c| c.meta = vec![b'm'; 400]);
+    let mut p = Board::with(4, 15, &f, |c| c.meta = vec![b'm'; 400]);
     for n in &mut p.nodes {
         // Large and small sizes, so packing fills the budget to the last byte.
         n.d.broadcasts = (0..10)
@@ -715,7 +715,7 @@ fn piggyback_respects_the_budget_with_label_and_encryption() {
 #[test]
 fn serf_broadcasts_fill_after_memberlist_messages() {
     // gossip.md §11.2 order of extras: memberlist's queue, then the delegate with overhead + 1.
-    let mut p = Pool::new(2, 16);
+    let mut p = Board::new(2, 16);
     p.nodes[0].d.broadcasts = vec![b"\x01serf-a".to_vec(), b"\x01serf-b".to_vec()];
     p.join_all();
     p.run_for(S);
@@ -743,7 +743,7 @@ fn serf_broadcasts_fill_after_memberlist_messages() {
 }
 
 fn push_pull_gaps(fakes: u8) -> BTreeSet<Duration> {
-    let mut p = Pool::new(1, 17);
+    let mut p = Board::new(1, 17);
     for i in 0..fakes {
         p.introduce(0, &format!("f{i}"), addr(10 + i), VSN, true);
     }
@@ -770,7 +770,7 @@ fn push_pull_interval_scales_above_32_members() {
 #[test]
 fn full_handler_queue_drops_new_arrivals() {
     // gossip.md §8.2 step 4, §9.1 hand-off queue depth 1024.
-    let mut p = Pool::new(1, 18);
+    let mut p = Board::new(1, 18);
     for i in 0..1025u32 {
         let a = SocketAddr::from((
             [
@@ -794,7 +794,7 @@ fn full_handler_queue_drops_new_arrivals() {
 #[test]
 fn handler_takes_high_queue_first_newest_first() {
     // gossip.md §8.2 step 4.
-    let mut p = Pool::new(1, 19);
+    let mut p = Board::new(1, 19);
     p.send(
         0,
         addr(9),
@@ -822,7 +822,7 @@ fn handler_takes_high_queue_first_newest_first() {
 fn probe_timer_starts_after_a_random_offset() {
     // gossip.md §10.2: first tick after a random delay between 0 and one interval.
     let first = |seed| {
-        let mut p = Pool::new(1, seed);
+        let mut p = Board::new(1, seed);
         p.introduce(0, "b", addr(2), VSN, true);
         p.run_for(2 * S);
         pings(&p, 0)[0].0
@@ -839,7 +839,7 @@ fn probe_timer_starts_after_a_random_offset() {
 #[test]
 fn user_messages_reach_the_delegate() {
     // gossip.md §8.1 type 8: the delegate's message follows the type byte.
-    let mut p = Pool::new(1, 22);
+    let mut p = Board::new(1, 22);
     p.send(0, addr(9), &Msg::User(b"\x01hi".to_vec()));
     p.step(p.now());
     assert_eq!(*p.nodes[0].d.msgs.lock().unwrap(), vec![b"\x01hi".to_vec()]);
@@ -865,12 +865,12 @@ fn relay_cap_drops_new_indirect_pings() {
     // pruned by time, so a new one is taken after the probe timeout.
     let mut f = plain();
     f.limits.max_relays = 2;
-    let mut p = Pool::with(1, 23, &f, |_| {});
+    let mut p = Board::with(1, 23, &f, |_| {});
     for seq in 1..=3 {
         p.send(0, addr(9), &indirect(seq, addr(6), addr(9)));
     }
     p.flush();
-    let relayed = |p: &Pool| {
+    let relayed = |p: &Board| {
         pings(p, 0)
             .into_iter()
             .filter(|(_, to, _)| *to == addr(6))
@@ -899,7 +899,7 @@ fn ack_to_a_third_address_goes_bare() {
     // ruling M4b-Q36: an ack to a SourceAddr:SourcePort other than the datagram source, and the
     // relay's ping to an indirectPing Target, carry no broadcasts; an ack to the source itself
     // still piggybacks (gossip.md §11.2).
-    let mut p = Pool::new(1, 24);
+    let mut p = Board::new(1, 24);
     p.fakes.insert(addr(5));
     let ping = |seq_no, source: SocketAddr| {
         Msg::Ping(Ping {
@@ -959,7 +959,7 @@ fn replies_per_datagram_are_capped() {
         kiyome_gossip::internals::wire::COMPRESS,
         "a compress over compounds"
     );
-    let mut p = Pool::with(1, 26, &f, |_| {});
+    let mut p = Board::with(1, 26, &f, |_| {});
     p.deliver(0, addr(9), &bytes);
     p.step(p.now());
     p.flush();
@@ -1007,14 +1007,14 @@ fn reply_and_relay_addresses_must_be_usable() {
         "::ffff:224.0.0.1",
         "::ffff:255.255.255.255",
     ] {
-        let mut p = Pool::new(1, 27);
+        let mut p = Board::new(1, 27);
         p.send(0, addr(9), &ping(src(ip)));
         p.send(0, addr(9), &indirect(2, src(ip), addr(9)));
         p.flush();
         let to: Vec<SocketAddr> = p.packets().into_iter().map(|(_, _, to, _)| to).collect();
         assert_eq!(to, vec![addr(9)], "{ip}: only the ack, to the source");
     }
-    let mut p = Pool::new(1, 27);
+    let mut p = Board::new(1, 27);
     p.send(0, addr(9), &ping(src("::ffff:10.0.0.5")));
     p.flush();
     assert_eq!(
@@ -1023,7 +1023,7 @@ fn reply_and_relay_addresses_must_be_usable() {
         "a mapped address is sent to as IPv4"
     );
     let lo = SocketAddr::from(([127, 0, 0, 1], 7000));
-    let mut p = Pool::with(1, 27, &plain(), |c| c.advertise = lo);
+    let mut p = Board::with(1, 27, &plain(), |c| c.advertise = lo);
     p.send(0, addr(9), &ping(src("127.0.0.2")));
     p.flush();
     assert_eq!(
@@ -1038,7 +1038,7 @@ fn reply_and_relay_addresses_must_be_usable() {
 fn oversized_ack_payload_is_dropped() {
     // ruling M4b-Q48: a payload that would push the ack over the 1400-byte budget is dropped.
     for (len, kept) in [(1300, true), (1400, false)] {
-        let mut p = Pool::new(1, 28);
+        let mut p = Board::new(1, 28);
         p.nodes[0].d.payload = vec![7; len];
         p.send(0, addr(9), &ping_to("n0", 5));
         p.flush();
@@ -1063,7 +1063,7 @@ fn oversized_ack_payload_is_dropped() {
 fn relay_target_rules() {
     // ruling M4b-Q42: a Target that is not 4 or 16 bytes is dropped. ruling M4b-Q43: Port 0,
     // or a local protocol below 2, maps to the advertised port.
-    let relay_to = |p: &mut Pool, ip: &IndirectPing| {
+    let relay_to = |p: &mut Board, ip: &IndirectPing| {
         p.send(0, addr(9), &Msg::IndirectPing(ip.clone()));
         p.flush();
         p.packets()
@@ -1074,7 +1074,7 @@ fn relay_target_rules() {
     let Msg::IndirectPing(base) = indirect(1, addr(5), addr(9)) else {
         unreachable!()
     };
-    let mut p = Pool::new(1, 29);
+    let mut p = Board::new(1, 29);
     assert_eq!(
         relay_to(
             &mut p,
@@ -1085,13 +1085,13 @@ fn relay_target_rules() {
         ),
         vec![]
     );
-    let mut p = Pool::new(1, 29);
+    let mut p = Board::new(1, 29);
     let port0 = IndirectPing {
         port: 0,
         ..base.clone()
     };
     assert_eq!(relay_to(&mut p, &port0), vec![addr(5)]);
-    let mut p = Pool::with(1, 29, &plain(), |c| c.vsn = Vsn([1, 5, 1, 2, 5, 4]));
+    let mut p = Board::with(1, 29, &plain(), |c| c.vsn = Vsn([1, 5, 1, 2, 5, 4]));
     let other_port = IndirectPing { port: 7123, ..base };
     assert_eq!(relay_to(&mut p, &other_port), vec![addr(5)]);
 }
@@ -1102,7 +1102,7 @@ fn bad_leaf_does_not_drop_its_siblings() {
     // ruling M4b-Q44: a part that frames but does not decode is ignored alone.
     let bad = vec![kiyome_gossip::internals::wire::PING, 0xc1]; // 0xc1 is never valid msgpack
     let c = compound(&[bad, encode(&ping_to("n0", 4))]).remove(0);
-    let mut p = Pool::new(1, 30);
+    let mut p = Board::new(1, 30);
     p.deliver(0, addr(9), &plain().seal_packet(&c).unwrap());
     p.flush();
     let acked = p
@@ -1124,7 +1124,7 @@ fn core_new_validates_a_mutated_config() {
 }
 
 /// Every datagram the pool sent, by size.
-fn packet_sizes(p: &Pool) -> Vec<usize> {
+fn packet_sizes(p: &Board) -> Vec<usize> {
     p.log
         .iter()
         .filter_map(|s| match &s.t {
@@ -1146,7 +1146,7 @@ fn a_datagram_over_the_budget_is_not_sent() {
         .take_while(|n| encode(&alive_msg(n, addr(5), VSN, b"")).len() <= 1396)
         .last()
         .unwrap();
-    let mut p = Pool::with(1, 31, &f, |c| c.name = "n".repeat(200));
+    let mut p = Board::with(1, 31, &f, |c| c.name = "n".repeat(200));
     p.introduce(0, &target, addr(5), VSN, true);
     assert!(p.step(p.now()), "the hand-off queue is due");
     assert_eq!(p.state(0, &target), Some(MemberState::Alive));
@@ -1162,7 +1162,7 @@ fn a_relay_that_cannot_fit_one_datagram_is_dropped() {
     // ruling: M4b-Q62 — an indirectPing whose relay ping would not fit is dropped. Compression
     // lets it arrive in one datagram, so without this check a long Node turns a small datagram
     // into a large ping.
-    let mut p = Pool::new(1, 33);
+    let mut p = Board::new(1, 33);
     p.send(
         0,
         addr(8),
@@ -1188,7 +1188,7 @@ fn a_relay_that_cannot_fit_one_datagram_is_dropped() {
 fn only_a_direct_ack_within_the_probe_timeout_reports_an_rtt() {
     // ruling M4b-Q70: an ack after the probe timeout (here, while the indirect stage runs) is
     // no direct RTT sample, so `notify_ping_complete` is not called (§15.3).
-    let mut p = Pool::new(1, 34);
+    let mut p = Board::new(1, 34);
     p.introduce(0, "t", addr(5), VSN, false);
     step_until(&mut p, 5 * S, |p| !pings(p, 0).is_empty());
     let (sent, _, ping) = pings(&p, 0)[0].clone();
@@ -1213,7 +1213,7 @@ fn an_ipv4_mapped_source_is_the_ipv4_address() {
     };
     let mapped = SocketAddr::new(IpAddr::V6(ip.to_ipv6_mapped()), v4.port());
     for source in [None, Some(ip_bytes(v4))] {
-        let mut p = Pool::new(1, 35);
+        let mut p = Board::new(1, 35);
         let ping = Msg::Ping(Ping {
             seq_no: 3,
             node: "n0".into(),
@@ -1278,7 +1278,7 @@ fn config_refuses_limits_that_stop_the_node() {
 }
 
 /// The datagrams node 0 has queued: `(to, sealed bytes)`.
-fn queued(p: &mut Pool) -> Vec<(SocketAddr, Vec<u8>)> {
+fn queued(p: &mut Board) -> Vec<(SocketAddr, Vec<u8>)> {
     std::iter::from_fn(|| p.nodes[0].core.poll_transmit())
         .filter_map(|t| match t {
             Transmit::Packet { to, bytes } => Some((to, bytes)),
@@ -1292,7 +1292,7 @@ fn queued(p: &mut Pool) -> Vec<(SocketAddr, Vec<u8>)> {
 fn send_user_goes_bare_and_alone() {
     // gossip.md §12.1, §12.5 obs: a best-effort user datagram is `[8]` + the message, alone,
     // with no compound and no piggybacked broadcast.
-    let mut p = Pool::new(2, 1);
+    let mut p = Board::new(2, 1);
     p.join_all();
     p.flush();
     p.log.clear();
@@ -1324,7 +1324,7 @@ fn send_user_over_the_budget_is_dropped() {
     // do not compress, so `[8]` + 1400 bytes stays at 1401.
     let rng = SeededRng::new(7);
     let random: Vec<u8> = (0..1400).map(|_| rng.next_u64().to_le_bytes()[0]).collect();
-    let mut p = Pool::new(1, 1);
+    let mut p = Board::new(1, 1);
     p.nodes[0].core.send_user(addr(2), &random);
     assert_eq!(queued(&mut p).len(), 0);
     // One byte less fits exactly.
@@ -1340,7 +1340,7 @@ fn send_user_to_a_filtered_address_is_dropped() {
     // ruling: M4b-Q47 — unspecified, broadcast and multicast targets, an IPv4-mapped one
     // included, get nothing, and loopback does while the advertise address (10.0.0.1) is not
     // loopback; ruling: M4b-Q41 — neither does port 0.
-    let mut p = Pool::new(1, 1);
+    let mut p = Board::new(1, 1);
     for (ip, port) in [
         ("0.0.0.0", support::PORT),
         ("255.255.255.255", support::PORT),
@@ -1376,7 +1376,7 @@ impl kiyome_gossip::Delegate for Answering {
     }
 }
 
-fn users_to(p: &mut Pool, to: SocketAddr) -> Vec<Vec<Msg>> {
+fn users_to(p: &mut Board, to: SocketAddr) -> Vec<Vec<Msg>> {
     let f = p.framing.clone();
     queued(p)
         .into_iter()
@@ -1391,7 +1391,7 @@ fn users_to(p: &mut Pool, to: SocketAddr) -> Vec<Vec<Msg>> {
 fn delegate_sends_are_flushed_after_each_callback() {
     // ruling: M4b-Q73 — sends a delegate queued go out before the core call returns.
     let peer = addr(9);
-    let mut p = Pool::new(2, 1);
+    let mut p = Board::new(2, 1);
     let d = Answering {
         to: Some(peer),
         ..Answering::default()
@@ -1426,7 +1426,7 @@ fn oversized_ping_suspect_compound_falls_back_to_the_ping_alone() {
     let name: String = (0..700)
         .map(|_| char::from(b'a' + u8::try_from(rng.next_u64() % 26).unwrap()))
         .collect();
-    let mut p = Pool::new(1, 10);
+    let mut p = Board::new(1, 10);
     p.introduce(0, &name, addr(5), VSN, false);
     p.send(
         0,
@@ -1485,7 +1485,7 @@ fn alive_fits_charges_the_compound_header() {
             .unwrap()
     };
     let (over, fits) = (len(1397), len(1396));
-    let mut p = Pool::new(1, 32);
+    let mut p = Board::new(1, 32);
     p.send(0, addr(5), &alive(over, addr(5)));
     p.send(0, addr(6), &alive(fits, addr(6)));
     p.run_for(S);
@@ -1560,7 +1560,7 @@ fn pings_still_fit_after_a_key_install() {
     let ring = KeyringHandle::new(Keyring::default());
     let f = plain().with_keyring(ring.clone()).with_compression(false);
     let n = longest_name();
-    let mut p = Pool::with(1, 34, &f, |c| {
+    let mut p = Board::with(1, 34, &f, |c| {
         c.name = "a".repeat(n);
         c.meta = vec![0; 512];
     });

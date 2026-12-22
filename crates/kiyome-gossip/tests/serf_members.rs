@@ -23,7 +23,7 @@ use kiyome_gossip::internals::serf::{
     TagsError, decode_serf, decode_tags, encode_serf, encode_tags,
 };
 use kiyome_testkit::SeededRng;
-use support::{Pool, S, VSN, addr, plain, test_lan, test_serf};
+use support::{Board, S, VSN, addr, plain, test_lan, test_serf};
 
 const LOCAL: &str = "n0";
 
@@ -600,6 +600,21 @@ fn serf_queue_is_pruned_to_max_of_2x_members_and_4096() {
 
 // req: WIRE-002
 #[test]
+fn intent_queue_is_pruned_when_a_push_passes_the_depth() {
+    let mut s = serf();
+    // A flood of intents for unknown names between two queue checks (§11.1).
+    for i in 0..5000u64 {
+        s.on_message(&leave(i + 1, &format!("u{i}"), false), Duration::ZERO);
+    }
+    // No queue check has run, and max(2 x 1, 4096) = 4096 are queued (§11.1).
+    assert!(s.poll_deadline().unwrap() > Duration::ZERO);
+    let queued = s.broadcasts(2, usize::MAX);
+    assert_eq!(queued.len(), 4096);
+    assert!(queued.contains(&leave(5000, "u4999", false)));
+}
+
+// req: WIRE-002
+#[test]
 fn set_tags_encodes_with_the_prefix_and_refuses_over_512() {
     let mut s = serf();
     let t = tags(&[("role", "node"), ("dc", "dc1")]);
@@ -724,10 +739,10 @@ fn serf_config_refuses_long_tags_and_zero_values() {
 }
 
 /// Two cores on the switchboard, each with a `SerfDelegate` and its tags in the meta.
-fn serf_pool() -> Pool<SerfDelegate> {
+fn serf_pool() -> Board<SerfDelegate> {
     let meta = |i: u8| encode_tags(&tags(&[("role", &format!("r{i}"))]), 512).unwrap();
     let mut i = 0u8;
-    Pool::build(
+    Board::build(
         2,
         7,
         &plain(),

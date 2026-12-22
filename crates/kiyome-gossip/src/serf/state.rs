@@ -71,7 +71,8 @@ pub struct SerfMember {
 }
 
 impl SerfMember {
-    fn from_memberlist(m: &Member) -> Self {
+    /// A member as memberlist reports it: alive, tags decoded, status time 0.
+    pub(crate) fn from_memberlist(m: &Member) -> Self {
         Self {
             name: m.name.clone(),
             addr: m.addr,
@@ -106,7 +107,7 @@ pub enum SerfEvent {
     MemberReap(SerfMember),
     /// A user event was accepted (gossip.md §13.4).
     User(UserEventInfo),
-    /// A query applies here (gossip.md §13.5); answer it with [`Serf::respond`].
+    /// A query applies here (gossip.md §13.5); answer it with `Pool::respond`.
     Query(QueryRequest),
 }
 
@@ -694,12 +695,12 @@ impl Serf {
             // ruling: M4b-Q102 — an implausible time is dropped before it is witnessed.
             Ok(SerfMsg::Join(j)) if self.member_clock.plausible(j.ltime) => {
                 if self.on_join_intent(&j, now) {
-                    self.intents.push(None, msg.to_vec());
+                    self.push_intent(msg.to_vec());
                 }
             }
             Ok(SerfMsg::Leave(l)) if self.member_clock.plausible(l.ltime) => {
                 if self.on_leave_intent(&l, now) {
-                    self.intents.push(None, msg.to_vec());
+                    self.push_intent(msg.to_vec());
                 }
             }
             Ok(SerfMsg::UserEvent(e)) if self.on_user_event(&e, Some(now)) => {
@@ -1330,6 +1331,17 @@ impl Serf {
             self.events.prune(max);
         }
         m.work.as_slice().is_empty()
+    }
+
+    /// Queues a received intent for rebroadcast, then prunes the intent queue when it passed
+    /// the depth of gossip.md §11.1, so a flood of intents for unknown names cannot grow it
+    /// between queue checks.
+    fn push_intent(&mut self, msg: Vec<u8>) {
+        self.intents.push(None, msg);
+        let max = self.queue_max();
+        if self.intents.len() > max {
+            self.intents.prune(max);
+        }
     }
 
     /// The depth the Serf queues are pruned to (gossip.md §11.1).
