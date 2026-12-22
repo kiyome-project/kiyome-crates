@@ -1,11 +1,10 @@
-//! Test harness: a turmoil [`Net`], a test dispatch table, an echo handler, a task counter and a
-//! test PKI generated at run time (no key material is committed).
+//! Test harness: the crate's turmoil [`Net`], a test dispatch table, an echo handler, a task
+//! counter and a test PKI generated at run time (no key material is committed).
 
 #![allow(dead_code)] // each test crate uses a different part
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,26 +76,6 @@ pub fn capped(n: usize) -> ListenerConfig {
     ListenerConfig {
         max_conns_per_ip: NonZeroUsize::new(n),
         ..config()
-    }
-}
-
-/// turmoil's simulated TCP.
-#[derive(Debug, Clone, Copy)]
-pub struct TurmoilNet;
-
-impl Net for TurmoilNet {
-    type Stream = turmoil::net::TcpStream;
-    type Listener = turmoil::net::TcpListener;
-
-    fn accept(
-        &self,
-        l: &Self::Listener,
-    ) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send {
-        l.accept()
-    }
-
-    fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        turmoil::net::TcpStream::connect(addr.to_owned())
     }
 }
 

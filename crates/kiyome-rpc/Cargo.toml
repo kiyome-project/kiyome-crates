@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# A turmoil `Net` for deterministic tests (M4c-Q32); enable it in `[dev-dependencies]` only.
+turmoil = ["dep:turmoil"]
+
 [dependencies]
 kiyome-codec.workspace = true
 rustls.workspace = true
@@ -17,9 +21,12 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros", "sync"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
+turmoil = { workspace = true, optional = true }
 yamux.workspace = true
 
 [dev-dependencies]
+# The crate's own tests run on its turmoil `Net`.
+kiyome-rpc = { workspace = true, features = ["turmoil"] }
 kiyome-testkit.workspace = true
 proptest.workspace = true
 rcgen.workspace = true

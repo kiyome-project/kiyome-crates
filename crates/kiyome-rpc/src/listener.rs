@@ -38,10 +38,14 @@ pub struct ListenerConfig {
     /// before a connection gets a task. A product should set at least one: without a cap, every
     /// peer can hold a task and a socket per connection until the handshake deadline.
     pub max_conns: Option<NonZeroUsize>,
+    /// How long `stop` waits for handlers to end after it cancels [`Conn::draining`]; the
+    /// connections still open then are cut. Zero cuts them at once (ruling: M4c-Q5).
+    pub drain: Duration,
 }
 
 impl Default for ListenerConfig {
-    /// A 5 s handshake deadline; no TLS, TLS not required, and no caps (set one, see `max_conns`).
+    /// A 5 s handshake deadline; no TLS, TLS not required, no caps (set one, see `max_conns`), and
+    /// no drain.
     // ruling: the deadline is this crate's default; a product sets its own.
     fn default() -> Self {
         Self {
@@ -50,6 +54,7 @@ impl Default for ListenerConfig {
             require_tls: false,
             max_conns_per_ip: None,
             max_conns: None,
+            drain: Duration::ZERO,
         }
     }
 }
@@ -64,6 +69,10 @@ pub struct Conn<R> {
     pub peer: SocketAddr,
     /// Set when the connection came through TLS.
     pub tls: Option<TlsInfo>,
+    /// Cancelled when the listener stops: the handler should finish its work in progress and
+    /// end, within [`ListenerConfig::drain`] (for a session, pass it as
+    /// [`SessionConfig::draining`](crate::SessionConfig::draining)).
+    pub draining: CancellationToken,
 }
 
 impl<R: Debug> Debug for Conn<R> {
@@ -171,8 +180,10 @@ struct Ctx<R, H, F> {
 /// Accepts on `listener` until `stop`, serving each connection on its own task.
 ///
 /// Accept errors are reported, then the loop backs off (5 ms, doubling to 1 s) and keeps
-/// listening. Stopping ends every connection task before this returns; dropping the future (or a
-/// panic in `report`) cancels them too.
+/// listening. Stopping closes the listener and cancels every [`Conn::draining`], waits up to
+/// [`ListenerConfig::drain`] for the connection tasks to end, then cuts the rest; every
+/// connection task has ended before this returns. Dropping the future (or a panic in `report`)
+/// cuts them at once.
 ///
 /// `report` is called inline: in the accept loop for accept errors and cap refusals, and on the
 /// connection's task otherwise. It must be cheap and must not block (hand the report to a channel
@@ -197,10 +208,11 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
         handler,
         report,
     });
-    // A child token cancelled on drop: dropping `serve`, or unwinding from a panic in `report`,
-    // ends every connection task. The caller's `stop` is left alone.
-    let stop = stop.child_token();
-    let _cancel_on_drop = stop.clone().drop_guard();
+    // Cuts every connection task; cancelled on drop too, so dropping `serve` or unwinding from a
+    // panic in `report` ends them.
+    let cut = CancellationToken::new();
+    let _cut_on_drop = cut.clone().drop_guard();
+    let draining = CancellationToken::new();
     let open = Open::default();
     let tracker = TaskTracker::new();
     let mut backoff = BACKOFF_MIN;
@@ -237,16 +249,21 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
                 continue;
             }
         };
-        let (ctx, stop) = (Arc::clone(&ctx), stop.clone());
+        let (ctx, cut, draining) = (Arc::clone(&ctx), cut.clone(), draining.clone());
         tracker.spawn(async move {
             tokio::select! {
-                () = stop.cancelled() => {}
-                () = conn(stream, peer, start, &ctx) => {}
+                () = cut.cancelled() => {}
+                () = conn(stream, peer, start, draining, &ctx) => {}
             }
             drop(slot);
         });
     }
+    // ruling: M4c-Q5: stop accepting, drain for `drain`, then cut what is left.
+    drop(listener);
+    draining.cancel();
     tracker.close();
+    let _ = tokio::time::timeout(ctx.cfg.drain, tracker.wait()).await;
+    cut.cancel();
     tracker.wait().await;
 }
 
@@ -260,8 +277,13 @@ fn closed_report<R>(peer: Option<SocketAddr>, closed: Closed, routed_after: Dura
 }
 
 /// Routes one connection under the deadline from `start` (accept), runs its handler, then reports.
-async fn conn<S, R, H, F>(stream: S, peer: SocketAddr, start: Instant, ctx: &Ctx<R, H, F>)
-where
+async fn conn<S, R, H, F>(
+    stream: S,
+    peer: SocketAddr,
+    start: Instant,
+    draining: CancellationToken,
+    ctx: &Ctx<R, H, F>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     R: Copy + Debug + Send + Sync + 'static,
     H: Handler<R>,
@@ -282,6 +304,7 @@ where
                     io,
                     peer,
                     tls,
+                    draining,
                 })
                 .await;
             (ctx.report)(Report {

@@ -9,12 +9,13 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{Closed, ListenerConfig, Net, TokioNet, serve};
 use rustls::AlertDescription;
 use rustls::pki_types::ServerName;
 use support::{
-    Echo, NATIVE, Pki, R, REASON, SERVER_NAME, Server, TICK, TLS, Trickle, TurmoilNet, config,
-    connect, echo_through, exchange, sim, table, tls_config, tls_connect, until_closed,
+    Echo, NATIVE, Pki, R, REASON, SERVER_NAME, Server, TICK, TLS, Trickle, config, connect,
+    echo_through, exchange, sim, table, tls_config, tls_connect, until_closed,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsConnector;

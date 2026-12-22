@@ -13,20 +13,27 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+mod support;
+
+use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    BodyDeadline, EMPTY_MAP, ErrorReply, ReadError, Reply, RequestHeader, ResponseHeader, Router,
-    SessionConfig, SessionError, StreamClosed, StreamReport, ValueReader, serve_session,
+    BodyDeadline, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError, Reply,
+    RequestHeader, ResponseHeader, Router, SessionConfig, SessionError, StreamClosed, StreamReport,
+    ValueReader, serve, serve_session,
 };
 use proptest::prelude::*;
-use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream, ReadBuf};
+use support::TICK;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::sync::CancellationToken;
 
 const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 const CFG: SessionConfig = SessionConfig {
@@ -37,6 +44,7 @@ const CFG: SessionConfig = SessionConfig {
     budget: None,
     idle_timeout: None,
     body_deadline: None,
+    draining: None,
     header_options: kiyome_codec::Options::consul(),
     report: None,
 };
@@ -112,6 +120,14 @@ impl Router for TestRouter {
                     sleep(Duration::from_secs(10)).await;
                     Ok(body)
                 }
+                "Test.Sleep2" => {
+                    sleep(Duration::from_secs(2)).await;
+                    Ok(body)
+                }
+                "Test.Sleep30" => {
+                    sleep(Duration::from_secs(30)).await;
+                    Ok(body)
+                }
                 "Test.Hang" => std::future::pending().await,
                 "Test.Panic" => panic!("boom"),
                 "Test.PanicAny" => std::panic::panic_any(42_u32),
@@ -128,7 +144,7 @@ struct Client {
 }
 
 impl Client {
-    fn new(io: DuplexStream) -> Self {
+    fn new(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<oneshot::Sender<yamux::Stream>>();
         let mut conn =
             yamux::Connection::new(io.compat(), yamux::Config::default(), yamux::Mode::Client);
@@ -1255,6 +1271,217 @@ async fn stream_reports_name_each_close() {
     );
     let mut u = client.stream().await;
     assert_eq!(u.call(5, "Test.Echo", &EMPTY_MAP).await.0.seq, 5);
+}
+
+/// Serves each connection as a session that drains with the listener.
+#[derive(Clone)]
+struct Draining(TestRouter);
+
+impl Handler<support::R> for Draining {
+    async fn handle(&self, conn: Conn<support::R>) {
+        let cfg = SessionConfig {
+            draining: Some(conn.draining),
+            ..CFG
+        };
+        let _ = serve_session(conn.io, conn.peer, self.0.clone(), cfg).await;
+    }
+}
+
+/// What the drain tests share with the server host.
+#[derive(Clone, Default)]
+struct Host {
+    router: TestRouter,
+    stop: CancellationToken,
+    /// The simulated time `serve` returned at.
+    ended: Arc<Mutex<Option<Duration>>>,
+    /// The server host's live task count, refreshed every tick.
+    tasks: Arc<AtomicUsize>,
+}
+
+impl Host {
+    /// Starts host `server`: the listener with `drain`, serving [`Draining`] sessions.
+    fn start(sim: &mut turmoil::Sim<'_>, drain: Duration) -> Self {
+        let host = Self::default();
+        let h = host.clone();
+        sim.host("server", move || {
+            let h = h.clone();
+            async move {
+                let l = turmoil::net::TcpListener::bind(("0.0.0.0", support::PORT)).await?;
+                let cfg = ListenerConfig {
+                    drain,
+                    ..support::config()
+                };
+                let table = Arc::new(support::table());
+                let handler = Draining(h.router.clone());
+                let run = async {
+                    serve(TurmoilNet, l, table, cfg, handler, |_| {}, h.stop.clone()).await;
+                    *h.ended.lock().unwrap() = Some(now());
+                };
+                // Inline, not spawned: once `serve` returned, the count is back to the start.
+                let monitor = async {
+                    loop {
+                        h.tasks.store(support::alive_tasks(), Ordering::SeqCst);
+                        sleep(TICK).await;
+                    }
+                };
+                tokio::join!(run, monitor);
+                Ok(())
+            }
+        });
+        host
+    }
+
+    /// Waits until `serve` returned; the simulated time it returned at.
+    async fn wait_ended(&self) -> Duration {
+        timeout(LONG, async {
+            loop {
+                if let Some(t) = *self.ended.lock().unwrap() {
+                    return t;
+                }
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+/// The simulated time.
+fn now() -> Duration {
+    turmoil::sim_elapsed().unwrap()
+}
+
+/// The simulated time since `t`.
+fn since(t: Duration) -> Duration {
+    now().checked_sub(t).unwrap()
+}
+
+/// A yamux session to the server host (`rpc.md` §1: type byte `0x04`).
+async fn dial_session() -> Client {
+    let mut tcp = support::connect().await;
+    tcp.write_all(&[0x04]).await.unwrap();
+    Client::new(tcp)
+}
+
+// req: WIRE-004
+#[test]
+fn stop_drains_in_flight_calls() {
+    let mut sim = support::sim();
+    let host = Host::start(&mut sim, Duration::from_secs(5));
+    sim.client("client", async move {
+        let client = dial_session().await;
+        let mut busy = client.stream().await;
+        let mut idle = client.stream().await;
+        assert_eq!(idle.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
+        busy.send(2, "Test.Sleep2", &EMPTY_MAP).await;
+        host.router.wait_calls(2).await;
+        let stop = now();
+        host.stop.cancel();
+        // The idle stream is half-closed at once.
+        idle.fin().await;
+        assert!(since(stop) <= 3 * TICK, "idle FIN after {:?}", since(stop));
+        // Half-closed only: the client may still write on it.
+        let write = idle.0.get_mut().write_all(&EMPTY_MAP).await;
+        assert!(write.is_ok(), "idle stream reset: {write:?}");
+        // A stream opened after the stop is reset and reaches no router.
+        let mut late = client.stream().await;
+        late.send(3, "Test.Echo", &EMPTY_MAP).await;
+        late.closed().await;
+        // Reset, not half-closed: the stream refuses writes too.
+        let write = late.0.get_mut().write_all(&EMPTY_MAP).await;
+        assert!(write.is_err(), "late stream only half-closed");
+        // The call in progress is answered at 2 s, then its stream is half-closed.
+        assert_eq!(
+            busy.recv().await,
+            (ok(2, "Test.Sleep2"), EMPTY_MAP.to_vec())
+        );
+        let replied = since(stop);
+        let two = Duration::from_secs(2);
+        assert!(replied >= two && replied <= two + 3 * TICK, "{replied:?}");
+        busy.fin().await;
+        assert_eq!(host.router.calls().len(), 2, "{:?}", host.router.calls());
+        let ended = host.wait_ended().await.checked_sub(stop).unwrap();
+        assert!(ended >= two && ended <= two + 3 * TICK, "{ended:?}");
+        // The listener is gone: a new connection is refused or reads EOF.
+        if let Ok(c) = turmoil::net::TcpStream::connect(("server", support::PORT)).await {
+            assert_eq!(support::until_closed(c).await, Vec::<u8>::new());
+        }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn drain_deadline_cuts_long_calls() {
+    let mut sim = support::sim();
+    let host = Host::start(&mut sim, Duration::from_secs(5));
+    sim.client("client", async move {
+        sleep(10 * TICK).await;
+        let baseline = host.tasks.load(Ordering::SeqCst);
+        let client = dial_session().await;
+        let mut s = client.stream().await;
+        s.send(1, "Test.Sleep30", &EMPTY_MAP).await;
+        host.router.wait_calls(1).await;
+        let stop = now();
+        host.stop.cancel();
+        s.closed().await;
+        let ended = host.wait_ended().await.checked_sub(stop).unwrap();
+        let five = Duration::from_secs(5);
+        assert!(
+            ended >= five.checked_sub(TICK).unwrap() && ended <= five + TICK,
+            "{ended:?}"
+        );
+        for _ in 0..100 {
+            if host.tasks.load(Ordering::SeqCst) == baseline {
+                return Ok(());
+            }
+            sleep(TICK).await;
+        }
+        panic!(
+            "{} tasks alive, baseline {baseline}",
+            host.tasks.load(Ordering::SeqCst)
+        );
+    });
+    sim.run().unwrap();
+}
+
+// req: WIRE-004
+#[test]
+fn inbound_ping_is_acked() {
+    let mut sim = support::sim();
+    let _host = Host::start(&mut sim, Duration::ZERO);
+    sim.client("client", async move {
+        let mut tcp = support::connect().await;
+        // rpc.md §1: type byte 0x04. rpc.md §2: a 12-byte header, version 0, type 2 (ping),
+        // flags 1 (SYN), stream ID 0, length 7 (the opaque value).
+        tcp.write_all(&[0x04, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7])
+            .await?;
+        let sent = now();
+        // rpc.md §9.4: both sides ping, so the server's own ping (flags 1) may come first; it
+        // is answered with an ACK of its value, as a Go agent does.
+        let pong = loop {
+            let mut frame = [0u8; 12];
+            tcp.read_exact(&mut frame).await?;
+            match frame {
+                [0, 2, 0, 1, rest @ ..] => {
+                    tcp.write_all(&[[0, 2, 0, 2].as_slice(), &rest].concat())
+                        .await?;
+                }
+                _ => break frame,
+            }
+        };
+        // rpc.md §2, §9.4: the peer answers type 2, flags 2 (ACK), the same opaque value.
+        assert_eq!(pong, [0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7]);
+        // One tick of link latency each way; the server answers within one tick.
+        assert!(since(sent) <= 3 * TICK, "pong after {:?}", since(sent));
+        // The session still serves calls.
+        let client = Client::new(tcp);
+        let mut s = client.stream().await;
+        assert_eq!(s.call(1, "Test.Echo", &EMPTY_MAP).await.0.seq, 1);
+        Ok(())
+    });
+    sim.run().unwrap();
 }
 
 /// Runs `ValueReader::next` over a slice, which never blocks.
