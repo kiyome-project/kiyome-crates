@@ -634,7 +634,7 @@ fn serf_limits_default_to_the_section_9_2_values_and_rulings() {
     assert_eq!(l.event_stream, 4096); // ruling M4b-Q80
     assert_eq!(l.regex_size, 1 << 20); // ruling M4b-Q86
     assert_eq!(l.query_filters, 16); // ruling M4b-Q110
-    assert_eq!(l.conflict_min_responses, 2); // ruling M4b-Q111 (proposed)
+    assert_eq!(l.conflict_min_responses, 1); // ruling M4b-Q111
 }
 
 // req: WIRE-002

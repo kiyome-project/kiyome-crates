@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use kiyome_gossip::internals::members::{Member, MemberState};
 use kiyome_gossip::internals::serf::{
-    CONFLICT_RESPONSE, LeaveIntent, MemberRecord, QUERY, Query, QueryResponse, Serf, SerfAction,
-    SerfConfig, SerfDelegate, SerfEvent, SerfMsg, decode_conflict_response, decode_serf,
-    encode_conflict_response, encode_serf, encode_tags,
+    CONFLICT_RESPONSE, LeaveIntent, MemberRecord, QUERY, QUERY_FLAG_ACK, Query, QueryResponse,
+    Serf, SerfAction, SerfConfig, SerfDelegate, SerfEvent, SerfMsg, decode_conflict_response,
+    decode_serf, encode_conflict_response, encode_serf, encode_tags,
 };
 use kiyome_gossip::{Delegate, MemberEvent};
 use kiyome_testkit::{FakeClock, SeededRng};
@@ -135,25 +135,38 @@ fn conflict(s: &mut Serf, name: &str, existing: u8) {
 
 /// A conflict response from `from` naming the local node at `addr(last)`, or nil.
 fn conflict_reply(q: &Query, from: &str, last: Option<u8>) -> Vec<u8> {
-    let record = last.map(|last| MemberRecord {
+    let ip = last.map(|last| ip_bytes(addr(last)));
+    reply_payload(q, from, conflict_payload(ip))
+}
+
+fn conflict_payload(ip: Option<Vec<u8>>) -> Vec<u8> {
+    let record = ip.map(|addr| MemberRecord {
         name: LOCAL.into(),
-        addr: ip_bytes(addr(last)),
+        addr,
         port: PORT,
         status: 1,
         ..MemberRecord::default()
     });
+    encode_conflict_response(record.as_ref())
+}
+
+fn reply_payload(q: &Query, from: &str, payload: Vec<u8>) -> Vec<u8> {
     encode_serf(&SerfMsg::QueryResponse(QueryResponse {
         ltime: q.ltime,
         id: q.id,
         from: from.into(),
         flags: 0,
-        payload: encode_conflict_response(record.as_ref()),
+        payload,
     }))
 }
 
 /// `n0` with `n1` to `n{n}` in a conflict about itself; the conflict query it sent.
 fn resolving(n: u8) -> (Serf, Query) {
-    let mut s = serf();
+    resolving_with(n, |_| {})
+}
+
+fn resolving_with(n: u8, tweak: impl FnOnce(&mut SerfConfig)) -> (Serf, Query) {
+    let mut s = serf_cfg(tweak);
     peers(&mut s, n);
     conflict(&mut s, LOCAL, 1);
     let q = queued_queries(&mut s).pop().unwrap();
@@ -232,13 +245,8 @@ fn majority_node_stays() {
 
 // req: WIRE-002
 #[test]
-fn single_forged_conflict_response_cannot_shut_down() {
-    // ruling: M4b-Q111 (proposed) — below `conflict_min_responses` (2) counted responses
-    // the node stays, so one forged response cannot stop it; none at all neither.
-    let (mut s, q) = resolving(1);
-    s.on_message(&conflict_reply(&q, "n1", Some(CLAIMANT)), S);
-    run(&mut s, 10 * S);
-    assert_eq!(actions(&mut s), []);
+fn zero_conflict_responses_keep_the_node() {
+    // ruling: M4b-Q111 — below `conflict_min_responses` (1) counted, the node stays.
     let (mut s, _) = resolving(1);
     run(&mut s, 10 * S);
     assert_eq!(actions(&mut s), []);
@@ -246,26 +254,70 @@ fn single_forged_conflict_response_cannot_shut_down() {
 
 // req: WIRE-002
 #[test]
-fn conflict_responses_count_once_per_known_member() {
-    // ruling: M4b-Q111 (proposed) — only members in the table other than the local node
-    // count, each once, so the count is bounded by the table.
+fn one_non_matching_response_from_the_only_peer_shuts_down() {
+    // gossip.md §13.7: 0 of 1 matching; one response can decide (ruling M4b-Q83: a forged
+    // one too, in a plaintext pool).
+    let (mut s, q) = resolving(1);
+    s.on_message(&conflict_reply(&q, "n1", Some(CLAIMANT)), S);
+    run(&mut s, 10 * S);
+    assert_eq!(actions(&mut s), vec![SerfAction::Shutdown]);
+}
+
+// req: WIRE-002
+#[test]
+fn tie_shuts_down() {
+    // gossip.md §13.7: 1 of 2 matching is below 2 / 2 + 1.
     let (mut s, q) = resolving(2);
     s.on_message(&conflict_reply(&q, "n1", Some(1)), S);
-    s.on_message(&conflict_reply(&q, "n1", Some(CLAIMANT)), S);
-    s.on_message(&conflict_reply(&q, LOCAL, Some(CLAIMANT)), S);
-    for forger in ["x1", "x2", "x3"] {
-        s.on_message(&conflict_reply(&q, forger, Some(CLAIMANT)), S);
-    }
-    // A payload that is not a conflict response does not count either.
-    let mut junk = conflict_reply(&q, "n2", Some(CLAIMANT));
-    let SerfMsg::QueryResponse(mut r) = decode_serf(&junk).unwrap() else {
-        panic!()
-    };
-    r.payload = vec![0xff];
-    junk = encode_serf(&SerfMsg::QueryResponse(r));
-    s.on_message(&junk, S);
+    s.on_message(&conflict_reply(&q, "n2", Some(CLAIMANT)), S);
     run(&mut s, 10 * S);
-    assert_eq!(actions(&mut s), [], "1 of 1 counted: below the minimum");
+    assert_eq!(actions(&mut s), vec![SerfAction::Shutdown]);
+}
+
+// req: WIRE-002
+#[test]
+fn ipv4_mapped_record_matches() {
+    // ruling: M4b-Q111 — `Addr` is compared in canonical form (M4b-Q47).
+    let (mut s, q) = resolving(1);
+    let mapped = std::net::Ipv4Addr::new(10, 0, 0, 1)
+        .to_ipv6_mapped()
+        .octets();
+    s.on_message(
+        &reply_payload(&q, "n1", conflict_payload(Some(mapped.to_vec()))),
+        S,
+    );
+    run(&mut s, 10 * S);
+    assert_eq!(actions(&mut s), [], "1 of 1 matching");
+}
+
+// req: WIRE-002
+#[test]
+fn uncounted_conflict_replies_take_no_slot() {
+    // ruling: M4b-Q111 — replies from unknown, local or failed names, acks and payloads
+    // that are not `[6]` + a record or nil are dropped before they take a
+    // `query_responses` slot, so a genuine reply afterwards still counts.
+    let (mut s, q) = resolving_with(3, |c| c.limits.query_responses = 1);
+    gone(&mut s, "n3", Duration::ZERO);
+    for from in ["x1", LOCAL, "n3"] {
+        s.on_message(&conflict_reply(&q, from, Some(CLAIMANT)), S);
+    }
+    s.on_message(&reply_payload(&q, "n2", vec![0xff]), S);
+    s.on_message(&reply_payload(&q, "n2", vec![CONFLICT_RESPONSE, 0xc1]), S);
+    let mut ack = decode_serf(&conflict_reply(&q, "n2", Some(CLAIMANT))).unwrap();
+    if let SerfMsg::QueryResponse(r) = &mut ack {
+        r.flags = QUERY_FLAG_ACK;
+    }
+    s.on_message(&encode_serf(&ack), S);
+    // The genuine reply counts; a second one under the same name does not.
+    s.on_message(&conflict_reply(&q, "n2", Some(CLAIMANT)), S);
+    s.on_message(&conflict_reply(&q, "n2", Some(1)), S);
+    s.on_message(&conflict_reply(&q, "n1", Some(1)), S);
+    run(&mut s, 10 * S);
+    assert_eq!(
+        actions(&mut s),
+        vec![SerfAction::Shutdown],
+        "0 of 1 counted"
+    );
 }
 
 // req: WIRE-002
@@ -394,6 +446,23 @@ fn left_member_is_reaped_after_the_tombstone_timeout() {
 
 // req: WIRE-002
 #[test]
+fn force_leave_restarts_the_reap_clock() {
+    // gossip.md §13.1: the time of the last leave or failure; failed at 0, force-left at
+    // 10 h, so kept for the tombstone timeout (24 h) from 10 h.
+    let mut s = serf();
+    peers(&mut s, 1);
+    gone(&mut s, "n1", Duration::ZERO);
+    run(&mut s, 10 * HOUR);
+    s.force_leave("n1", false, 10 * HOUR).unwrap();
+    events(&mut s);
+    run(&mut s, 34 * HOUR);
+    assert_eq!(reaped(&mut s), Vec::<String>::new());
+    run(&mut s, 34 * HOUR + REAP);
+    assert_eq!(reaped(&mut s), ["n1"]);
+}
+
+// req: WIRE-002
+#[test]
 fn timeout_tag_overrides() {
     // gossip.md §13.6: the tag holds a Go duration; 0 or text that does not parse means no
     // override, and it applies to failed and left members alike.
@@ -419,6 +488,15 @@ fn timeout_tag_overrides() {
     assert_eq!(reaped(&mut s), ["n1", "n4"]);
     run(&mut s, 72 * HOUR + REAP);
     assert_eq!(reaped(&mut s), ["n2", "n3"]);
+
+    // ruling: M4b-Q112 — an override is capped at max(72 h, 24 h).
+    let mut s = serf_cfg(|c| c.reconnect_timeout_tag = Some("rc_tm".into()));
+    join(&mut s, "n1", 2, &[("rc_tm", "100000h")]);
+    gone(&mut s, "n1", Duration::ZERO);
+    run(&mut s, 72 * HOUR);
+    assert!(s.member("n1").is_some());
+    run(&mut s, 72 * HOUR + REAP);
+    assert!(s.member("n1").is_none());
 
     // Without `reconnect_timeout_tag`, no tag overrides.
     let mut s = serf();
