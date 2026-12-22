@@ -1,6 +1,6 @@
 //! The sans-I/O Serf: member status from memberlist events, join and leave intents, leave and
-//! force-leave, user events, queries, the push/pull state and the three Serf queues
-//! (gossip.md §11.1, §11.2, §12.4, §13.1–§13.5).
+//! force-leave, user events, queries, name conflicts, reap and reconnect, the push/pull state
+//! and the three Serf queues (gossip.md §11.1, §11.2, §12.4, §13.1–§13.7).
 //!
 //! `now` is an argument from the caller's monotonic clock, as for the memberlist core.
 
@@ -12,16 +12,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kiyome_core::Rng;
-use kiyome_core::rng::shuffle;
+use kiyome_core::rng::{below, shuffle};
+use kiyome_gotypes::duration::parse_go;
 use regex::RegexBuilder;
 
 use super::clock::LamportClock;
 use super::config::{META_LIMIT, SerfConfig, SerfLimits};
 use super::messages::{
-    EventEntry, EventSlot, Filter, JOIN, JoinIntent, LEAVE, LeaveIntent, QUERY, QUERY_FLAG_ACK,
-    QUERY_FLAG_NO_BROADCAST, QUERY_RESPONSE, Query, QueryResponse, RELAY, RelayAddr, RelayHeader,
-    SerfMsg, SerfPushPull, SerfWireError, USER_EVENT, UserEvent, decode_filter, decode_serf,
-    decode_state, encode_filter, encode_serf,
+    EventEntry, EventSlot, Filter, JOIN, JoinIntent, LEAVE, LeaveIntent, MemberRecord, QUERY,
+    QUERY_FLAG_ACK, QUERY_FLAG_NO_BROADCAST, QUERY_RESPONSE, Query, QueryResponse, RELAY,
+    RelayAddr, RelayHeader, SerfMsg, SerfPushPull, SerfWireError, USER_EVENT, UserEvent,
+    decode_conflict_response, decode_filter, decode_serf, decode_state, encode_conflict_response,
+    encode_filter, encode_serf,
 };
 use super::tags::{TagsError, decode_tags, encode_tags};
 use crate::config::Timings;
@@ -104,8 +106,26 @@ pub enum SerfEvent {
     Query(QueryRequest),
 }
 
+/// What Serf asks the `Pool` to do, from [`Serf::poll_action`] (gossip.md §13.6, §13.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SerfAction {
+    /// Run a memberlist join to a failed member (gossip.md §13.6 reconnect).
+    Join {
+        /// `name/ip:port`.
+        addr: String,
+        /// `ignore_old_events_on_reconnect` (rulings M4b-Q15, M4b-Q81).
+        ignore_old: bool,
+    },
+    /// Stop without a leave: the local node is the minority in a name conflict (gossip.md
+    /// §13.7; ruling M4b-Q88).
+    Shutdown,
+}
+
 /// `_serf_` queries are internal and never shown (gossip.md §13.5).
 const INTERNAL_QUERY: &str = "_serf_"; // gossip.md §13.5
+/// The name conflict query (gossip.md §13.5, §13.7).
+const CONFLICT_QUERY: &str = "_serf_conflict"; // gossip.md §13.7
 /// `Vsn` index of the Serf protocol max, and the least that relays (gossip.md §8.1, §13.5).
 const VSN_SERF_MAX: usize = 4; // gossip.md §8.1
 const RELAY_MIN_PROTOCOL: u8 = 5; // gossip.md §13.5
@@ -195,6 +215,42 @@ struct Pending {
     deadline: Duration,
     acks: BTreeSet<String>,
     responses: BTreeSet<String>,
+}
+
+/// A running name conflict resolution (gossip.md §13.7; ruling M4b-Q83: one at a time).
+#[derive(Debug)]
+struct Conflict {
+    id: QueryId,
+    /// Counted responses, each from a distinct member other than the local node (ruling
+    /// M4b-Q111, proposed).
+    responses: usize,
+    /// Those naming the local address and port.
+    matching: usize,
+}
+
+/// The `_serf_conflict` record of `m` (gossip.md §13.7; widths per ruling M4b-Q90).
+fn record_of(m: &SerfMember) -> MemberRecord {
+    let [
+        protocol_min,
+        protocol_max,
+        protocol_cur,
+        delegate_min,
+        delegate_max,
+        delegate_cur,
+    ] = m.vsn.0;
+    MemberRecord {
+        name: m.name.clone(),
+        addr: ip_bytes(m.addr),
+        port: m.addr.port(),
+        tags: m.tags.clone(),
+        status: m.status as i64, // gossip.md §13.1
+        protocol_min,
+        protocol_max,
+        protocol_cur,
+        delegate_min,
+        delegate_max,
+        delegate_cur,
+    }
 }
 
 /// The default query timeout (gossip.md §13.5): `gossip_interval x mult x ceil(log10(alive +
@@ -456,10 +512,16 @@ pub struct Serf {
     events: BroadcastQueue,
     /// Members to erase at a time (gossip.md §13.3 Prune).
     prunes: BTreeMap<String, Duration>,
+    /// When each failed or left member last failed or left (gossip.md §13.1, §13.6).
+    down_since: BTreeMap<String, Duration>,
+    conflict: Option<Conflict>,
+    /// At most one join per reconnect tick and one shutdown per resolution.
+    actions: VecDeque<SerfAction>,
     out: VecDeque<SerfEvent>,
     sends: Vec<(SocketAddr, Vec<u8>)>,
     next_queue_check: Duration,
     next_reap: Duration,
+    next_reconnect: Duration,
 }
 
 impl Serf {
@@ -501,10 +563,14 @@ impl Serf {
             queries: BroadcastQueue::new(ml.retransmit_mult),
             events: BroadcastQueue::new(ml.retransmit_mult),
             prunes: BTreeMap::new(),
+            down_since: BTreeMap::new(),
+            conflict: None,
+            actions: VecDeque::new(),
             out: VecDeque::new(),
             sends: Vec::new(),
             next_queue_check: now.saturating_add(t.queue_check_interval),
             next_reap: now.saturating_add(t.reap_interval),
+            next_reconnect: now.saturating_add(t.reconnect_interval),
             cfg,
         }
     }
@@ -525,6 +591,7 @@ impl Serf {
                 member.status = status;
                 let ev = event(member.clone());
                 self.out.push_back(ev);
+                self.down_since.insert(m.name.clone(), now);
             }
             MemberEvent::Update(m) => {
                 if let Some(member) = self.members.get_mut(&m.name) {
@@ -538,6 +605,7 @@ impl Serf {
 
     fn on_join(&mut self, m: &Member, now: Duration) {
         let held = self.held(&m.name, now).copied();
+        self.down_since.remove(&m.name);
         let member = match self.members.entry(m.name.clone()) {
             Entry::Vacant(e) => {
                 let mut new = SerfMember::from_memberlist(m);
@@ -841,10 +909,86 @@ impl Serf {
             // ruling: M4b-Q108 — an ack over `query_response_size` is not sent.
             let _ = self.reply(&req, ack);
         }
+        if q.name == CONFLICT_QUERY {
+            self.answer_conflict(&req, &q.payload);
+        }
         if !q.name.starts_with(INTERNAL_QUERY) {
             self.out.push_back(SerfEvent::Query(req));
         }
         true
+    }
+
+    /// gossip.md §13.7: every receiver but the node named answers with `[6]` + its record
+    /// for the name, nil when unknown.
+    fn answer_conflict(&mut self, q: &QueryRequest, name: &[u8]) {
+        if name == self.name.as_bytes() {
+            return;
+        }
+        let record = std::str::from_utf8(name)
+            .ok()
+            .and_then(|n| self.members.get(n))
+            .map(record_of);
+        let r = QueryResponse {
+            ltime: q.ltime,
+            id: q.id,
+            from: self.name.clone(),
+            flags: 0,
+            payload: encode_conflict_response(record.as_ref()),
+        };
+        // gossip.md §13.5: a response over `query_response_size` is not sent.
+        let _ = self.reply(q, r);
+    }
+
+    /// memberlist reports that `other` claims the name of `existing` (gossip.md §10.11,
+    /// §13.7). Only a conflict about the local node acts, and only with name conflict
+    /// resolution on: a `_serf_conflict` query naming the local node, with the default
+    /// timeout, whose outcome may be [`SerfAction::Shutdown`]. One resolution runs at a time;
+    /// other conflicts are only logged (ruling M4b-Q83), and so is one about another node.
+    pub fn on_conflict(&mut self, existing: &Member, other: &Member, now: Duration) {
+        // The claimant's address is for the log only (gossip.md §13.7).
+        let _ = other;
+        if existing.name != self.name
+            || !self.cfg.name_conflict_resolution
+            || self.conflict.is_some()
+        {
+            return;
+        }
+        let name = self.name.clone();
+        // A query this node cannot send (protocol too old, clock exhausted) is only logged.
+        if let Ok(id) = self.query(CONFLICT_QUERY, name.as_bytes(), QueryParams::default(), now) {
+            self.conflict = Some(Conflict {
+                id,
+                responses: 0,
+                matching: 0,
+            });
+        }
+    }
+
+    /// Counts a response to the running conflict query (gossip.md §13.7): a record naming
+    /// the local address and port matches; nil counts as a response; a payload that is
+    /// neither does not count.
+    fn count_conflict(&mut self, r: &QueryResponse) {
+        // ruling: M4b-Q111 (proposed) — only members other than the local node count (once
+        // each, by `on_response`), so the count is bounded by the member table.
+        if r.from == self.name || !self.members.contains_key(&r.from) {
+            return;
+        }
+        let Some(record) = decode_conflict_response(&r.payload) else {
+            return;
+        };
+        let local = self.members.get(&self.name).map(|m| m.addr);
+        let matched = record
+            .zip(local)
+            .is_some_and(|(m, at)| m.addr == ip_bytes(at) && m.port == at.port());
+        if let Some(c) = self.conflict.as_mut() {
+            c.responses = c.responses.saturating_add(1);
+            c.matching = c.matching.saturating_add(usize::from(matched));
+        }
+    }
+
+    /// The next action for the `Pool`, oldest first.
+    pub fn poll_action(&mut self) -> Option<SerfAction> {
+        self.actions.pop_front()
     }
 
     /// Whether every filter matches here (gossip.md §13.5).
@@ -972,6 +1116,13 @@ impl Serf {
         let ack = r.flags & QUERY_FLAG_ACK != 0;
         let counted = if ack { &mut p.acks } else { &mut p.responses };
         if !counted.insert(r.from.clone()) {
+            return;
+        }
+        // The conflict query is internal: its replies are counted, not shown.
+        if self.conflict.as_ref().is_some_and(|c| c.id == id) {
+            if !ack {
+                self.count_conflict(&r);
+            }
             return;
         }
         let reply = if ack {
@@ -1165,6 +1316,7 @@ impl Serf {
                 member.status = MemberStatus::Left;
                 let ev = SerfEvent::MemberLeave(member.clone());
                 self.out.push_back(ev);
+                self.down_since.insert(l.node.clone(), now);
                 true
             }
             MemberStatus::Left => true,
@@ -1240,6 +1392,7 @@ impl Serf {
     /// Erases `name` from the table and reports it (gossip.md §13.3 Prune).
     fn erase(&mut self, name: &str) {
         self.prunes.remove(name);
+        self.down_since.remove(name);
         self.out
             .extend(self.members.remove(name).map(SerfEvent::MemberReap));
     }
@@ -1367,11 +1520,19 @@ impl Serf {
         std::mem::take(&mut self.sends)
     }
 
-    /// Runs what is due at `now`: due prunes, query timeouts (gossip.md §13.5), the queue
-    /// check (§11.1 Pruning) and the reap tick, which drops intents held past the recent
-    /// intent timeout (§13.6).
+    /// Runs what is due at `now`: due prunes, query timeouts (gossip.md §13.5) and the
+    /// conflict decision (§13.7), the queue check (§11.1 Pruning), the reap tick (§13.6),
+    /// which also drops intents held past the recent intent timeout, and the reconnect tick.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.pending.retain(|_, p| p.deadline > now);
+        if let Some(c) = self.conflict.take_if(|c| !self.pending.contains_key(&c.id)) {
+            // gossip.md §13.7: the node stays when `matching >= responses / 2 + 1`.
+            // ruling: M4b-Q111 (proposed) — and below `conflict_min_responses` counted.
+            let majority = c.responses.checked_div(2).unwrap_or(0).saturating_add(1);
+            if c.responses >= self.cfg.limits.conflict_min_responses && c.matching < majority {
+                self.actions.push_back(SerfAction::Shutdown);
+            }
+        }
         let due: Vec<String> = self
             .prunes
             .iter()
@@ -1401,6 +1562,79 @@ impl Serf {
                 .retain(|_, r| now.saturating_sub(r.at) <= timeout);
             self.recent_order
                 .retain(|(_, name)| self.recent.contains_key(name));
+            self.reap(now);
+        }
+        if now >= self.next_reconnect {
+            self.next_reconnect = now.saturating_add(t.reconnect_interval);
+            self.reconnect();
+        }
+    }
+
+    /// gossip.md §13.6 reap: failed members down longer than the reconnect timeout and left
+    /// ones down longer than the tombstone timeout are erased; the member's tag named by
+    /// `reconnect_timeout_tag`, a Go duration, overrides both unless it is 0 or does not
+    /// parse. The local node is never erased (ruling M4b-Q103).
+    fn reap(&mut self, now: Duration) {
+        let t = self.cfg.timings;
+        let tag = self.cfg.reconnect_timeout_tag.as_ref();
+        let due: Vec<String> = self
+            .members
+            .values()
+            .filter(|m| m.name != self.name)
+            .filter(|m| {
+                let timeout = match m.status {
+                    MemberStatus::Failed => t.reconnect_timeout,
+                    MemberStatus::Left => t.tombstone_timeout,
+                    _ => return false,
+                };
+                let timeout = tag
+                    .and_then(|tag| m.tags.get(tag))
+                    .and_then(|v| parse_go(v))
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(timeout);
+                self.down_since
+                    .get(&m.name)
+                    .is_some_and(|at| now.saturating_sub(*at) > timeout)
+            })
+            .map(|m| m.name.clone())
+            .collect();
+        for name in due {
+            self.erase(&name);
+        }
+    }
+
+    /// gossip.md §13.6 reconnect: with `p = failed / (members - failed - left)` (the divisor
+    /// 1 when it would be 0), drawn from the Rng, one random failed member other than the
+    /// local node becomes a [`SerfAction::Join`] to `name/ip:port`.
+    fn reconnect(&mut self) {
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        let failed: Vec<&SerfMember> = self
+            .members
+            .values()
+            .filter(|m| m.status == MemberStatus::Failed && m.name != self.name)
+            .collect();
+        let left = self
+            .members
+            .values()
+            .filter(|m| m.status == MemberStatus::Left)
+            .count();
+        let others = n(self.members.len())
+            .saturating_sub(n(failed.len()))
+            .saturating_sub(n(left))
+            .max(1);
+        let rng = self.rng.as_ref();
+        // `p` is `failed / others`: a draw below `others` that is under `failed`.
+        if below(rng, others).is_none_or(|draw| draw >= n(failed.len())) {
+            return;
+        }
+        let pick = below(rng, n(failed.len()))
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| failed.get(i));
+        if let Some(m) = pick {
+            self.actions.push_back(SerfAction::Join {
+                addr: format!("{}/{}", m.name, m.addr),
+                ignore_old: self.cfg.ignore_old_events_on_reconnect,
+            });
         }
     }
 
@@ -1411,7 +1645,7 @@ impl Serf {
             .values()
             .chain(self.pending.values().map(|p| &p.deadline))
             .copied()
-            .chain([self.next_queue_check, self.next_reap])
+            .chain([self.next_queue_check, self.next_reap, self.next_reconnect])
             .min()
     }
 }

@@ -78,6 +78,8 @@ pub struct SerfLimits {
     pub regex_size: usize,
     /// Filters a received query may carry and still apply here.
     pub query_filters: usize,
+    /// Counted `_serf_conflict` responses below which the local node stays.
+    pub conflict_min_responses: usize,
 }
 
 impl Default for SerfLimits {
@@ -103,6 +105,7 @@ impl Default for SerfLimits {
             event_stream: 4096,            // ruling: M4b-Q80
             regex_size: 1 << 20,           // ruling: M4b-Q86
             query_filters: 16,             // ruling: M4b-Q110
+            conflict_min_responses: 2,     // ruling: M4b-Q111 (proposed)
         }
     }
 }
@@ -131,6 +134,7 @@ impl SerfLimits {
             ("event_stream", self.event_stream == 0),
             ("regex_size", self.regex_size == 0),
             ("query_filters", self.query_filters == 0),
+            ("conflict_min_responses", self.conflict_min_responses == 0),
         ]
         .into_iter()
         .find_map(|(name, zero)| zero.then_some(name))

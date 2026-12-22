@@ -15,6 +15,7 @@ flate2.workspace = true
 getrandom.workspace = true
 kiyome-codec.workspace = true
 kiyome-core.workspace = true
+kiyome-gotypes.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
