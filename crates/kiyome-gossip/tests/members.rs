@@ -791,3 +791,68 @@ fn remote_meta_over_the_limit_is_ignored() {
     );
     assert_eq!(m.get("a").unwrap().incarnation, 1);
 }
+
+fn refuse(_: &Member) -> Result<(), String> {
+    Err("refused".into())
+}
+
+// req: WIRE-002
+#[test]
+fn alive_refused_by_hook_changes_nothing() {
+    // gossip.md §10.6 alive hook: a refused alive is dropped with no effect at all.
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    let now = clock.monotonic();
+    let mut seen = Vec::new();
+    let fx = m.on_alive_with(&alive("a", 1, 2, b"x"), now, false, |p| {
+        seen.push(p.clone());
+        Err("refused".into())
+    });
+    assert_eq!(fx, ignored(), "no broadcast, no event");
+    assert!(m.get("a").is_none());
+    // The hook gets the member as the message describes it (§13.8 single alive).
+    assert_eq!(
+        seen,
+        [Member::new(
+            "a".into(),
+            addr(2),
+            b"x".to_vec(),
+            VSN,
+            1,
+            MemberState::Alive,
+            now,
+        )]
+    );
+
+    // A known member under suspicion: a refused newer alive neither applies nor cancels.
+    m.on_alive(&alive("b", 1, 3, b"x"), now, false);
+    m.on_suspect(&suspect("b", 1, "c"), now);
+    let fx = m.on_alive_with(&alive("b", 2, 3, b"y"), now, false, refuse);
+    assert_eq!(fx, ignored());
+    let b = m.get("b").unwrap();
+    assert_eq!(
+        (b.incarnation, b.meta.as_slice(), b.state),
+        (1, &b"x"[..], MemberState::Suspect)
+    );
+    clock.advance(Duration::from_secs(60));
+    m.expire_suspicions(clock.monotonic());
+    assert_eq!(state(&m, "b"), MemberState::Dead, "the timer still ran");
+}
+
+// req: WIRE-002
+#[test]
+fn alive_hook_not_called_for_local_node() {
+    // ruling M4b-Q130: alives about the local node skip the hook.
+    let clock = FakeClock::default();
+    let mut m = table(&clock);
+    let now = clock.monotonic();
+    // An identical echo stays a no-op, a newer one with other Meta is still refuted.
+    let fx = m.on_alive_with(&alive(SELF, 1, 1, b"own"), now, false, |_| {
+        panic!("hook called for the local node")
+    });
+    assert_eq!(fx, ignored());
+    let fx = m.on_alive_with(&alive(SELF, 5, 1, b"x"), now, false, |_| {
+        panic!("hook called for the local node")
+    });
+    assert_refuted(&fx, &m, 6);
+}

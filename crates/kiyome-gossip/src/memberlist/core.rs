@@ -412,7 +412,9 @@ impl Core {
     fn drain_hand_off(&mut self, d: &dyn Delegate, now: Duration) {
         while let Some(msg) = self.high.pop_back().or_else(|| self.low.pop_back()) {
             let fx = match msg {
-                Msg::Alive(m) => self.members.on_alive(&m, now, false),
+                Msg::Alive(m) => self
+                    .members
+                    .on_alive_with(&m, now, false, |p| d.notify_alive(p)),
                 Msg::Suspect(m) => self.members.on_suspect(&m, now),
                 Msg::Dead(m) => self.members.on_dead(&m, now),
                 Msg::User(m) => {
