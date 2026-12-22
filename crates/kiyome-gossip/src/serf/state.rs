@@ -139,8 +139,10 @@ const RELAY_MIN_PROTOCOL: u8 = 5; // gossip.md §13.5
 const VSN_SERF_CUR: usize = 5; // gossip.md §8.1
 const QUERY_MIN_PROTOCOL: u8 = 4; // gossip.md §13.5
 
-/// How [`Serf::query`] sends a query (gossip.md §12.2, §13.5).
+/// How [`Serf::query`] sends a query (gossip.md §12.2, §13.5). Build it from `Default` and
+/// set the fields (ruling M4b-Q127).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct QueryParams {
     /// Filters, all of which must match at a member for the query to apply there.
     pub filters: Vec<Filter>,
@@ -175,7 +177,8 @@ pub struct QueryRequest {
     /// The querying node.
     pub source_node: String,
     /// [`Serf::respond`] is refused from this time on: receipt plus `Timeout`, or receipt for
-    /// a `Timeout` of zero or below (ruling M4b-Q107).
+    /// a `Timeout` of zero or below (ruling M4b-Q107). On the monotonic scale of the pool's
+    /// clock (`Env::clock`), not a wall-clock time.
     pub deadline: Duration,
     /// The query's `Addr:Port`, where acks and responses go; `None` when it names no usable
     /// address (ruling M4b-Q106).
@@ -284,8 +287,9 @@ fn slot_of(ltime: u64, clock: u64, len: usize) -> Option<usize> {
     usize::try_from(ltime.checked_rem(window)?).ok()
 }
 
-/// A user event (gossip.md §12.2, §13.4).
+/// A user event (gossip.md §12.2, §13.4). Products only read it (ruling M4b-Q127).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UserEventInfo {
     /// Event clock time.
     pub ltime: u64,

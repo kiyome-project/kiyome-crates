@@ -188,11 +188,9 @@ fn default_timeout_is_3_2_s_for_3_members() {
 #[test]
 fn query_ltime_is_read_before_local_handling() {
     let mut s = serf();
-    let params = QueryParams {
-        relay_factor: 2,
-        timeout: Some(S),
-        ..QueryParams::default()
-    };
+    let mut params = QueryParams::default();
+    params.relay_factor = 2;
+    params.timeout = Some(S);
     let id = s.query("q", b"x", params, S).unwrap();
     // gossip.md §12.3: the query clock starts at 1; the local handling witnesses it.
     assert_eq!(id.ltime, 1);
@@ -232,10 +230,8 @@ fn query_over_1024_bytes_is_refused() {
         .query("q", &[0; 1024], QueryParams::default(), S)
         .unwrap_err();
     assert!(matches!(err, SerfError::QueryTooLarge { len, max: 1024 } if len > 1024));
-    let filtered = QueryParams {
-        filters: vec![Filter::Nodes(vec!["x".repeat(1020)])],
-        ..QueryParams::default()
-    };
+    let mut filtered = QueryParams::default();
+    filtered.filters = vec![Filter::Nodes(vec!["x".repeat(1020)])];
     assert!(matches!(
         s.query("q", b"", filtered, S),
         Err(SerfError::QueryTooLarge { .. })
@@ -719,11 +715,9 @@ fn relay_of_a_non_response_is_dropped() {
 #[test]
 fn responses_after_the_timeout_or_from_a_counted_node_are_dropped() {
     let mut s = serf();
-    let params = QueryParams {
-        request_ack: true,
-        timeout: Some(S),
-        ..QueryParams::default()
-    };
+    let mut params = QueryParams::default();
+    params.request_ack = true;
+    params.timeout = Some(S);
     let id = s.query("q", b"", params, S).unwrap();
     assert_eq!(s.poll_deadline(), Some(2 * S));
     // The local handling acks to the local address, like any member.
