@@ -202,6 +202,7 @@ impl Eq for Responded {}
 
 /// An ack or response to a query sent by [`Serf::query`] (gossip.md §13.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueryReply {
     /// The query reached `from` and applies there.
     Ack {

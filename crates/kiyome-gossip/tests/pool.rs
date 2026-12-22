@@ -335,7 +335,7 @@ fn acks(r: &[QueryReply]) -> Vec<String> {
         .iter()
         .filter_map(|r| match r {
             QueryReply::Ack { from } => Some(from.clone()),
-            QueryReply::Response { .. } => None,
+            _ => None,
         })
         .collect();
     v.sort();
@@ -347,7 +347,7 @@ fn responses(r: &[QueryReply]) -> Vec<(String, Vec<u8>)> {
         .iter()
         .filter_map(|r| match r {
             QueryReply::Response { from, payload } => Some((from.clone(), payload.clone())),
-            QueryReply::Ack { .. } => None,
+            _ => None,
         })
         .collect();
     v.sort();
@@ -459,6 +459,23 @@ fn keyring_changes_rewrite_the_keyring_file() {
         "{refused:?}"
     );
     assert_eq!(on_disk(&file), [key(2)]);
+    // A change whose future is dropped once it started still writes before the next change.
+    let ring = c.call(0, |p| async move {
+        let k = p.keyring();
+        k.install(key(1)).await.unwrap();
+        let one = key(1);
+        let mut dropped = Box::pin(k.use_key(&one));
+        tokio::select! {
+            biased;
+            r = &mut dropped => panic!("the write finished in one poll: {r:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(dropped);
+        k.install(key(3)).await.unwrap();
+        k.list()
+    });
+    assert_eq!(ring, [key(1), key(2), key(3)]);
+    assert_eq!(on_disk(&file), ring);
 }
 
 // req: WIRE-002

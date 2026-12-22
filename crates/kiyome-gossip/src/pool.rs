@@ -97,7 +97,8 @@ pub enum PoolError {
     /// The tags do not fit the meta (gossip.md §8.7).
     #[error(transparent)]
     Tags(#[from] TagsError),
-    /// The meta update failed or timed out (gossip.md §10.8).
+    /// The tags' meta is over memberlist's meta limit (`MetaError::TooLong`, gossip.md §8.7);
+    /// the Serf tags are set (ruling M4b-Q126).
     #[error(transparent)]
     Meta(#[from] MetaError),
     /// memberlist's leave failed.
@@ -203,11 +204,17 @@ impl PoolKeyring {
         &self,
         f: impl FnOnce(&KeyringHandle) -> Result<(), KeyringError>,
     ) -> Result<(), PoolError> {
-        let _write = self.write.lock().await;
+        let write = Arc::clone(&self.write).lock_owned().await;
         f(&self.ring)?;
         if let Some(path) = self.path.clone() {
             let ring = self.ring.read().clone();
-            blocking(move || write_keyring_file(&path, &ring)).await?;
+            // The guard moves into the write, so a dropped future still holds the lock until
+            // the file is written, and the next change writes after it.
+            blocking(move || {
+                let _write = write;
+                write_keyring_file(&path, &ring)
+            })
+            .await?;
         }
         Ok(())
     }
@@ -895,7 +902,11 @@ impl<T: Transport> Shared<T> {
         tx: &mpsc::Sender<SerfEvent>,
         records: &mut Vec<SnapshotRecord>,
     ) -> bool {
-        while let Some((state, join, ignore_old)) = self.serf.pop_state_merge() {
+        // Only the states stashed before this pass, so a stream of merges cannot hold the loop.
+        for _ in 0..self.serf.stashed() {
+            let Some((state, join, ignore_old)) = self.serf.pop_state_merge() else {
+                break;
+            };
             // gossip.md §12.4: a state that does not decode is ignored.
             let Ok(mut m) = begin_state_merge(&state, join, ignore_old, &self.limits) else {
                 continue;
@@ -916,14 +927,15 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Records and ticks the snapshot in `spawn_blocking`, outside every lock (gossip.md §14).
-    /// Without records it runs only once [`FLUSH`] passed since the last tick, `ticked`.
+    /// Without records it runs only once [`FLUSH`] passed since `ticked`, the last tick that
+    /// left nothing buffered; while records are buffered, every pass ticks, so they are
+    /// written about every 500 ms.
     async fn write_snapshot(&self, records: Vec<SnapshotRecord>, ticked: &mut Option<Duration>) {
         let now = self.clock.monotonic();
         let due = ticked.is_none_or(|t| now >= t.saturating_add(FLUSH));
         if !self.snapshotting || (records.is_empty() && !due) {
             return;
         }
-        *ticked = Some(now);
         let alive = self.serf.with(|s| {
             s.members()
                 .filter(|m| m.status == MemberStatus::Alive)
@@ -931,17 +943,19 @@ impl<T: Transport> Shared<T> {
         });
         let snap = Arc::clone(&self.snapshot);
         // Snapshot I/O errors are retried by the next tick's compaction (gossip.md §14).
-        let _ = blocking(move || {
+        let flushed = blocking(move || {
             let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(snap) = snap.as_mut() else {
-                return Ok(());
+                return Ok(true);
             };
             for r in records {
                 snap.record(r);
             }
-            snap.tick(now, alive)
+            let _ = snap.tick(now, alive);
+            Ok(snap.is_flushed())
         })
         .await;
+        *ticked = flushed.unwrap_or(false).then_some(now);
     }
 }
 
