@@ -467,7 +467,8 @@ fn keyring_changes_rewrite_the_keyring_file() {
         let mut dropped = Box::pin(k.use_key(&one));
         tokio::select! {
             biased;
-            r = &mut dropped => panic!("the write finished in one poll: {r:?}"),
+            // The write runs on a real blocking thread and may already be done.
+            r = &mut dropped => r.unwrap(),
             () = std::future::ready(()) => {}
         }
         drop(dropped);

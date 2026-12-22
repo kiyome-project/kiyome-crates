@@ -69,7 +69,9 @@ pub enum JoinError {
     #[error("the member stopped")]
     Stopped,
     /// From `Pool::join` only: memberlist joined, but the Serf member clock is above
-    /// `u64::MAX - 2^32`, so the join intent was not sent (ruling M4b-Q102).
+    /// `u64::MAX - 2^32`, so the join intent was not sent (ruling M4b-Q102). The node is a
+    /// member but cannot send intents, so a leave is refused too; `Pool::shutdown` is the way
+    /// out.
     #[error("joined, but the member clock is exhausted and no join intent was sent")]
     ClockExhausted,
 }
