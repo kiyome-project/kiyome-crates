@@ -118,16 +118,6 @@
 //!   or leaving, under a name not yet counted, with a `[6]` + record or nil payload; others
 //!   are dropped before they take a `query_responses` slot, so forgeries under unknown or
 //!   failed names cannot crowd out genuine replies, and the count is bounded by the table.
-//! - **Serf snapshot file** (gossip.md §14, rulings M4b-Q79, M4b-Q102). The file is read back
-//!   at start as untrusted: a file over `SerfLimits::snapshot_size` (1 GiB) is refused, lines
-//!   over `snapshot_line` (4096) bytes, malformed lines and a last line without its newline
-//!   are skipped, and the replayed alive set, which is the rejoin list, holds at most
-//!   `max_state_entries` (1 048 576) names, so replay memory is bounded by the file size.
-//!   A name with CR or LF is never written, so a member name cannot inject lines. A restored
-//!   clock above `u64::MAX - 2^32` is ignored; below it no jump bound applies, so whoever can
-//!   write the file (mode 0600, the node's own user) can move the clocks up to there and, by
-//!   naming alive members, choose where the node rejoins. Written records are buffered in
-//!   memory for up to 500 ms; the alive set kept for compaction mirrors the member table.
 //!   With fewer than `SerfLimits::conflict_min_responses` (1) counted the node stays, so a
 //!   forged `alive` claiming the local name with no reply does nothing. `From` is not
 //!   authenticated, so one sender is counted once under each alive or leaving name it claims
@@ -136,6 +126,21 @@
 //!   the named node (address, tags, status), which a forged query's `Addr:Port` receives
 //!   within the `query_rate` bound above. Gossip encryption with `verify_incoming` is the
 //!   defence.
+//! - **Serf snapshot file** (gossip.md §14, rulings M4b-Q79, M4b-Q114 to M4b-Q117). The file
+//!   is read back at start as untrusted: a path that is not a regular file or a file over
+//!   `SerfLimits::snapshot_size` (1 GiB) is refused, lines over `snapshot_line` (4096) bytes
+//!   and malformed lines are skipped, a torn last line is skipped and compacted away before
+//!   the next append, and the replayed alive set, which is the rejoin list, holds at most
+//!   `max_state_entries` (1 048 576) names, so replay memory is bounded by the file size.
+//!   A name that is empty or holds CR or LF is never written, so a member name cannot inject
+//!   lines. A restored clock is applied as a push/pull state clock (ruling M4b-Q105): nothing
+//!   above `u64::MAX - 2^32` and at most 2^32 ahead, so a corrupt file cannot cut the node off
+//!   from Serf; a pool clock above 2^32 can then make a restarted node deliver some buffered
+//!   events again. Whoever can write the file (mode 0600, the node's own user) can still,
+//!   by naming alive members, choose where the node rejoins. Compaction waits for twice the
+//!   size after the last compaction, so long network-sourced names cannot force a rewrite
+//!   every flush. Written records are buffered in memory for up to 500 ms; the alive set kept
+//!   for compaction mirrors the member table.
 //! - **Serf reap and reconnect** (gossip.md §13.6, rulings M4b-Q103, M4b-Q112). A member's own
 //!   tag named by `SerfConfig::reconnect_timeout_tag` sets how long it is kept once failed or
 //!   left, clamped to the longer of the reconnect and tombstone timeouts, so a forged member

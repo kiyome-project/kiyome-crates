@@ -262,6 +262,14 @@ pub fn default_query_timeout(gossip_interval: Duration, mult: u32, alive: usize)
     gossip_interval.saturating_mul(mult).saturating_mul(digits)
 }
 
+/// Applies a restored snapshot clock `v` (ruling M4b-Q115) and records it as last written.
+fn restore_clock(clock: &mut LamportClock, v: u64, written: &mut u64) {
+    clock.catch_up(v.saturating_add(1));
+    if v < TOP {
+        *written = (*written).max(v);
+    }
+}
+
 /// The slot of `ltime` in a buffer of `len` slots whose clock is at `clock`, or `None` when
 /// it is more than `len` behind (gossip.md §13.4, §13.5: the length is the window).
 fn slot_of(ltime: u64, clock: u64, len: usize) -> Option<usize> {
@@ -493,6 +501,8 @@ pub struct Serf {
     event_min_time: u64,
     /// The minimum accepted query time (gossip.md §13.5, §14).
     query_min_time: u64,
+    /// A snapshot is kept: set by `restore` (gossip.md §14).
+    snapshotting: bool,
     /// Snapshot lines not yet polled (gossip.md §14).
     snap: VecDeque<SnapshotRecord>,
     /// The last member, event and query clock values handed to the snapshot.
@@ -557,6 +567,7 @@ impl Serf {
             query_clock: clock,
             event_min_time: 0,
             query_min_time: 0,
+            snapshotting: false,
             snap: VecDeque::new(),
             snap_written: [0; 3],
             rejoin: BTreeMap::new(),
@@ -604,9 +615,11 @@ impl Serf {
                 let ev = event(member.clone());
                 self.out.push_back(ev);
                 self.down_since.insert(m.name.clone(), now);
-                self.snap.push_back(SnapshotRecord::NotAlive {
-                    name: m.name.clone(),
-                });
+                if self.snapshotting {
+                    self.snap.push_back(SnapshotRecord::NotAlive {
+                        name: m.name.clone(),
+                    });
+                }
             }
             MemberEvent::Update(m) => {
                 if let Some(member) = self.members.get_mut(&m.name) {
@@ -640,10 +653,12 @@ impl Serf {
             }
         };
         let ev = SerfEvent::MemberJoin(member.clone());
-        self.snap.push_back(SnapshotRecord::Alive {
-            name: member.name.clone(),
-            addr: member.addr,
-        });
+        if self.snapshotting {
+            self.snap.push_back(SnapshotRecord::Alive {
+                name: member.name.clone(),
+                addr: member.addr,
+            });
+        }
         self.out.push_back(ev);
     }
 
@@ -1557,8 +1572,11 @@ impl Serf {
     /// The next snapshot line (gossip.md §14), oldest first: `alive` and `not-alive` for member
     /// joins, leaves and failures, the time of each delivered user event or query above the
     /// last one handed out, and, when none is waiting, the member clock minus 1 if above the
-    /// last one handed out. The caller drains it whether or not it keeps a snapshot.
+    /// last one handed out. Always `None` until [`Serf::restore`] turns snapshotting on.
     pub fn poll_snapshot(&mut self) -> Option<SnapshotRecord> {
+        if !self.snapshotting {
+            return None;
+        }
         if let Some(r) = self.snap.pop_front() {
             return Some(r);
         }
@@ -1571,6 +1589,9 @@ impl Serf {
 
     /// Queues the event (`i` 1) or query (`i` 2) clock line for `ltime` when above the last.
     fn snap_clock(&mut self, i: usize, ltime: u64) {
+        if !self.snapshotting {
+            return;
+        }
         let Some(last) = self.snap_written.get_mut(i).filter(|last| ltime > **last) else {
             return;
         };
@@ -1582,30 +1603,23 @@ impl Serf {
         });
     }
 
-    /// Restores a snapshot replay (gossip.md §12.3, §14): each clock witnesses its value, the
-    /// minimum accepted event and query times become the restored values plus 1, and the
-    /// alive set without the local node, at most `max_state_entries` names, is the rejoin list.
+    /// Restores a snapshot replay and turns snapshotting on (gossip.md §12.3, §14): the `Pool`
+    /// calls it exactly when it opened a snapshot, and only then does
+    /// [`Serf::poll_snapshot`] yield lines. Each clock catches up with its value, the minimum
+    /// accepted event and query times become the resulting clocks, and the alive set without
+    /// the local node, at most `max_state_entries` names, is the rejoin list.
     ///
-    /// ruling: M4b-Q102 — a value above `u64::MAX - 2^32` is not restored, so a corrupt file
-    /// cannot wrap a clock or leave it where every message is refused. No jump bound applies:
-    /// the file is the node's own and its values passed the M4b-Q102 and M4b-Q105 checks when
-    /// they were witnessed, while a bound relative to the fresh clock would refuse a pool
-    /// clock above 2^32.
+    /// ruling: M4b-Q115 — a restored value `v` is applied as a push/pull state clock `v + 1`
+    /// (M4b-Q105): nothing above `u64::MAX - 2^32`, otherwise at most `clock + 2^32`, so a
+    /// corrupt file cannot cut the node off from Serf; `v` is recorded as last written.
     pub fn restore(&mut self, r: &Replay) {
-        if r.clock <= TOP {
-            self.member_clock.witness(r.clock);
-            self.snap_written[0] = self.snap_written[0].max(r.clock);
-        }
-        if r.event_clock <= TOP {
-            self.event_clock.witness(r.event_clock);
-            self.event_min_time = self.event_min_time.max(r.event_clock + 1);
-            self.snap_written[1] = self.snap_written[1].max(r.event_clock);
-        }
-        if r.query_clock <= TOP {
-            self.query_clock.witness(r.query_clock);
-            self.query_min_time = self.query_min_time.max(r.query_clock + 1);
-            self.snap_written[2] = self.snap_written[2].max(r.query_clock);
-        }
+        self.snapshotting = true;
+        let [member, event, query] = &mut self.snap_written;
+        restore_clock(&mut self.member_clock, r.clock, member);
+        restore_clock(&mut self.event_clock, r.event_clock, event);
+        restore_clock(&mut self.query_clock, r.query_clock, query);
+        self.event_min_time = self.event_min_time.max(self.event_clock.time());
+        self.query_min_time = self.query_min_time.max(self.query_clock.time());
         self.rejoin = r
             .alive
             .iter()
