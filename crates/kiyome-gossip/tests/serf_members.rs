@@ -687,6 +687,15 @@ fn serf_config_refuses_long_tags_and_zero_values() {
             "{name}"
         );
     }
+    // ruling: M4b-Q114 — a snapshot file must hold the clocks, the leave line and some names.
+    let mut c = SerfConfig::new(BTreeMap::new(), test_serf()).unwrap();
+    c.limits.snapshot_size = 511;
+    assert_eq!(
+        c.validate(),
+        Err(SerfConfigError::LimitTooSmall("snapshot_size", 512))
+    );
+    c.limits.snapshot_size = 512;
+    assert_eq!(c.validate(), Ok(()));
     let mut t = test_serf();
     t.query_timeout_mult = 0;
     assert_eq!(

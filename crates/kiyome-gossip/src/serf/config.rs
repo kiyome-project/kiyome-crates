@@ -72,7 +72,8 @@ pub struct SerfLimits {
     pub relay_rate: u32,
     /// Snapshot line, bytes, without its newline.
     pub snapshot_line: usize,
-    /// Snapshot file, bytes, above which it is refused at start.
+    /// Snapshot file, bytes, above which it is refused at start; at least
+    /// [`SerfLimits::MIN_SNAPSHOT_SIZE`].
     pub snapshot_size: usize,
     /// Events the pool's event stream holds.
     pub event_stream: usize,
@@ -114,6 +115,10 @@ impl Default for SerfLimits {
 }
 
 impl SerfLimits {
+    /// The least `snapshot_size`: room for the three clock lines, `leave` and some names
+    /// (ruling M4b-Q114).
+    pub const MIN_SNAPSHOT_SIZE: usize = 512;
+
     /// The first field that is zero, by name.
     fn zero(&self) -> Option<&'static str> {
         [
@@ -158,6 +163,9 @@ pub enum SerfConfigError {
     /// A limit, or the query timeout multiplier, is zero.
     #[error("Serf limit {0} is zero")]
     ZeroLimit(&'static str),
+    /// A limit is below its least value, the second field.
+    #[error("Serf limit {0} is below {1}")]
+    LimitTooSmall(&'static str, usize),
 }
 
 /// The configuration of one Serf pool.
@@ -208,6 +216,7 @@ impl SerfConfig {
     ///
     /// # Errors
     /// [`SerfConfigError::Tags`] for tags over 512 bytes encoded (§8.7),
+    /// [`SerfConfigError::LimitTooSmall`] for a `snapshot_size` below 512,
     /// [`SerfConfigError::ZeroInterval`] for a zero timing and [`SerfConfigError::ZeroLimit`]
     /// for a zero limit or query timeout multiplier.
     pub fn validate(&self) -> Result<(), SerfConfigError> {
@@ -229,8 +238,13 @@ impl SerfConfig {
         if t.query_timeout_mult == 0 {
             return Err(SerfConfigError::ZeroLimit("query_timeout_mult"));
         }
-        self.limits
-            .zero()
-            .map_or(Ok(()), |n| Err(SerfConfigError::ZeroLimit(n)))
+        if let Some(n) = self.limits.zero() {
+            return Err(SerfConfigError::ZeroLimit(n));
+        }
+        let min = SerfLimits::MIN_SNAPSHOT_SIZE;
+        if self.limits.snapshot_size < min {
+            return Err(SerfConfigError::LimitTooSmall("snapshot_size", min));
+        }
+        Ok(())
     }
 }
