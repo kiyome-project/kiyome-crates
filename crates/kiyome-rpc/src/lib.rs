@@ -22,6 +22,6 @@ pub use net::TurmoilNet;
 pub use net::{BoxIo, Io, Net, TokioNet};
 pub use rustls;
 pub use server::{
-    BodyDeadline, ErrorReply, Reply, Router, SessionConfig, SessionError, StreamClosed,
+    Body, BodyDeadline, ErrorReply, Reply, Router, SessionConfig, SessionError, StreamClosed,
     StreamReport, serve_session,
 };
