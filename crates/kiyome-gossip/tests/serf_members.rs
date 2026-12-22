@@ -633,6 +633,7 @@ fn serf_limits_default_to_the_section_9_2_values_and_rulings() {
     assert_eq!(l.snapshot_line, 4096); // ruling M4b-Q79
     assert_eq!(l.event_stream, 4096); // ruling M4b-Q80
     assert_eq!(l.regex_size, 1 << 20); // ruling M4b-Q86
+    assert_eq!(l.query_filters, 16); // ruling M4b-Q110
 }
 
 // req: WIRE-002
@@ -652,7 +653,7 @@ fn serf_config_refuses_long_tags_and_zero_values() {
         Err(SerfConfigError::Tags(TagsError::TooLong { max: 512, .. }))
     ));
 
-    let limits: [(&str, Zero); 19] = [
+    let limits: [(&str, Zero); 20] = [
         ("user_event_size", |l| l.user_event_size = 0),
         ("query_size", |l| l.query_size = 0),
         ("query_response_size", |l| l.query_response_size = 0),
@@ -672,6 +673,7 @@ fn serf_config_refuses_long_tags_and_zero_values() {
         ("snapshot_line", |l| l.snapshot_line = 0),
         ("event_stream", |l| l.event_stream = 0),
         ("regex_size", |l| l.regex_size = 0),
+        ("query_filters", |l| l.query_filters = 0),
     ];
     for (name, zero) in limits {
         let mut c = SerfConfig::new(BTreeMap::new(), test_serf()).unwrap();

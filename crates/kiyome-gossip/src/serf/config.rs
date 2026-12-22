@@ -76,6 +76,8 @@ pub struct SerfLimits {
     pub event_stream: usize,
     /// Compiled tag filter expression, bytes.
     pub regex_size: usize,
+    /// Filters a received query may carry and still apply here.
+    pub query_filters: usize,
 }
 
 impl Default for SerfLimits {
@@ -100,6 +102,7 @@ impl Default for SerfLimits {
             snapshot_line: 4096,           // ruling: M4b-Q79
             event_stream: 4096,            // ruling: M4b-Q80
             regex_size: 1 << 20,           // ruling: M4b-Q86
+            query_filters: 16,             // ruling: M4b-Q110
         }
     }
 }
@@ -127,6 +130,7 @@ impl SerfLimits {
             ("snapshot_line", self.snapshot_line == 0),
             ("event_stream", self.event_stream == 0),
             ("regex_size", self.regex_size == 0),
+            ("query_filters", self.query_filters == 0),
         ]
         .into_iter()
         .find_map(|(name, zero)| zero.then_some(name))

@@ -78,21 +78,24 @@
 //!   `event_rate` (512) new events per second are accepted from gossip and rebroadcast;
 //!   events over the rate are dropped unrecorded, so a flood also crowds out legitimate
 //!   events. Event times pass the M4b-Q102 check as intents do.
-//! - **Serf queries and relays** (gossip.md §13.5, rulings M4b-Q74 to M4b-Q78, M4b-Q86). A
-//!   received query over `SerfLimits::query_size` (1024) bytes, or a response or relay over
-//!   `query_response_size` (1024), as received, is dropped. The query buffer has
-//!   `query_buffer` (512) slots of at most `slot_entries` (64) ids. At most `query_rate` (64)
-//!   new queries per second are accepted from datagrams and streams alike; each is
-//!   rebroadcast and can make this node send one ack and one response to the query's
-//!   `Addr:Port`, each also relayed through up to `max_relay_factor` (5) members. A forged
-//!   `Addr:Port` in a plaintext pool therefore reflects acks to a third address, at most
-//!   `query_rate x (1 + max_relay_factor)` datagrams per second per node. Relay forwards to
-//!   `DestAddr` pass the M4b-Q47 address filter and at most `relay_rate` (256) go per second.
-//!   A tag filter's expression is compiled by the linear-time `regex` crate with the compiled
-//!   size capped at `regex_size` (1 MiB), once per filter of each accepted query. A local
-//!   query collects at most `query_responses` (16 384) acks and responses, each up to 1 KiB
-//!   plus the node name, until its timeout. Query times pass the M4b-Q102 check. Gossip
-//!   encryption with `verify_incoming` is the defence.
+//! - **Serf queries and relays** (gossip.md §13.5, rulings M4b-Q74 to M4b-Q78, M4b-Q86,
+//!   M4b-Q106, M4b-Q110). A received query over `SerfLimits::query_size` (1024) bytes, or a
+//!   response or relay over `query_response_size` (1024), as received, is dropped. The query
+//!   buffer has `query_buffer` (512) slots of at most `slot_entries` (64) ids. At most
+//!   `query_rate` (64) new queries per second are accepted from datagrams and streams alike;
+//!   each is rebroadcast and can make this node send one ack and one response to the query's
+//!   `Addr:Port`, each also relayed through up to `max_relay_factor` (5) members; an unusable
+//!   `Addr:Port` gets nothing (ruling M4b-Q106). A forged `Addr:Port` in a plaintext pool
+//!   therefore makes each node send at most `2 x query_rate x (1 + max_relay_factor)`
+//!   datagrams per second, of which at most `2 x query_rate` go to the forged address. Relay
+//!   forwards to `DestAddr` pass the M4b-Q47 address filter and at most `relay_rate` (256) go
+//!   per second. A query with more than `query_filters` (16) filters does not apply here but
+//!   is still recorded and rebroadcast (ruling M4b-Q110), so an accepted query compiles at
+//!   most 16 tag expressions, each with the linear-time `regex` crate and its compiled size
+//!   capped at `regex_size` (1 MiB). A local query collects at most `query_responses`
+//!   (16 384) acks and responses, each up to 1 KiB plus the node name, until its timeout; the
+//!   caller bounds how many queries run at once, and replies stay queued until polled. Query
+//!   times pass the M4b-Q102 check. Gossip encryption with `verify_incoming` is the defence.
 //! - **Serf push/pull state** (gossip.md §12.4, rulings M4b-Q75, M4b-Q84, M4b-Q98, M4b-Q104,
 //!   M4b-Q105). A state is decoded with the budget `min(2 x len, 2 x max_state_entries +
 //!   event_buffer x (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries`
