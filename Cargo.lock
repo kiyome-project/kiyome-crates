@@ -1145,6 +1145,7 @@ dependencies = [
  "kiyome-core",
  "kiyome-testkit",
  "proptest",
+ "regex",
  "serde",
  "serde_bytes",
  "serde_json",

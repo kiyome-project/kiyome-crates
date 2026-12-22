@@ -12,7 +12,7 @@ pub use config::{SerfConfig, SerfConfigError, SerfLimits, SerfTimings};
 pub use delegate::SerfDelegate;
 pub use messages::*;
 pub use state::{
-    MemberStatus, Serf, SerfError, SerfEvent, SerfMember, StateMerge, UserEventInfo,
-    begin_state_merge,
+    MemberStatus, QueryId, QueryParams, QueryReply, QueryRequest, Serf, SerfError, SerfEvent,
+    SerfMember, StateMerge, UserEventInfo, begin_state_merge, default_query_timeout,
 };
 pub use tags::{TagsError, decode_tags, encode_tags};
