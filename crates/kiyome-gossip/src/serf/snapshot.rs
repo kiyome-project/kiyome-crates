@@ -4,7 +4,7 @@
 //! lock. The file is the node's own, but its content is read as untrusted: lines over
 //! [`SerfLimits::snapshot_line`] are skipped, the replayed alive set holds at most
 //! [`SerfLimits::max_state_entries`] names, and a file over [`SerfLimits::snapshot_size`] is
-//! refused (ruling M4b-Q79).
+//! refused (rulings M4b-Q79, M4b-Q114).
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -48,11 +48,11 @@ pub enum SnapshotRecord {
     Leave,
 }
 
-/// The line for `r`, without its newline; `None` when a name holds CR or LF, so no line can be
-/// injected (ruling M4b-Q79).
+/// The line for `r`, without its newline; `None` for an empty name, which replay would refuse,
+/// and for a name holding CR or LF, so no line can be injected (ruling M4b-Q79).
 #[must_use]
 pub fn format_record(r: &SnapshotRecord) -> Option<String> {
-    let safe = |name: &str| !name.contains(['\r', '\n']);
+    let safe = |name: &str| !name.is_empty() && !name.contains(['\r', '\n']);
     match r {
         SnapshotRecord::Alive { name, addr } => safe(name).then(|| format!("alive: {name} {addr}")),
         SnapshotRecord::NotAlive { name } => safe(name).then(|| format!("not-alive: {name}")),
@@ -118,8 +118,8 @@ impl Replay {
             SnapshotRecord::Clock(v) => self.clock = v,
             SnapshotRecord::EventClock(v) => self.event_clock = v,
             SnapshotRecord::QueryClock(v) => self.query_clock = v,
-            // gossip.md §14, ruling M4b-Q79: no rejoin after leave.
-            SnapshotRecord::Leave => *self = Self::default(),
+            // gossip.md §14, rulings M4b-Q79, M4b-Q117: no rejoin after leave; the clocks stay.
+            SnapshotRecord::Leave => self.alive.clear(),
         }
     }
 }
@@ -137,8 +137,11 @@ pub struct Snapshot {
     state: Replay,
     line_max: usize,
     min_compact: u64,
+    /// The file size after the last compaction (ruling M4b-Q116).
+    compacted: u64,
     next_flush: Duration,
-    /// An append failed, so the file may end in a partial line until a compaction.
+    /// An append failed or the replayed file ended in a torn line, so the file may end in a
+    /// partial line until a compaction (ruling M4b-Q117).
     broken: bool,
     /// After a failed append or compaction, no compaction before this time.
     retry_at: Option<Duration>,
@@ -148,20 +151,31 @@ pub struct Snapshot {
 impl Snapshot {
     /// Opens or creates (mode 0600) the snapshot at `path` and replays it. A missing file is
     /// empty; lines over `snapshot_line` bytes, malformed lines and a last line without its
-    /// newline (a write cut short) are skipped; the alive set holds at most
-    /// `max_state_entries` names; `leave` clears the alive set and the clocks (ruling
-    /// M4b-Q79: no rejoin after leave).
+    /// newline (a write cut short, which forces a compaction before the next append) are
+    /// skipped; the alive set holds at most `max_state_entries` names; `leave` clears the
+    /// alive set but not the clocks (rulings M4b-Q79, M4b-Q117: no rejoin after leave).
     ///
     /// # Errors
-    /// Any I/O error, and [`io::ErrorKind::InvalidData`] for a file over `snapshot_size`.
+    /// Any I/O error, [`io::ErrorKind::InvalidInput`] when `path` is not a regular file and
+    /// [`io::ErrorKind::InvalidData`] for a file over `snapshot_size` (ruling M4b-Q114).
     pub fn open(path: &Path, limits: &SerfLimits) -> io::Result<(Self, Replay)> {
+        let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "snapshot is not a file");
+        // ruling: M4b-Q114 — checked before the open too, which could block on a FIFO.
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            return Err(not_regular());
+        }
         let file = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .open(path)?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(not_regular());
+        }
+        let size = meta.len();
+        // ruling: M4b-Q114 — a file over `snapshot_size` is refused whole.
         let max = u64::try_from(limits.snapshot_size).unwrap_or(u64::MAX);
         if size > max {
             return Err(io::Error::new(
@@ -169,7 +183,7 @@ impl Snapshot {
                 format!("snapshot is {size} bytes, over {max}"),
             ));
         }
-        let replay = replay(BufReader::new((&file).take(max)), limits)?;
+        let (replay, torn) = replay(BufReader::new((&file).take(max)), limits)?;
         let snap = Self {
             path: path.to_owned(),
             file,
@@ -178,8 +192,10 @@ impl Snapshot {
             state: replay.clone(),
             line_max: limits.snapshot_line,
             min_compact: u64::try_from(limits.snapshot_min_compact).unwrap_or(u64::MAX),
+            compacted: 0,
             next_flush: FLUSH,
-            broken: false,
+            // ruling: M4b-Q117 — a torn last line is compacted away before any append.
+            broken: torn,
             retry_at: None,
             left: false,
         };
@@ -187,8 +203,8 @@ impl Snapshot {
     }
 
     /// Buffers `r` for the next flush. Nothing is recorded after [`Snapshot::leave`], nor a
-    /// name with CR or LF or a line over `snapshot_line` (ruling M4b-Q79), nor `Leave`, which
-    /// only [`Snapshot::leave`] writes.
+    /// name that is empty or holds CR or LF, nor a line over `snapshot_line` (ruling M4b-Q79),
+    /// nor `Leave`, which only [`Snapshot::leave`] writes.
     pub fn record(&mut self, r: SnapshotRecord) {
         if self.left || r == SnapshotRecord::Leave {
             return;
@@ -202,7 +218,8 @@ impl Snapshot {
     }
 
     /// Writes the buffer once 500 ms have passed since the last flush, then compacts above
-    /// `max(2 x 128 x alive, snapshot_min_compact)` bytes (gossip.md §14). After a failed
+    /// `max(2 x 128 x alive, snapshot_min_compact, 2 x the size after the last compaction)`
+    /// bytes (gossip.md §14, ruling M4b-Q116). After a failed
     /// append the file is only compacted, at most every 30 s, until a compaction succeeds.
     ///
     /// # Errors
@@ -222,7 +239,8 @@ impl Snapshot {
         let over = self.size
             > BYTES_PER_MEMBER
                 .saturating_mul(members)
-                .max(self.min_compact);
+                .max(self.min_compact)
+                .max(self.compacted.saturating_mul(2));
         if !(self.broken || over) || self.retry_at.is_some_and(|t| now < t) {
             return Ok(());
         }
@@ -240,7 +258,6 @@ impl Snapshot {
         if self.left {
             return Ok(());
         }
-        self.left = true;
         self.state.alive.clear();
         // A partial last line would swallow the `leave`.
         if self.broken {
@@ -248,7 +265,10 @@ impl Snapshot {
         }
         self.buf.extend_from_slice(b"leave\n");
         self.append()?;
-        self.file.sync_all()
+        self.file.sync_all()?;
+        // Only now: until the line is durable, a tick may still compact or append.
+        self.left = true;
+        Ok(())
     }
 
     /// Writes what is buffered, or compacts after a failed append, and syncs the file
@@ -326,6 +346,7 @@ impl Snapshot {
         }
         self.file = file;
         self.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        self.compacted = self.size;
         self.buf.clear();
         self.broken = false;
         self.retry_at = None;
@@ -338,25 +359,26 @@ impl Snapshot {
     }
 }
 
-/// Replays snapshot lines, each read up to `snapshot_line` bytes plus its newline.
-fn replay(mut r: impl BufRead, limits: &SerfLimits) -> io::Result<Replay> {
+/// Replays snapshot lines, each read up to `snapshot_line` bytes plus its newline; true when
+/// the last line has no newline (ruling M4b-Q117).
+fn replay(mut r: impl BufRead, limits: &SerfLimits) -> io::Result<(Replay, bool)> {
     let limit = u64::try_from(limits.snapshot_line)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut out = Replay::default();
     let mut line = Vec::new();
+    let mut torn = false;
     loop {
         line.clear();
         let n = (&mut r).take(limit).read_until(b'\n', &mut line)?;
         if n == 0 {
-            return Ok(out);
+            return Ok((out, torn));
         }
         if line.pop() != Some(b'\n') {
             // Over the limit: the rest of the line is skipped. Otherwise the last line lacks
             // its newline, so a write was cut short.
-            if u64::try_from(n).unwrap_or(u64::MAX) == limit {
-                skip_line(&mut r)?;
-            }
+            let over = u64::try_from(n).unwrap_or(u64::MAX) == limit;
+            torn = !(over && skip_line(&mut r)?);
             continue;
         }
         if let Some(rec) = std::str::from_utf8(&line).ok().and_then(parse_line) {
@@ -365,16 +387,16 @@ fn replay(mut r: impl BufRead, limits: &SerfLimits) -> io::Result<Replay> {
     }
 }
 
-/// Consumes up to and including the next newline.
-fn skip_line(r: &mut impl BufRead) -> io::Result<()> {
+/// Consumes up to and including the next newline; false when the input ends first.
+fn skip_line(r: &mut impl BufRead) -> io::Result<bool> {
     loop {
         let buf = r.fill_buf()?;
         if buf.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(i) = buf.iter().position(|b| *b == b'\n') {
             r.consume(i.saturating_add(1));
-            return Ok(());
+            return Ok(true);
         }
         let n = buf.len();
         r.consume(n);

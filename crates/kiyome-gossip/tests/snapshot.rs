@@ -1,5 +1,5 @@
 //! The Serf snapshot file (unsu `docs/protocol/gossip.md` §12.3, §13.6, §14; rulings M4b-Q79,
-//! M4b-Q102).
+//! M4b-Q102, M4b-Q114 to M4b-Q117).
 
 #![allow(
     clippy::unwrap_used,
@@ -28,10 +28,11 @@ use proptest::prelude::*;
 use support::{MS, PORT, S, VSN, addr, ip_bytes, test_lan, test_serf};
 
 const LOCAL: &str = "n0";
-/// The highest restorable clock value (ruling M4b-Q102).
+/// The highest clock time accepted (ruling M4b-Q102).
 const TOP: u64 = u64::MAX - (1 << 32);
 
-fn serf() -> Serf {
+/// A Serf for `n0` that has seen its own join, without a snapshot.
+fn bare() -> Serf {
     let cfg = SerfConfig::new(BTreeMap::new(), test_serf()).unwrap();
     let mut s = Serf::new(
         LOCAL.into(),
@@ -41,6 +42,14 @@ fn serf() -> Serf {
         Duration::ZERO,
     );
     ml(&mut s, MemberEvent::Join, LOCAL, 1);
+    while s.poll_event().is_some() {}
+    s
+}
+
+/// As [`bare`], with an empty snapshot restored, so snapshotting is on.
+fn serf() -> Serf {
+    let mut s = bare();
+    s.restore(&Replay::default());
     while s.poll_event().is_some() {}
     while s.poll_snapshot().is_some() {}
     s
@@ -199,12 +208,14 @@ fn snapshot_replay_restores_clocks_and_rejoin_list() {
 
 // req: WIRE-002
 #[test]
-fn leave_line_clears_the_rejoin_list_and_clocks() {
+fn leave_line_clears_the_rejoin_list_but_keeps_the_clocks() {
+    // ruling: M4b-Q117 — the minimum accepted times survive a leave and restart.
     let r = replay(
         b"alive: n1 10.0.0.2:7000\nclock: 7\nevent-clock: 3\nquery-clock: 2\nleave\n",
         &SerfLimits::default(),
     );
-    assert_eq!(r, Replay::default());
+    assert!(r.alive.is_empty());
+    assert_eq!((r.clock, r.event_clock, r.query_clock), (7, 3, 2));
     // Records after the leave count again.
     let r = replay(
         b"alive: n1 10.0.0.2:7000\nclock: 7\nleave\nalive: n2 10.0.0.3:7000\nclock: 9\n",
@@ -212,6 +223,65 @@ fn leave_line_clears_the_rejoin_list_and_clocks() {
     );
     assert_eq!(r.alive.keys().collect::<Vec<_>>(), ["n2"]);
     assert_eq!((r.clock, r.event_clock, r.query_clock), (9, 0, 0));
+}
+
+// req: WIRE-002
+#[test]
+fn torn_last_line_is_compacted_before_the_next_append() {
+    // ruling: M4b-Q117 — `leave` appended to `clock: 12` would read `clock: 12leave`.
+    let (_dir, path) = file_with(b"alive: n1 10.0.0.2:7000\nclock: 3\nclock: 12");
+    let (mut snap, r) = Snapshot::open(&path, &SerfLimits::default()).unwrap();
+    assert_eq!(r.clock, 3);
+    snap.leave().unwrap();
+    let text = read(&path);
+    assert!(text.ends_with("\nleave\n"), "{text}");
+    let r = replay(text.as_bytes(), &SerfLimits::default());
+    assert!(r.alive.is_empty());
+    assert_eq!(r.clock, 3);
+    // So does an overlong last line, and the next tick compacts first.
+    let mut limits = SerfLimits::default();
+    limits.snapshot_line = 16;
+    let (_dir, path) = file_with(b"clock: 3\nalive: n1-very-long 10.0.0.2:7000");
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    snap.record(SnapshotRecord::Clock(4));
+    snap.tick(S, 0).unwrap();
+    assert_eq!(read(&path), "clock: 4\nevent-clock: 0\nquery-clock: 0\n");
+}
+
+// req: WIRE-002
+#[test]
+fn compaction_grows_with_the_last_compacted_size() {
+    // ruling: M4b-Q116 — alive lines over 256 bytes do not force a rewrite every flush.
+    let (_dir, path) = file_with(b"");
+    let mut limits = SerfLimits::default();
+    limits.snapshot_min_compact = 1;
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    for i in 1..=2_u8 {
+        snap.record(alive(&format!("{i}{}", "x".repeat(300)), "10.0.0.1:7000"));
+    }
+    snap.tick(S, 2).unwrap();
+    let compacted = read(&path);
+    assert!(compacted.ends_with("query-clock: 0\n") && compacted.len() > 2 * 256);
+    snap.record(SnapshotRecord::Clock(5));
+    snap.tick(2 * S, 2).unwrap();
+    assert_eq!(read(&path), format!("{compacted}clock: 5\n"));
+}
+
+// req: WIRE-002
+#[test]
+fn snapshot_path_must_be_a_regular_file() {
+    // ruling: M4b-Q114
+    let dir = tempfile::tempdir().unwrap();
+    let err = Snapshot::open(dir.path(), &SerfLimits::default())
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let fifo = dir.path().join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if made.is_ok_and(|s| s.success()) {
+        let err = Snapshot::open(&fifo, &SerfLimits::default()).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }
 
 // req: WIRE-002
@@ -296,7 +366,7 @@ fn leave_is_synced_and_ends_recording() {
 // req: WIRE-002
 #[test]
 fn name_with_a_newline_is_never_written() {
-    for name in ["a\nb", "a\rb", "a\r\nalive: x 10.0.0.1:1"] {
+    for name in ["", "a\nb", "a\rb", "a\r\nalive: x 10.0.0.1:1"] {
         assert_eq!(format_record(&alive(name, "10.0.0.1:7000")), None);
         assert_eq!(
             format_record(&SnapshotRecord::NotAlive { name: name.into() }),
@@ -400,23 +470,32 @@ fn replay_bounds_the_alive_set_and_the_file() {
 #[test]
 fn restore_refuses_clocks_in_the_top_range_and_bounds_the_rejoin_list() {
     let mut s = serf();
+    // ruling: M4b-Q115 — `v` is applied as a state clock `v + 1`: nothing above the top.
     let mut r = Replay {
-        clock: TOP + 1,
+        clock: TOP,
         event_clock: TOP + 1,
         query_clock: u64::MAX,
         ..Replay::default()
     };
     s.restore(&r);
     assert_eq!(clocks(&s), (1, 1, 1));
-    // The top-range value itself is restored: the file is the node's own, so no jump bound.
+    // Below it, at most 2^32 ahead: witnessed as 1 + 2^32.
     r = Replay {
-        clock: TOP,
+        clock: TOP - 1,
         event_clock: 1 << 40,
         query_clock: 5,
         ..Replay::default()
     };
     s.restore(&r);
-    assert_eq!(clocks(&s), (TOP + 1, (1 << 40) + 1, 6));
+    let jump = (1 << 32) + 2;
+    assert_eq!(clocks(&s), (jump, jump, 6));
+    // The restored values count as written.
+    assert_eq!(s.poll_snapshot(), None);
+    // The minimum event time is the clock, never above it.
+    s.on_message(&user_event(jump - 1), S);
+    assert_eq!(delivered(&mut s), 0);
+    s.on_message(&user_event(jump), S);
+    assert_eq!(delivered(&mut s), 1);
 
     let mut cfg = SerfConfig::new(BTreeMap::new(), test_serf()).unwrap();
     cfg.limits.max_state_entries = 2;
@@ -458,6 +537,16 @@ fn query_below_the_minimum_time_is_dropped() {
     s.on_message(&query(5), S);
     assert_eq!(delivered(&mut s), 1);
     assert_eq!(s.take_sends().len(), 1);
+}
+
+// req: WIRE-002
+#[test]
+fn serf_without_a_snapshot_records_nothing() {
+    let mut s = bare();
+    ml(&mut s, MemberEvent::Join, "n1", 2);
+    s.join_intent(S);
+    s.on_message(&user_event(5), S);
+    assert_eq!(s.poll_snapshot(), None);
 }
 
 // req: WIRE-002

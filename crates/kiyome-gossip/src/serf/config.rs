@@ -104,7 +104,7 @@ impl Default for SerfLimits {
             query_rate: 64,                // ruling: M4b-Q77
             relay_rate: 256,               // ruling: M4b-Q77
             snapshot_line: 4096,           // ruling: M4b-Q79
-            snapshot_size: 1 << 30,        // ruling: proposed in M4b Task 23 (file bound)
+            snapshot_size: 1 << 30,        // ruling: M4b-Q114
             event_stream: 4096,            // ruling: M4b-Q80
             regex_size: 1 << 20,           // ruling: M4b-Q86
             query_filters: 16,             // ruling: M4b-Q110
