@@ -1,5 +1,6 @@
 //! The memberlist [`Delegate`] that runs [`Serf`] (gossip.md §11.2, §12.1, §13.2, §13.7).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -25,7 +26,7 @@ pub struct SerfDelegate {
     clock: Arc<dyn Clock>,
     /// `(state, join, ignore_old)` for the pool loop (ruling M4b-Q84). Never held with the
     /// Serf lock.
-    stash: Mutex<Vec<(Vec<u8>, bool, bool)>>,
+    stash: Mutex<VecDeque<(Vec<u8>, bool, bool)>>,
     max_stashed: usize,
     merge_check: Option<MergeCheck>,
 }
@@ -47,7 +48,7 @@ impl SerfDelegate {
         Self {
             serf: Mutex::new(serf),
             clock,
-            stash: Mutex::new(Vec::new()),
+            stash: Mutex::new(VecDeque::new()),
             max_stashed,
             merge_check: None,
         }
@@ -71,7 +72,16 @@ impl SerfDelegate {
     /// drained. The pool loop merges each with [`begin_state_merge`](super::begin_state_merge)
     /// and [`Serf::state_merge_step`] under the Serf lock only (ruling M4b-Q84).
     pub fn take_state_merges(&self) -> Vec<(Vec<u8>, bool, bool)> {
-        std::mem::take(&mut *self.stash.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.stash.lock().unwrap_or_else(PoisonError::into_inner)).into()
+    }
+
+    /// The oldest stashed push/pull state, as [`SerfDelegate::take_state_merges`] gives them;
+    /// taking one at a time keeps the stash at `max_stashed` while it is merged.
+    pub fn pop_state_merge(&self) -> Option<(Vec<u8>, bool, bool)> {
+        self.stash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
     }
 }
 
@@ -95,7 +105,7 @@ impl Delegate for SerfDelegate {
         let ignore_old = self.with(|s| s.join_ignore_old());
         let mut stash = self.stash.lock().unwrap_or_else(PoisonError::into_inner);
         if stash.len() < self.max_stashed {
-            stash.push((state.to_vec(), join, ignore_old));
+            stash.push_back((state.to_vec(), join, ignore_old));
         }
     }
 

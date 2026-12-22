@@ -18,7 +18,7 @@ use kiyome_gossip::internals::members::{Member, MemberState};
 use kiyome_gossip::internals::serf::{
     EventEntry, EventSlot, JoinIntent, LeaveIntent, MemberStatus, Serf, SerfConfig, SerfDelegate,
     SerfError, SerfEvent, SerfLimits, SerfMsg, SerfPushPull, SerfWireError, UserEvent,
-    UserEventInfo, begin_state_merge, decode_serf, decode_state, encode_serf,
+    begin_state_merge, decode_serf, decode_state, encode_serf,
 };
 use kiyome_gossip::{Delegate, MemberEvent};
 use kiyome_testkit::{FakeClock, SeededRng};
@@ -74,17 +74,25 @@ fn ev(ltime: u64, name: &str, payload: &[u8]) -> Vec<u8> {
     }))
 }
 
-fn info(ltime: u64, name: &str, payload: &[u8]) -> SerfEvent {
-    SerfEvent::User(UserEventInfo {
-        ltime,
-        name: name.into(),
-        payload: payload.to_vec(),
-        coalesce: false,
-    })
+/// A delivered event, with a user event as its fields: `UserEventInfo` is
+/// `#[non_exhaustive]` (ruling M4b-Q127).
+#[derive(Debug, PartialEq)]
+enum Got {
+    User(u64, String, Vec<u8>, bool),
+    Other(SerfEvent),
 }
 
-fn events(s: &mut Serf) -> Vec<SerfEvent> {
-    std::iter::from_fn(|| s.poll_event()).collect()
+fn info(ltime: u64, name: &str, payload: &[u8]) -> Got {
+    Got::User(ltime, name.into(), payload.to_vec(), false)
+}
+
+fn events(s: &mut Serf) -> Vec<Got> {
+    std::iter::from_fn(|| s.poll_event())
+        .map(|e| match e {
+            SerfEvent::User(u) => Got::User(u.ltime, u.name, u.payload, u.coalesce),
+            e => Got::Other(e),
+        })
+        .collect()
 }
 
 /// Everything queued, then the queues drained (each message is retransmitted, §11.1).
@@ -137,13 +145,8 @@ fn user_event_is_delivered_locally_and_queued_once() {
     let mut s = serf();
     // gossip.md §12.3, §13.4: the event clock starts at 1; LTime is the clock, then +1.
     s.user_event("deploy", b"v1", true, S).unwrap();
-    let want = UserEventInfo {
-        ltime: 1,
-        name: "deploy".into(),
-        payload: b"v1".to_vec(),
-        coalesce: true,
-    };
-    assert_eq!(events(&mut s), vec![SerfEvent::User(want)]);
+    let want = Got::User(1, "deploy".into(), b"v1".to_vec(), true);
+    assert_eq!(events(&mut s), vec![want]);
     let sent = encode_serf(&SerfMsg::UserEvent(UserEvent {
         ltime: 1,
         name: "deploy".into(),

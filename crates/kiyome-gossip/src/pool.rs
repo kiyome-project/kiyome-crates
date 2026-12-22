@@ -145,42 +145,52 @@ impl QueryHandle {
     }
 }
 
-/// The pool's keyring (gossip.md §8.5); each change rewrites the keyring file, when one is
-/// configured, with blocking file I/O.
+/// The pool's keyring (gossip.md §8.5). Each change applies to the ring at once and then
+/// rewrites the keyring file, when one is configured, in `spawn_blocking`; changes run one at a
+/// time, so the file follows the ring's order (ruling M4b-Q127).
+///
+/// At start, a missing keyring file loads nothing and nothing is written: the product writes
+/// the first file. Keys in `MemberlistConfig::framing` stay ahead of the file's keys, so a
+/// product that wants the file's primary to survive a rotation passes no framing key when the
+/// file exists (ruling M4b-Q127).
+///
+/// Installing a key on a pool that had none turns encryption on for this node only; peers
+/// without the key then drop its datagrams.
 #[derive(Debug, Clone)]
 pub struct PoolKeyring {
     ring: KeyringHandle,
     path: Option<PathBuf>,
-    /// Keeps the file in the ring's order when changes race.
-    write: Arc<Mutex<()>>,
+    /// Held across a change and its file write, so the file follows the ring's order.
+    write: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PoolKeyring {
     /// Adds `key`; it becomes primary only when the keyring was empty.
     ///
     /// # Errors
-    /// [`PoolError::Io`] when the file cannot be written; the key is installed.
-    pub fn install(&self, key: SecretKey) -> Result<(), PoolError> {
+    /// [`PoolError::Io`] when the file cannot be written; the key stays installed.
+    pub async fn install(&self, key: SecretKey) -> Result<(), PoolError> {
         self.change(|r| {
             r.install(key);
             Ok(())
         })
+        .await
     }
 
     /// Makes a present key primary.
     ///
     /// # Errors
     /// [`PoolError::Keyring`] for an absent key; [`PoolError::Io`] as for install.
-    pub fn use_key(&self, key: &SecretKey) -> Result<(), PoolError> {
-        self.change(|r| r.use_key(key))
+    pub async fn use_key(&self, key: &SecretKey) -> Result<(), PoolError> {
+        self.change(|r| r.use_key(key)).await
     }
 
     /// Removes a key that is not primary; an unknown key is ignored.
     ///
     /// # Errors
     /// [`PoolError::Keyring`] for the primary key; [`PoolError::Io`] as for install.
-    pub fn remove(&self, key: &SecretKey) -> Result<(), PoolError> {
-        self.change(|r| r.remove(key))
+    pub async fn remove(&self, key: &SecretKey) -> Result<(), PoolError> {
+        self.change(|r| r.remove(key)).await
     }
 
     /// The keys, primary first.
@@ -189,15 +199,15 @@ impl PoolKeyring {
         self.ring.list()
     }
 
-    fn change(
+    async fn change(
         &self,
         f: impl FnOnce(&KeyringHandle) -> Result<(), KeyringError>,
     ) -> Result<(), PoolError> {
-        let _write = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        let _write = self.write.lock().await;
         f(&self.ring)?;
-        if let Some(path) = &self.path {
+        if let Some(path) = self.path.clone() {
             let ring = self.ring.read().clone();
-            write_keyring_file(path, &ring)?;
+            blocking(move || write_keyring_file(&path, &ring)).await?;
         }
         Ok(())
     }
@@ -228,12 +238,14 @@ struct Shared<T: Transport> {
     snapshotting: bool,
     /// Joins run one at a time, so the ignore-old mark belongs to one join (ruling M4b-Q81).
     joins: tokio::sync::Mutex<()>,
+    /// `set_tags` calls run one at a time (ruling M4b-Q126).
+    tags: tokio::sync::Mutex<()>,
     /// A reconnect join is running; at most one at a time.
     reconnecting: AtomicBool,
     stopped: AtomicBool,
     dropped: AtomicU64,
     /// The running local queries.
-    routes: Mutex<BTreeMap<QueryId, mpsc::Sender<QueryReply>>>,
+    routes: Mutex<Routes>,
     tasks: TaskTracker,
     stop: CancellationToken,
 }
@@ -243,6 +255,24 @@ impl<T: Transport> std::fmt::Debug for Shared<T> {
         f.debug_struct("Shared")
             .field("name", &self.name)
             .finish_non_exhaustive()
+    }
+}
+
+/// The running local queries' reply channels.
+#[derive(Default)]
+struct Routes {
+    map: BTreeMap<QueryId, mpsc::Sender<QueryReply>>,
+    /// Set when the Serf loop ended; no new route is added.
+    closed: bool,
+}
+
+/// Clears the join ignore-old mark when dropped, so a join whose future is dropped does not
+/// leave it set (ruling M4b-Q128).
+struct IgnoreOld<'a>(&'a SerfDelegate);
+
+impl Drop for IgnoreOld<'_> {
+    fn drop(&mut self) {
+        self.0.with(|s| s.set_join_ignore_old(false));
     }
 }
 
@@ -404,10 +434,11 @@ impl<T: Transport> Pool<T> {
             snapshot: Arc::new(Mutex::new(snapshot)),
             snapshotting,
             joins: tokio::sync::Mutex::new(()),
+            tags: tokio::sync::Mutex::new(()),
             reconnecting: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
-            routes: Mutex::new(BTreeMap::new()),
+            routes: Mutex::default(),
             tasks: TaskTracker::new(),
             stop: stop.clone(),
         });
@@ -431,19 +462,20 @@ impl<T: Transport> Pool<T> {
     /// Joins through each address `[name/]host[:port]`, as [`Memberlist::join`], one join at a
     /// time; the push/pull states it merges ignore old events when
     /// `SerfConfig::ignore_old_events_on_join` is set (gossip.md §12.4 step 4, ruling M4b-Q81).
-    /// After a success the join intent is sent (§13.3).
+    /// After a success the join intent is sent (§13.3). The mark is cleared when the join
+    /// ends, also when this future is dropped (ruling M4b-Q128).
     ///
     /// # Errors
-    /// As [`Memberlist::join`]; [`JoinError::Stopped`] once the pool stopped.
+    /// As [`Memberlist::join`]; [`JoinError::Stopped`] once the pool stopped (ruling M4b-Q123).
     pub async fn join(&self, addrs: &[String]) -> Result<usize, JoinError> {
         if self.s.is_stopped() {
             return Err(JoinError::Stopped);
         }
         let _one = self.s.joins.lock().await;
-        self.s
-            .with_serf(|s, _| s.set_join_ignore_old(self.s.ignore_old_on_join));
+        let _mark = self.s.mark_ignore_old(self.s.ignore_old_on_join);
         let r = self.s.ml.join(addrs).await;
-        self.s.joined(r.is_ok());
+        // ruling: M4b-Q129 — only a product join sends the join intent.
+        self.s.joined(r.is_ok(), true);
         r
     }
 
@@ -453,6 +485,9 @@ impl<T: Transport> Pool<T> {
     /// delay the node is left. A wait that times out is not an error. The pool keeps running
     /// until [`Pool::shutdown`].
     ///
+    /// Not cancel-safe: a dropped future leaves the node leaving (or memberlist left) without
+    /// the rest of the steps; call it again to finish.
+    ///
     /// # Errors
     /// [`PoolError::Stopped`] when the pool stopped before, [`PoolError::Leave`] when it stops
     /// during memberlist's leave, and [`PoolError::Io`] when the snapshot `leave` failed (the
@@ -460,12 +495,16 @@ impl<T: Transport> Pool<T> {
     pub async fn leave(&self) -> Result<(), PoolError> {
         self.s.live()?;
         let id = self.s.with_serf(Serf::begin_leave);
-        let snap = Arc::clone(&self.s.snapshot);
-        let written = blocking(move || {
-            let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
-            snap.as_mut().map_or(Ok(()), Snapshot::leave)
-        })
-        .await;
+        let written = if self.s.snapshotting {
+            let snap = Arc::clone(&self.s.snapshot);
+            blocking(move || {
+                let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
+                snap.as_mut().map_or(Ok(()), Snapshot::leave)
+            })
+            .await
+        } else {
+            Ok(())
+        };
         let timeout = self.s.timings.broadcast_timeout;
         self.s.wait_intent(id).await;
         match self.s.ml.leave(timeout).await {
@@ -508,16 +547,23 @@ impl<T: Transport> Pool<T> {
     }
 
     /// Sets the local tags and announces them as memberlist meta, waiting up to the broadcast
-    /// timeout (gossip.md §4, §10.8).
+    /// timeout (gossip.md §4, §10.8). A broadcast still queued at the timeout is not an error:
+    /// gossip keeps retransmitting it. Concurrent calls apply one at a time (ruling M4b-Q126).
     ///
     /// # Errors
-    /// [`PoolError::Tags`] over 512 bytes (nothing changes), [`PoolError::Meta`] as
-    /// [`Memberlist::update_meta`] (the tags are set), [`PoolError::Stopped`].
+    /// [`PoolError::Tags`] over 512 bytes (nothing changes), [`PoolError::Meta`] for a meta
+    /// over memberlist's limit (the Serf tags are set), [`PoolError::Stopped`].
     pub async fn set_tags(&self, tags: BTreeMap<String, String>) -> Result<(), PoolError> {
         self.s.live()?;
+        let _one = self.s.tags.lock().await;
         let meta = self.s.with_serf(|s, _| s.set_tags(tags))?;
         let timeout = self.s.timings.broadcast_timeout;
-        Ok(self.s.ml.update_meta(meta, timeout).await?)
+        match self.s.ml.update_meta(meta, timeout).await {
+            // ruling: M4b-Q126 — as the leave waits (§13.3).
+            Ok(()) | Err(MetaError::Timeout) => Ok(()),
+            Err(MetaError::Stopped) => Err(PoolError::Stopped),
+            Err(e) => Err(PoolError::Meta(e)),
+        }
     }
 
     /// Sends a user event (gossip.md §13.4); it is also delivered here.
@@ -536,7 +582,8 @@ impl<T: Transport> Pool<T> {
     /// then, so the caller bounds how many run at once.
     ///
     /// # Errors
-    /// [`PoolError::Serf`] as [`Serf::query`], [`PoolError::Stopped`].
+    /// [`PoolError::Serf`] as [`Serf::query`], [`PoolError::Stopped`] once the pool stopped
+    /// (nothing is sent then).
     pub fn query(
         &self,
         name: &str,
@@ -551,10 +598,14 @@ impl<T: Transport> Pool<T> {
             .clamp(1, Semaphore::MAX_PERMITS);
         let (tx, rx) = mpsc::channel(cap);
         self.s.with_serf(|s, now| {
-            let id = s.query(name, payload, params, now)?;
             // Under the Serf lock, so no reply to `id` is drained before the route exists.
-            self.s.routes().insert(id, tx);
-            Ok::<_, SerfError>(())
+            let mut routes = self.s.routes();
+            if routes.closed {
+                return Err(PoolError::Stopped);
+            }
+            let id = s.query(name, payload, params, now)?;
+            routes.map.insert(id, tx);
+            Ok(())
         })?;
         Ok(QueryHandle { rx })
     }
@@ -624,7 +675,7 @@ impl<T: Transport> Shared<T> {
         r
     }
 
-    fn routes(&self) -> std::sync::MutexGuard<'_, BTreeMap<QueryId, mpsc::Sender<QueryReply>>> {
+    fn routes(&self) -> std::sync::MutexGuard<'_, Routes> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -659,23 +710,31 @@ impl<T: Transport> Shared<T> {
         }
     }
 
-    /// Clears the ignore-old mark after a join, and sends the join intent after a success
-    /// (gossip.md §13.3, ruling M4b-Q81).
-    fn joined(&self, ok: bool) {
+    /// Sets the join ignore-old mark until the returned guard is dropped (rulings M4b-Q81,
+    /// M4b-Q128).
+    fn mark_ignore_old(&self, on: bool) -> IgnoreOld<'_> {
+        self.serf.with(|s| s.set_join_ignore_old(on));
+        IgnoreOld(&self.serf)
+    }
+
+    /// Clears the ignore-old mark after a join, and with `intent` sends the join intent after
+    /// a success (gossip.md §13.3; rulings M4b-Q81, M4b-Q129).
+    fn joined(&self, ok: bool, intent: bool) {
         self.with_serf(|s, now| {
             s.set_join_ignore_old(false);
-            if ok {
+            if ok && intent {
                 s.join_intent(now);
             }
         });
     }
 
-    /// One serialized join exchange with `to`, named `name` (reconnect and rejoin).
+    /// One serialized join exchange with `to`, named `name` (reconnect and rejoin; rulings
+    /// M4b-Q125, M4b-Q129: no join intent).
     async fn join_to(&self, name: &str, to: SocketAddr, ignore_old: bool) -> bool {
         let _one = self.joins.lock().await;
-        self.with_serf(|s, _| s.set_join_ignore_old(ignore_old));
+        let _mark = self.mark_ignore_old(ignore_old);
         let ok = self.ml.join_addr(Some(name), to).await.is_ok();
-        self.joined(ok);
+        self.joined(ok, false);
         ok
     }
 
@@ -730,6 +789,7 @@ impl<T: Transport> Shared<T> {
     /// snapshot, ends the event stream and every query handle.
     async fn run(self: Arc<Self>, tx: mpsc::Sender<SerfEvent>) {
         let mut records = Vec::new();
+        let mut ticked = None;
         loop {
             self.step(|s, now| {
                 if s.poll_deadline().is_some_and(|t| t <= now) {
@@ -739,7 +799,8 @@ impl<T: Transport> Shared<T> {
             if !self.drain(&tx, &mut records) || !self.merge_stashed(&tx, &mut records).await {
                 break;
             }
-            self.write_snapshot(std::mem::take(&mut records)).await;
+            self.write_snapshot(std::mem::take(&mut records), &mut ticked)
+                .await;
             let now = self.clock.monotonic();
             let mut wait = self
                 .serf
@@ -755,15 +816,23 @@ impl<T: Transport> Shared<T> {
                 () = self.clock.sleep(wait) => {}
             }
         }
-        self.write_snapshot(records).await;
-        let snap = Arc::clone(&self.snapshot);
-        // A failed close loses at most the last 500 ms of records.
-        let _ = blocking(move || {
-            let snap = snap.lock().unwrap_or_else(PoisonError::into_inner).take();
-            snap.map_or(Ok(()), Snapshot::close)
-        })
-        .await;
-        self.routes().clear();
+        if self.snapshotting {
+            let snap = Arc::clone(&self.snapshot);
+            // A failed close loses at most the last 500 ms of records.
+            let _ = blocking(move || {
+                let snap = snap.lock().unwrap_or_else(PoisonError::into_inner).take();
+                snap.map_or(Ok(()), |mut snap| {
+                    for r in records {
+                        snap.record(r);
+                    }
+                    snap.close()
+                })
+            })
+            .await;
+        }
+        let mut routes = self.routes();
+        routes.closed = true;
+        routes.map.clear();
     }
 
     /// Drains what Serf produced: events into the stream (dropped and counted when it is full,
@@ -775,7 +844,7 @@ impl<T: Transport> Shared<T> {
         tx: &mpsc::Sender<SerfEvent>,
         records: &mut Vec<SnapshotRecord>,
     ) -> bool {
-        let routes: Vec<QueryId> = self.routes().keys().copied().collect();
+        let routes: Vec<QueryId> = self.routes().map.keys().copied().collect();
         let (events, actions, replies, done) = self.serf.with(|s| {
             records.extend(std::iter::from_fn(|| s.poll_snapshot()));
             let events: Vec<SerfEvent> = std::iter::from_fn(|| s.poll_event()).collect();
@@ -794,13 +863,13 @@ impl<T: Transport> Shared<T> {
         {
             let mut routes = self.routes();
             for (id, reply) in replies {
-                if let Some(r) = routes.get(&id) {
+                if let Some(r) = routes.map.get(&id) {
                     // At most `query_responses` per query fit; a closed handle drops them.
                     let _ = r.try_send(reply);
                 }
             }
             for id in done {
-                routes.remove(&id);
+                routes.map.remove(&id);
             }
         }
         for a in actions {
@@ -817,7 +886,8 @@ impl<T: Transport> Shared<T> {
         true
     }
 
-    /// Merges the stashed push/pull states one at a time: each is decoded without a lock,
+    /// Merges the stashed push/pull states one at a time, oldest first, each taken from the
+    /// stash only when its turn comes: each is decoded without a lock,
     /// then applied in steps of 4096 entries under the Serf lock only, draining after each
     /// step (ruling M4b-Q84). False as [`Shared::drain`].
     async fn merge_stashed(
@@ -825,7 +895,7 @@ impl<T: Transport> Shared<T> {
         tx: &mpsc::Sender<SerfEvent>,
         records: &mut Vec<SnapshotRecord>,
     ) -> bool {
-        for (state, join, ignore_old) in self.serf.take_state_merges() {
+        while let Some((state, join, ignore_old)) = self.serf.pop_state_merge() {
             // gossip.md §12.4: a state that does not decode is ignored.
             let Ok(mut m) = begin_state_merge(&state, join, ignore_old, &self.limits) else {
                 continue;
@@ -846,16 +916,20 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Records and ticks the snapshot in `spawn_blocking`, outside every lock (gossip.md §14).
-    async fn write_snapshot(&self, records: Vec<SnapshotRecord>) {
-        if !self.snapshotting {
+    /// Without records it runs only once [`FLUSH`] passed since the last tick, `ticked`.
+    async fn write_snapshot(&self, records: Vec<SnapshotRecord>, ticked: &mut Option<Duration>) {
+        let now = self.clock.monotonic();
+        let due = ticked.is_none_or(|t| now >= t.saturating_add(FLUSH));
+        if !self.snapshotting || (records.is_empty() && !due) {
             return;
         }
+        *ticked = Some(now);
         let alive = self.serf.with(|s| {
             s.members()
                 .filter(|m| m.status == MemberStatus::Alive)
                 .count()
         });
-        let (snap, now) = (Arc::clone(&self.snapshot), self.clock.monotonic());
+        let snap = Arc::clone(&self.snapshot);
         // Snapshot I/O errors are retried by the next tick's compaction (gossip.md §14).
         let _ = blocking(move || {
             let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
@@ -868,5 +942,105 @@ impl<T: Transport> Shared<T> {
             snap.tick(now, alive)
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Timings;
+    use crate::frame::Framing;
+    use crate::transport::TokioTransport;
+    use crate::wire::Vsn;
+
+    // Arbitrary test values; no protocol fact involved. The TCP timeout is long, so a join to
+    // a silent listener is still in flight when the test drops it.
+    const T: Duration = Duration::from_secs(30);
+
+    fn timings() -> Timings {
+        Timings {
+            gossip_interval: T,
+            gossip_nodes: 1,
+            probe_interval: T,
+            probe_timeout: T,
+            indirect_checks: 1,
+            retransmit_mult: 1,
+            suspicion_mult: 1,
+            suspicion_max_mult: 1,
+            awareness_max_mult: 1,
+            tcp_timeout: T,
+            push_pull_interval: T,
+            gossip_to_the_dead: T,
+            dead_node_reclaim: T,
+            tcp_fallback_ping: false,
+            handoff_queue_depth: 1,
+        }
+    }
+
+    fn serf_timings() -> SerfTimings {
+        SerfTimings {
+            broadcast_timeout: T,
+            leave_propagate_delay: T,
+            reap_interval: T,
+            reconnect_interval: T,
+            reconnect_timeout: T,
+            tombstone_timeout: T,
+            recent_intent_timeout: T,
+            queue_check_interval: T,
+            query_timeout_mult: 1,
+        }
+    }
+
+    // req: WIRE-002
+    #[tokio::test]
+    async fn dropped_join_clears_the_ignore_old_mark() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = silent.local_addr().unwrap().to_string();
+        let (udp, listener, port) = loop {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = TokioTransport.udp_local_addr(&udp).unwrap().port();
+            if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                break (udp, l, port);
+            }
+        };
+        let advertise = SocketAddr::from(([127, 0, 0, 1], port));
+        let vsn = Vsn([1, 5, 2, 2, 5, 4]); // gossip.md §8.1 obs
+        let ml = MemberlistConfig::new(
+            "a".into(),
+            advertise,
+            timings(),
+            Framing::new(),
+            vsn,
+            vec![],
+        )
+        .unwrap();
+        let mut serf = SerfConfig::new(BTreeMap::new(), serf_timings()).unwrap();
+        serf.ignore_old_events_on_join = true;
+        let cfg = PoolConfig::new(ml, serf);
+        let env = Env::system().unwrap();
+        let (pool, _events) = Pool::start(
+            TokioTransport,
+            udp,
+            listener,
+            cfg,
+            env,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mark = |p: &Pool<TokioTransport>| p.s.serf.with(|s| s.join_ignore_old());
+        let addrs = [to];
+        let mut join = Box::pin(pool.join(&addrs));
+        tokio::select! {
+            r = &mut join => panic!("the join to a silent listener ended: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert!(mark(&pool), "the mark is set while the join runs");
+        drop(join);
+        // ruling: M4b-Q128 — a dropped join clears the mark, and frees the join lock.
+        assert!(!mark(&pool));
+        assert!(pool.join(&["127.0.0.1:1".to_owned()]).await.is_err());
+        assert!(!mark(&pool));
+        pool.shutdown().await;
     }
 }

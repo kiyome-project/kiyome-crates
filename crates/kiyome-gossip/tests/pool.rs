@@ -277,6 +277,18 @@ fn leave_completes_when_the_broadcast_times_out() {
     let mut c = converged(3);
     // Every datagram n0 sends waits: the peers stay listed, and no broadcast leaves.
     c.peers[0].transport.stall_udp.store(true, Ordering::SeqCst);
+    // ruling: M4b-Q126 — a tag update whose broadcast is still queued at the timeout is Ok.
+    let before = c.now();
+    c.call(
+        0,
+        |p| async move { p.set_tags(tags(&[("role", "x")])).await },
+    )
+    .unwrap();
+    let took = c.now().checked_sub(before).unwrap();
+    assert!(
+        took >= test_serf().broadcast_timeout,
+        "set_tags took {took:?}"
+    );
     let before = c.now();
     c.call(0, |p| async move { p.leave().await }).unwrap();
     let took = c.now().checked_sub(before).unwrap();
@@ -346,10 +358,8 @@ fn responses(r: &[QueryReply]) -> Vec<(String, Vec<u8>)> {
 #[test]
 fn query_collects_acks_and_responses_within_timeout() {
     let mut c = converged_with(5, |s| s.respond = Some(b"pong".to_vec()));
-    let params = QueryParams {
-        request_ack: true,
-        ..QueryParams::default()
-    };
+    let mut params = QueryParams::default();
+    params.request_ack = true;
     let (replies, took) = collect(&mut c, 0, params);
     let names: Vec<String> = c.names(&all(5)).into_iter().collect();
     assert_eq!(acks(&replies), names);
@@ -368,11 +378,9 @@ fn query_collects_acks_and_responses_within_timeout() {
 fn relayed_response_arrives_when_direct_is_lost() {
     let mut c = converged_with(5, |s| s.respond = Some(b"pong".to_vec()));
     c.sim.partition_oneway("n4", "n0");
-    let params = QueryParams {
-        request_ack: true,
-        relay_factor: 2,
-        ..QueryParams::default()
-    };
+    let mut params = QueryParams::default();
+    params.request_ack = true;
+    params.relay_factor = 2;
     let (replies, _) = collect(&mut c, 0, params);
     // gossip.md §13.5: n4's direct ack and response are lost; a relay forwards each.
     assert!(acks(&replies).contains(&"n4".to_owned()), "{replies:?}");
@@ -401,10 +409,11 @@ fn restart_from_snapshot_rejoins_without_join_addresses() {
     c.restart(4);
     c.run_for(TICK);
     c.peers[4].view.lock().unwrap().clear();
-    // gossip.md §13.6: the snapshot's alive set is joined, without any join address.
+    // gossip.md §13.6: the snapshot's alive set is joined, without any join address. Well
+    // within a push/pull interval (§9.1), so no peer's periodic push/pull can have done it.
     let (who, names) = (all(5), c.names(&all(5)));
     assert!(
-        c.run_until(LIMIT, |c| c.all_alive(&who, &names)).is_some(),
+        c.run_until(5 * S, |c| c.all_alive(&who, &names)).is_some(),
         "n4 rejoins from its snapshot"
     );
     // gossip.md §14: the clocks were restored, so they are not lower than before.
@@ -432,16 +441,16 @@ fn keyring_changes_rewrite_the_keyring_file() {
     let got = c.call(0, |p| async move { p.keyring().list() });
     // gossip.md §8.5: the file is loaded at start.
     assert_eq!(got, [key(1)]);
-    c.call(0, |p| async move { p.keyring().install(key(2)) })
+    c.call(0, |p| async move { p.keyring().install(key(2)).await })
         .unwrap();
     assert_eq!(on_disk(&file), [key(1), key(2)]);
-    c.call(0, |p| async move { p.keyring().use_key(&key(2)) })
+    c.call(0, |p| async move { p.keyring().use_key(&key(2)).await })
         .unwrap();
     assert_eq!(on_disk(&file), [key(2), key(1)]);
-    c.call(0, |p| async move { p.keyring().remove(&key(1)) })
+    c.call(0, |p| async move { p.keyring().remove(&key(1)).await })
         .unwrap();
     assert_eq!(on_disk(&file), [key(2)]);
-    let refused = c.call(0, |p| async move { p.keyring().remove(&key(2)) });
+    let refused = c.call(0, |p| async move { p.keyring().remove(&key(2)).await });
     assert!(
         matches!(
             refused,

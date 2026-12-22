@@ -1059,10 +1059,11 @@ impl PoolPeer {
             let pool = Arc::into_inner(pool).expect("no job holds the pool");
             if spec.drop_pool {
                 drop(pool);
-                for _ in 0..1000 {
-                    if alive_tasks() == p.tasks_before.load(Ordering::SeqCst) {
-                        break;
-                    }
+                // The snapshot closes in `spawn_blocking`, in real time: bound by wall clock.
+                let since = std::time::Instant::now();
+                while alive_tasks() != p.tasks_before.load(Ordering::SeqCst)
+                    && since.elapsed() < Duration::from_secs(10)
+                {
                     tokio::time::sleep(tick).await;
                 }
             } else {
