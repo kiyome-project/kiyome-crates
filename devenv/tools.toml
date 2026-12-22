@@ -82,10 +82,12 @@ hadolint_sha256_aarch64 = "f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510a
 # renovate: datasource=pypi depName=diff-cover
 diff_cover_version = "10.6.0"
 
-# Vendored UI assets (spec 07 §1); refreshed by devenv/scripts/ui-vendor.sh
+# Vendored UI assets (spec 07 §1): the latest Tabler release and the latest htmx 4.x release,
+# pinned here and raised by Renovate; refreshed by devenv/scripts/ui-vendor.sh.
+# Keep comments on their own lines: ui-vendor.sh reads `key = "value"` strictly.
 # renovate: datasource=npm depName=@tabler/core
-tabler_core = "1.6.1"
+tabler_core = "1.8.5"
 # renovate: datasource=npm depName=@tabler/icons
-tabler_icons = "3.49.0"
+tabler_icons = "3.61.0"
 # renovate: datasource=npm depName=htmx.org
-htmx = "4.0.0"
+htmx = "4.0.2"
