@@ -138,8 +138,15 @@ impl fmt::Debug for Body {
 
 /// The product's method table and handlers.
 pub trait Router: Clone + Send + Sync + 'static {
-    /// Answers one call. `body` is the raw msgpack request body, with its budget charge. The
-    /// call is dropped when the client resets the stream during it (ruling: M4c-Q89).
+    /// Answers one call. `body` is the raw msgpack request body, with its budget charge.
+    ///
+    /// The returned future may be dropped at any `.await`: the session drops it when the client
+    /// resets the stream during the call (ruling: M4c-Q89), so keep state that must survive (a
+    /// lock, a write in progress) out of it or make it cancel-safe. A reset is not seen, and the
+    /// call runs to its end, once the stream's read during the call has stopped: after the
+    /// client's FIN, once `max_header` bytes are buffered, or after a read error (ruling:
+    /// M4c-Q103). A [`Body`] moved out of the call (into a spawned task, say) keeps its charge
+    /// until it is released or dropped, even after the call itself was dropped.
     fn call(
         &self,
         method: String,
@@ -161,8 +168,8 @@ const SESSION_MAX_STREAMS: usize = {
 /// while it reads a value it also holds the copy it returns, so a read needs up to about twice
 /// the value (up to `2 × (max_value + 8 KiB)` in all). The body's charge then goes to the router
 /// with the [`Body`] and stays counted until the router releases or drops it (ruling: M4c-Q88).
-/// During a router call the reader buffers at most `max_header` more bytes, charged like any
-/// read (ruling: M4c-Q103). yamux buffers up to a 256 KiB window per stream. A call's
+/// During a router call the reader's whole buffer is capped at `max_header` bytes (the unread
+/// bytes it held when the call started count too), charged like any read (ruling: M4c-Q103). yamux buffers up to a 256 KiB window per stream. A call's
 /// `ServiceMethod` is held outside the budget: decoded while the body arrives, the router's copy
 /// and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
@@ -322,9 +329,12 @@ pub enum SessionError {
 /// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
-/// of the [module docs](self). A client's reset during a call drops the call and ends its stream
-/// with [`StreamClosed::Cancelled`]; a FIN does not, and the reply is still written (ruling:
-/// M4c-Q89). Opening more than `max_streams` streams ends the session, and so
+/// of the [module docs](self). A client's reset during a call drops the router's future at its
+/// current `.await` and ends the stream with [`StreamClosed::Cancelled`]; a FIN does not, and the
+/// reply is still written (ruling: M4c-Q89). A reset is not seen once the stream's read during
+/// the call has stopped: after a FIN, once `max_header` bytes are buffered, or after a read error
+/// (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved out of the call
+/// keeps its charge until released or dropped ([`Router::call`]). Opening more than `max_streams` streams ends the session, and so
 /// does `idle_timeout` without an open stream; both return `Ok(())`. A drained session
 /// ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
 /// session returns normally, every stream task has ended. When the future is dropped (the
@@ -541,6 +551,8 @@ async fn watch(
     let mut reading = true;
     loop {
         tokio::select! {
+            // A reply that is ready wins over a reset seen in the same poll.
+            biased;
             reply = &mut call => return Some(reply),
             filled = values.fill(limit), if reading => match filled {
                 // yamux 0.14.1 reads a reset as EOF, like a FIN: only `is_closed` tells them apart.
