@@ -75,6 +75,15 @@ impl SerfDelegate {
         std::mem::take(&mut *self.stash.lock().unwrap_or_else(PoisonError::into_inner)).into()
     }
 
+    /// How many push/pull states are stashed.
+    #[must_use]
+    pub fn stashed(&self) -> usize {
+        self.stash
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// The oldest stashed push/pull state, as [`SerfDelegate::take_state_merges`] gives them;
     /// taking one at a time keeps the stash at `max_stashed` while it is merged.
     pub fn pop_state_merge(&self) -> Option<(Vec<u8>, bool, bool)> {

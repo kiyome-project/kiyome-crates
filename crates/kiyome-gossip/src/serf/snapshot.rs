@@ -310,6 +310,12 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Whether no record waits in the buffer for the next flush.
+    #[must_use]
+    pub fn is_flushed(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     /// Whether the buffer plus `extra` bytes fit the file under `snapshot_size`.
     fn fits(&self, extra: usize) -> bool {
         let add = u64::try_from(self.buf.len().saturating_add(extra)).unwrap_or(u64::MAX);

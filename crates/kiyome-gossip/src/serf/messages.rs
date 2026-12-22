@@ -438,6 +438,7 @@ pub(crate) fn partial<'de, T: Deserialize<'de>>(
 
 /// A query filter (gossip.md §12.2, §13.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Filter {
     /// Type 0: the local node name must be listed.
     Nodes(Vec<String>),
