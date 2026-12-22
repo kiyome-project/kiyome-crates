@@ -105,6 +105,7 @@ impl Body {
     }
 
     /// The permits it holds: its length until released, 0 without a budget.
+    #[must_use]
     pub fn charged(&self) -> usize {
         self.charge
             .as_ref()
@@ -169,7 +170,8 @@ const SESSION_MAX_STREAMS: usize = {
 /// the value (up to `2 × (max_value + 8 KiB)` in all). The body's charge then goes to the router
 /// with the [`Body`] and stays counted until the router releases or drops it (ruling: M4c-Q88).
 /// During a router call the reader's whole buffer is capped at `max_header` bytes (the unread
-/// bytes it held when the call started count too), charged like any read (ruling: M4c-Q103). yamux buffers up to a 256 KiB window per stream. A call's
+/// bytes it held when the call started count too), charged like any read (ruling: M4c-Q103).
+/// yamux buffers up to a 256 KiB window per stream. A call's
 /// `ServiceMethod` is held outside the budget: decoded while the body arrives, the router's copy
 /// and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
@@ -229,7 +231,9 @@ pub struct SessionConfig {
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
     /// Called inline on the session task each time a stream ends, except for streams cut off
-    /// by the session's end. Must be cheap, must not block and must not panic: a panic ends the
+    /// by the session's end (on a multi-thread runtime a stream may still report
+    /// [`StreamClosed::Cancelled`] when the client's session ends during its call). Must be
+    /// cheap, must not block and must not panic: a panic ends the
     /// session (it unwinds out of [`serve_session`]). Default: none.
     pub report: Option<Arc<dyn Fn(StreamReport) + Send + Sync>>,
 }
@@ -303,7 +307,8 @@ pub enum StreamClosed {
     #[error("write: {0}")]
     Write(io::Error),
     /// The client reset the stream while its call ran, and the call was dropped (ruling:
-    /// M4c-Q89).
+    /// M4c-Q89). On a multi-thread runtime this is also how the end of the client's session
+    /// during a call can be reported.
     #[error("cancelled: the client reset the stream during the call")]
     Cancelled,
     /// The router panicked: the payload when it is a string, else "non-string panic payload".
@@ -334,9 +339,9 @@ pub enum SessionError {
 /// reply is still written (ruling: M4c-Q89). A reset is not seen once the stream's read during
 /// the call has stopped: after a FIN, once `max_header` bytes are buffered, or after a read error
 /// (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved out of the call
-/// keeps its charge until released or dropped ([`Router::call`]). Opening more than `max_streams` streams ends the session, and so
-/// does `idle_timeout` without an open stream; both return `Ok(())`. A drained session
-/// ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
+/// keeps its charge until released or dropped ([`Router::call`]). Opening more than
+/// `max_streams` streams ends the session, and so does `idle_timeout` without an open stream;
+/// both return `Ok(())`. A drained session ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
 /// session returns normally, every stream task has ended. When the future is dropped (the
 /// listener cuts a session), its stream tasks are aborted and finish dropping shortly after.
 ///

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,8 +126,9 @@ pub struct PoolConfig {
     /// its size (the reader's buffer and the returned copy); a [`HeldReply`] then holds its size
     /// until it is dropped. A reply the budget cannot cover fails at once with
     /// [`ReadError::OverBudget`]. Idle streams hold no charge: a stream with bytes buffered past
-    /// its reply is dropped, and a closed session drops its idle streams (ruling: M4c-Q106).
-    /// `None`: no bound.
+    /// its reply is dropped, so a closed session releases nothing more when it drops its idle
+    /// streams (ruling: M4c-Q106). The yamux window of each stream (up to 256 KiB of received
+    /// bytes) sits outside the budget. `None`: no bound.
     pub reply_budget: Option<Arc<Semaphore>>,
 }
 
@@ -134,8 +136,8 @@ pub struct PoolConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CallError {
-    /// The reply's `Error` text, unchanged (`rpc.md` §3.1). Prefixes such as
-    /// `rpc error making call: ` are the product's.
+    /// The reply's `Error` text, unchanged (`rpc.md` §3.1). A product's own error prefix is
+    /// the product's to add or strip.
     #[error("{0}")]
     Remote(String),
     /// No reply within `call_timeout`.
@@ -209,6 +211,9 @@ impl PoolConfig {
 }
 
 /// A reply body that stays charged to [`PoolConfig::reply_budget`] until it is dropped.
+///
+/// Like [`Body`](crate::Body) it reads as a byte slice and has `into_vec` and `charged`. It has
+/// no `release`: the pool's reply is handed on or dropped whole, and `into_vec` ends the charge.
 pub struct HeldReply {
     body: Vec<u8>,
     charge: Option<OwnedSemaphorePermit>,
@@ -225,12 +230,6 @@ impl fmt::Debug for HeldReply {
 }
 
 impl HeldReply {
-    /// The reply body.
-    #[must_use]
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-
     /// The bytes of the budget this reply holds; 0 without a budget.
     #[must_use]
     pub fn charged(&self) -> usize {
@@ -241,8 +240,16 @@ impl HeldReply {
 
     /// The body; its charge is released.
     #[must_use]
-    pub fn into_body(self) -> Vec<u8> {
+    pub fn into_vec(self) -> Vec<u8> {
         self.body
+    }
+}
+
+impl Deref for HeldReply {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -263,7 +270,7 @@ impl<N: Net> Pool<N> {
     pub async fn call(&self, addr: &str, method: &str, body: &[u8]) -> Result<Vec<u8>, CallError> {
         self.call_held(addr, method, body)
             .await
-            .map(HeldReply::into_body)
+            .map(HeldReply::into_vec)
     }
 
     /// As [`call`](Pool::call), but the reply keeps its charge to
@@ -434,8 +441,8 @@ impl Shared {
         false
     }
 
-    /// Ends the session and drops its idle streams, so their readers release their charges
-    /// (ruling: M4c-Q106). A stream returned after this is dropped by `put_back`.
+    /// Ends the session and drops its idle streams. They hold no charge (ruling: M4c-Q106), so
+    /// this frees streams, not budget. A stream returned after this is dropped by `put_back`.
     fn close(&self) {
         self.permits.close();
         lock(&self.idle).clear();
