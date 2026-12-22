@@ -13,7 +13,8 @@
 #   fuzz <target> [args]      cargo fuzz run <target> on the pinned nightly
 #   compose <args>            podman compose with devenv/compose.yaml
 #   <any command...>          run that command in the container
-# Env: NETWORK=<podman network> joins it; IP=<addr> (needs NETWORK=) sets a static address.
+# Env: NETWORK=<podman network> joins it; IP=<addr> (needs NETWORK=) sets a static address;
+#      DNS_SEARCH=<domain> sets --dns-search (default "." with NETWORK=, so no host search domain leaks).
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -182,6 +183,10 @@ run_in_container() {
         if [ -n "${IP:-}" ]; then
             set -- --ip "$IP" "$@"
         fi
+        # Isolated test networks must not inherit the host's DNS search domains.
+        set -- --dns-search "${DNS_SEARCH:-.}" "$@"
+    elif [ -n "${DNS_SEARCH:-}" ]; then
+        set -- --dns-search "$DNS_SEARCH" "$@"
     elif [ -n "${IP:-}" ]; then
         echo "dev: IP= needs NETWORK=" >&2
         exit 2

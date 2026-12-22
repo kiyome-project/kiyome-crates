@@ -265,6 +265,29 @@ EOF
     run ! logged --network
 }
 
+# req: DEV-004
+@test "NETWORK clears the host's DNS search domains by default" {
+    NETWORK=ref_default run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --dns-search "$LOG" | grep -qxF .
+}
+
+# req: DEV-004
+@test "DNS_SEARCH sets the search domain" {
+    NETWORK=ref_default DNS_SEARCH=example.test run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --dns-search "$LOG" | grep -qxF example.test
+    DNS_SEARCH=other.test run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --dns-search "$LOG" | grep -qxF other.test
+}
+
+# req: DEV-004
+@test "no --dns-search without NETWORK or DNS_SEARCH" {
+    run "$WS/dev" true
+    run ! logged --dns-search
+}
+
 @test "image verify pins the signer to the protected ref and cosign to a digest" {
     printf 'image = "ghcr.io/o/kiyome-dev"\ndigest = "%s"\n' "$DIGEST" >"$WS/devenv/image.lock"
     run "$WS/dev" image verify
