@@ -818,7 +818,7 @@ async fn body_deadline_replies_the_product_text() {
     let (cfg, reports) = reporting(SessionConfig {
         body_deadline: Some(BodyDeadline {
             after: Duration::from_secs(5),
-            error: "deadline text".to_owned(),
+            text: "deadline text".to_owned(),
         }),
         ..CFG
     });
@@ -1442,6 +1442,30 @@ fn drain_deadline_cuts_long_calls() {
             "{} tasks alive, baseline {baseline}",
             host.tasks.load(Ordering::SeqCst)
         );
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn drain_deadline_cuts_a_stream_with_a_header_but_no_body() {
+    let mut sim = support::sim();
+    let host = Host::start(&mut sim, Duration::from_secs(5));
+    sim.client("client", async move {
+        let client = dial_session().await;
+        let mut s = client.stream().await;
+        s.send_raw(&request(1, "Test.Echo", &[])).await;
+        sleep(2 * TICK).await;
+        let stop = now();
+        host.stop.cancel();
+        s.closed().await;
+        let ended = host.wait_ended().await.checked_sub(stop).unwrap();
+        let five = Duration::from_secs(5);
+        assert!(
+            ended >= five.checked_sub(TICK).unwrap() && ended <= five + TICK,
+            "{ended:?}"
+        );
+        Ok(())
     });
     sim.run().unwrap();
 }

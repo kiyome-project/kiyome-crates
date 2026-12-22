@@ -203,11 +203,13 @@ impl<C, K> StreamNetworkFactory<C, K> {
         }
     }
 
-    /// Bounds the `AppendEntries` frames the clients send (ruling: M4c-Q7, M4c-Q29).
+    /// Bounds the `AppendEntries` frames the clients send (ruling: M4c-Q7, M4c-Q29). A value
+    /// above [`MAX_FRAME`] is clamped to it, as the receiving side refuses larger frames. The
+    /// bound does not apply to snapshot chunks.
     #[must_use]
     pub fn with_max_frame(self, max: u32) -> Self {
         Self {
-            max_frame: max,
+            max_frame: max.min(MAX_FRAME),
             ..self
         }
     }
@@ -891,6 +893,13 @@ mod tests {
     #[test]
     fn max_frame_defaults_to_max_frame() {
         let factory = StreamNetworkFactory::<KvConfig, _>::new(TcpConnector);
+        assert_eq!(factory.max_frame, MAX_FRAME);
+    }
+
+    #[test]
+    fn max_frame_is_clamped_to_max_frame() {
+        let factory =
+            StreamNetworkFactory::<KvConfig, _>::new(TcpConnector).with_max_frame(MAX_FRAME + 1);
         assert_eq!(factory.max_frame, MAX_FRAME);
     }
 
