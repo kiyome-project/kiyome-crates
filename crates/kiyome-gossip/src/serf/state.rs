@@ -221,8 +221,7 @@ struct Pending {
 #[derive(Debug)]
 struct Conflict {
     id: QueryId,
-    /// Counted responses, each from a distinct member other than the local node (ruling
-    /// M4b-Q111, proposed).
+    /// Counted responses (ruling M4b-Q111).
     responses: usize,
     /// Those naming the local address and port.
     matching: usize,
@@ -942,10 +941,12 @@ impl Serf {
     /// memberlist reports that `other` claims the name of `existing` (gossip.md §10.11,
     /// §13.7). Only a conflict about the local node acts, and only with name conflict
     /// resolution on: a `_serf_conflict` query naming the local node, with the default
-    /// timeout, whose outcome may be [`SerfAction::Shutdown`]. One resolution runs at a time;
-    /// other conflicts are only logged (ruling M4b-Q83), and so is one about another node.
+    /// timeout, whose outcome may be [`SerfAction::Shutdown`]. One resolution runs at a time
+    /// (ruling M4b-Q83); other conflicts, and one about another node, do nothing observable
+    /// (ruling M4b-Q113).
     pub fn on_conflict(&mut self, existing: &Member, other: &Member, now: Duration) {
-        // The claimant's address is for the log only (gossip.md §13.7).
+        // ruling: M4b-Q113 — "only logged" cases (another node's conflict, a running
+        // resolution, resolution off) do nothing observable; the claimant is for the log.
         let _ = other;
         if existing.name != self.name
             || !self.cfg.name_conflict_resolution
@@ -954,7 +955,8 @@ impl Serf {
             return;
         }
         let name = self.name.clone();
-        // A query this node cannot send (protocol too old, clock exhausted) is only logged.
+        // ruling: M4b-Q113 — a query this node cannot send (protocol too old, clock
+        // exhausted) does nothing observable.
         if let Ok(id) = self.query(CONFLICT_QUERY, name.as_bytes(), QueryParams::default(), now) {
             self.conflict = Some(Conflict {
                 id,
@@ -964,22 +966,29 @@ impl Serf {
         }
     }
 
-    /// Counts a response to the running conflict query (gossip.md §13.7): a record naming
-    /// the local address and port matches; nil counts as a response; a payload that is
-    /// neither does not count.
-    fn count_conflict(&mut self, r: &QueryResponse) {
-        // ruling: M4b-Q111 (proposed) — only members other than the local node count (once
-        // each, by `on_response`), so the count is bounded by the member table.
-        if r.from == self.name || !self.members.contains_key(&r.from) {
-            return;
+    /// A reply to the running conflict query that counts (ruling M4b-Q111): a response, not
+    /// an ack, whose `From` is a member here other than the local node and alive or leaving,
+    /// with a payload of `[6]` + a record or nil (gossip.md §13.7). `None` when it does not
+    /// count.
+    #[allow(clippy::option_option)] // as `decode_conflict_response`: nil is a reply
+    fn conflict_record(&self, r: &QueryResponse) -> Option<Option<MemberRecord>> {
+        let member = self.members.get(&r.from).filter(|m| {
+            m.name != self.name && matches!(m.status, MemberStatus::Alive | MemberStatus::Leaving)
+        });
+        if r.flags & QUERY_FLAG_ACK != 0 || member.is_none() {
+            return None;
         }
-        let Some(record) = decode_conflict_response(&r.payload) else {
-            return;
-        };
+        decode_conflict_response(&r.payload)
+    }
+
+    /// Counts a conflict reply that passed [`Serf::conflict_record`] and the per-name
+    /// duplicate rule; nil counts as a response that does not match.
+    fn count_conflict(&mut self, record: Option<MemberRecord>) {
         let local = self.members.get(&self.name).map(|m| m.addr);
-        let matched = record
-            .zip(local)
-            .is_some_and(|(m, at)| m.addr == ip_bytes(at) && m.port == at.port());
+        // ruling: M4b-Q111 — `Addr` compared in canonical form (M4b-Q47).
+        let matched = record.zip(local).is_some_and(|(m, at)| {
+            ip_from(&m.addr) == Some(at.ip().to_canonical()) && m.port == at.port()
+        });
         if let Some(c) = self.conflict.as_mut() {
             c.responses = c.responses.saturating_add(1);
             c.matching = c.matching.saturating_add(usize::from(matched));
@@ -1106,6 +1115,13 @@ impl Serf {
             id: r.id,
         };
         let cap = self.cfg.limits.query_responses;
+        let conflict = self.conflict.as_ref().is_some_and(|c| c.id == id);
+        // ruling: M4b-Q111 — conflict replies are filtered before they take a slot.
+        let record = match conflict.then(|| self.conflict_record(&r)) {
+            Some(None) => return,
+            Some(Some(record)) => Some(record),
+            None => None,
+        };
         // ruling: M4b-Q107 — the deadline is exclusive.
         let Some(p) = self.pending.get_mut(&id).filter(|p| now < p.deadline) else {
             return;
@@ -1119,10 +1135,8 @@ impl Serf {
             return;
         }
         // The conflict query is internal: its replies are counted, not shown.
-        if self.conflict.as_ref().is_some_and(|c| c.id == id) {
-            if !ack {
-                self.count_conflict(&r);
-            }
+        if let Some(record) = record {
+            self.count_conflict(record);
             return;
         }
         let reply = if ack {
@@ -1527,7 +1541,7 @@ impl Serf {
         self.pending.retain(|_, p| p.deadline > now);
         if let Some(c) = self.conflict.take_if(|c| !self.pending.contains_key(&c.id)) {
             // gossip.md §13.7: the node stays when `matching >= responses / 2 + 1`.
-            // ruling: M4b-Q111 (proposed) — and below `conflict_min_responses` counted.
+            // ruling: M4b-Q111 — the node stays below `conflict_min_responses` counted.
             let majority = c.responses.checked_div(2).unwrap_or(0).saturating_add(1);
             if c.responses >= self.cfg.limits.conflict_min_responses && c.matching < majority {
                 self.actions.push_back(SerfAction::Shutdown);
@@ -1573,10 +1587,12 @@ impl Serf {
     /// gossip.md §13.6 reap: failed members down longer than the reconnect timeout and left
     /// ones down longer than the tombstone timeout are erased; the member's tag named by
     /// `reconnect_timeout_tag`, a Go duration, overrides both unless it is 0 or does not
-    /// parse. The local node is never erased (ruling M4b-Q103).
+    /// parse; it is clamped to the longer of the two (ruling M4b-Q112). The local node is
+    /// never erased (ruling M4b-Q103).
     fn reap(&mut self, now: Duration) {
         let t = self.cfg.timings;
         let tag = self.cfg.reconnect_timeout_tag.as_ref();
+        let cap = t.reconnect_timeout.max(t.tombstone_timeout);
         let due: Vec<String> = self
             .members
             .values()
@@ -1587,11 +1603,12 @@ impl Serf {
                     MemberStatus::Left => t.tombstone_timeout,
                     _ => return false,
                 };
+                // ruling: M4b-Q112 — the override is at most the longer timeout.
                 let timeout = tag
                     .and_then(|tag| m.tags.get(tag))
                     .and_then(|v| parse_go(v))
                     .filter(|d| !d.is_zero())
-                    .unwrap_or(timeout);
+                    .map_or(timeout, |d| d.min(cap));
                 self.down_since
                     .get(&m.name)
                     .is_some_and(|at| now.saturating_sub(*at) > timeout)
@@ -1613,6 +1630,9 @@ impl Serf {
             .values()
             .filter(|m| m.status == MemberStatus::Failed && m.name != self.name)
             .collect();
+        if failed.is_empty() {
+            return;
+        }
         let left = self
             .members
             .values()

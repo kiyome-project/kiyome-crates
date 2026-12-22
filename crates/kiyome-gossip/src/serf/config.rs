@@ -105,7 +105,7 @@ impl Default for SerfLimits {
             event_stream: 4096,            // ruling: M4b-Q80
             regex_size: 1 << 20,           // ruling: M4b-Q86
             query_filters: 16,             // ruling: M4b-Q110
-            conflict_min_responses: 2,     // ruling: M4b-Q111 (proposed)
+            conflict_min_responses: 1,     // ruling: M4b-Q111
         }
     }
 }
