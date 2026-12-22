@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{Action, Closed, DispatchTable, ListenerConfig, Net, TokioNet, serve};
 use proptest::prelude::*;
 use support::{
-    Echo, R, REASON, Server, TICK, TurmoilNet, capped, config, connect, exchange, sim,
-    until_closed, wait_tasks,
+    Echo, R, REASON, Server, TICK, capped, config, connect, exchange, sim, until_closed, wait_tasks,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;

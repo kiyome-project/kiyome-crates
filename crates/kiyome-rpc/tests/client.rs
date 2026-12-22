@@ -19,15 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
     BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
     Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve,
     serve_session,
 };
 use rustls::pki_types::ServerName;
-use support::{
-    NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, TurmoilNet, config, table, tls_config,
-};
+use support::{NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, config, table, tls_config};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, sleep};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};

@@ -1148,6 +1148,7 @@ name = "kiyome-rpc"
 version = "0.6.1"
 dependencies = [
  "kiyome-codec",
+ "kiyome-rpc",
  "kiyome-testkit",
  "proptest",
  "rcgen",

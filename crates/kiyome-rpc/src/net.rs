@@ -60,6 +60,29 @@ fn keepalive(s: tokio::net::TcpStream, idle: Duration) -> tokio::net::TcpStream 
     s
 }
 
+/// turmoil's simulated TCP, for deterministic tests (ARC-7). Behind the crate feature `turmoil`,
+/// off by default: a product enables it in `[dev-dependencies]` only (ruling: M4c-Q32).
+#[cfg(feature = "turmoil")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurmoilNet;
+
+#[cfg(feature = "turmoil")]
+impl Net for TurmoilNet {
+    type Stream = turmoil::net::TcpStream;
+    type Listener = turmoil::net::TcpListener;
+
+    fn accept(
+        &self,
+        l: &Self::Listener,
+    ) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send {
+        l.accept()
+    }
+
+    fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        turmoil::net::TcpStream::connect(addr.to_owned())
+    }
+}
+
 /// A connection after dispatch: TCP or, once TLS is in, a TLS stream.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}

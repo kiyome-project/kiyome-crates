@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::codec::{EMPTY_MAP, READ_CHUNK, ReadError, RequestHeader, ResponseHeader, ValueReader};
 use crate::net::BoxIo;
@@ -143,6 +144,11 @@ pub struct SessionConfig {
     /// the deadline's text with the request's `Seq` and the empty map as the body, then is
     /// half-closed. A stream idle before a header is never cut by it. Default: `None`.
     pub body_deadline: Option<BodyDeadline>,
+    /// Drains the session once cancelled, as when the listener stops (pass
+    /// [`Conn::draining`](crate::Conn::draining); ruling: M4c-Q5). A stream waiting for a request
+    /// header is half-closed at once, a stream in a call right after its reply. A stream opened
+    /// after that is reset unread. The session ends once no call is in progress. Default: `None`.
+    pub draining: Option<CancellationToken>,
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
     /// Called inline on the session task each time a stream ends, except for streams cut off
@@ -161,6 +167,7 @@ impl Default for SessionConfig {
             budget: None,
             idle_timeout: None,
             body_deadline: None,
+            draining: None,
             header_options: kiyome_codec::Options::default(),
             report: None,
         }
@@ -177,6 +184,7 @@ impl fmt::Debug for SessionConfig {
             .field("budget", &self.budget)
             .field("idle_timeout", &self.idle_timeout)
             .field("body_deadline", &self.body_deadline)
+            .field("draining", &self.draining)
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
             .finish()
@@ -191,7 +199,8 @@ pub struct StreamReport {
     pub peer: SocketAddr,
     /// The yamux stream ID.
     pub stream: u32,
-    /// `None`: the client closed the stream between calls.
+    /// `None`: the stream ended between calls, closed by the client or drained
+    /// ([`SessionConfig::draining`]).
     pub closed: Option<StreamClosed>,
 }
 
@@ -240,8 +249,9 @@ pub enum SessionError {
 /// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
 /// of the [module docs](self). Opening more than `max_streams` streams ends the session, and so
-/// does `idle_timeout` without an open stream; both return `Ok(())`. When the session ends,
-/// every stream task has ended.
+/// does `idle_timeout` without an open stream; both return `Ok(())`. A drained session
+/// ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
+/// session ends, every stream task has ended.
 ///
 /// # Errors
 /// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
@@ -278,12 +288,22 @@ pub async fn serve_session<R: Router>(
             cfg.max_session_bytes.min(Semaphore::MAX_PERMITS),
         ))
     });
+    let draining = cfg.draining.clone().unwrap_or_default();
     let mut streams = JoinSet::new();
     let mut ids = HashMap::new();
     let end = loop {
+        // ruling: M4c-Q5: a draining session ends once no call is in progress.
+        if draining.is_cancelled() && streams.is_empty() {
+            // Closing sends what the streams left queued (the last reply and its FIN).
+            break poll_fn(|cx| conn.poll_close(cx))
+                .await
+                .map_err(|e| SessionError::Mux(e.to_string()));
+        }
         // Polling the connection also moves every stream's frames.
         tokio::select! {
             next = poll_fn(|cx| conn.poll_next_inbound(cx)) => match next {
+                // Dropped unread: yamux resets it.
+                Some(Ok(stream)) if draining.is_cancelled() => drop(stream),
                 Some(Ok(stream)) => {
                     let id = stream.id().val();
                     let budget = Arc::clone(&budget);
@@ -299,6 +319,7 @@ pub async fn serve_session<R: Router>(
             // Started anew each turn, so it runs from the last stream's end (or the start).
             () = tokio::time::sleep(cfg.idle_timeout.unwrap_or_default()),
                 if streams.is_empty() && cfg.idle_timeout.is_some() => break Ok(()),
+            () = draining.cancelled(), if !draining.is_cancelled() => {}
         }
     };
     streams.abort_all();
@@ -356,10 +377,16 @@ where
 {
     let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
     let deadline = cfg.body_deadline.clone();
+    let draining = cfg.draining.clone().unwrap_or_default();
     async move {
         let mut values = ValueReader::new(io, max_value).with_budget(budget);
         let closed = loop {
-            let raw = match values.next_within(max_header).await {
+            // ruling: M4c-Q5: a stream waiting for a header has no call in progress.
+            let next = tokio::select! {
+                next = values.next_within(max_header) => next,
+                () = draining.cancelled() => break None,
+            };
+            let raw = match next {
                 Ok(Some(raw)) => raw,
                 Ok(None) => break None,
                 Err(e) => break Some(StreamClosed::Read(e)),
@@ -409,6 +436,9 @@ where
             }
             if end {
                 break Some(StreamClosed::Ended(head.error));
+            }
+            if draining.is_cancelled() {
+                break None;
             }
         };
         // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
