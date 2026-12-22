@@ -467,6 +467,25 @@ fn forged_status_time_far_above_the_state_clock_is_skipped() {
 
 // req: WIRE-002
 #[test]
+fn join_at_the_bound_moves_the_clock_by_2_pow_32_plus_2() {
+    // ruling: M4b-Q105 — step 1 moves the member clock to `clock + 2^32 + 1`, the bound; a
+    // status time exactly at the bound is applied and witnessed, one tick more.
+    let mut s = serf();
+    ml_join(&mut s, "n1", 2);
+    let before = clocks(&s).0;
+    let bound = before + (1 << 32) + 1;
+    let st = SerfPushPull {
+        ltime: u64::MAX - (1 << 32),
+        status_ltimes: BTreeMap::from([("n1".into(), bound)]),
+        ..SerfPushPull::default()
+    };
+    s.merge_remote_state(&push_pull(st), false, S);
+    assert_eq!(s.member("n1").unwrap().status_ltime, bound);
+    assert_eq!(clocks(&s).0, before + (1 << 32) + 2);
+}
+
+// req: WIRE-002
+#[test]
 fn forged_ascending_times_cannot_ratchet_the_clocks() {
     // ruling: M4b-Q105 — the clocks after step 1 bound every merged time, so ascending times
     // cannot each move the clock 2^32 further.
