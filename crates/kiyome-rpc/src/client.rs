@@ -116,6 +116,12 @@ pub struct PoolConfig {
     pub idle_timeout: Duration,
     /// Encoder options for request headers.
     pub header_options: kiyome_codec::Options,
+    /// Bytes that replies may hold, shared by every session's streams: one permit per byte, as
+    /// [`ValueReader::with_budget`] counts them. While a reply is read it needs up to about twice
+    /// its size (the reader's buffer and the returned copy); a [`HeldReply`] then holds its size
+    /// until it is dropped. A reply the budget cannot cover fails at once with
+    /// [`ReadError::OverBudget`]. Idle streams hold no charge. `None`: no bound.
+    pub reply_budget: Option<Arc<Semaphore>>,
 }
 
 /// Why a call failed.
@@ -189,7 +195,37 @@ impl PoolConfig {
             call_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
             header_options: kiyome_codec::Options::default(),
+            reply_budget: None,
         }
+    }
+}
+
+/// A reply body that stays charged to [`PoolConfig::reply_budget`] until it is dropped.
+#[derive(Debug)]
+pub struct HeldReply {
+    body: Vec<u8>,
+    charge: Option<OwnedSemaphorePermit>,
+}
+
+impl HeldReply {
+    /// The reply body.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The bytes of the budget this reply holds; 0 without a budget.
+    #[must_use]
+    pub fn charged(&self) -> usize {
+        self.charge
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits)
+    }
+
+    /// The body; its charge is released.
+    #[must_use]
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
     }
 }
 
@@ -208,6 +244,22 @@ impl<N: Net> Pool<N> {
     /// # Errors
     /// See [`CallError`].
     pub async fn call(&self, addr: &str, method: &str, body: &[u8]) -> Result<Vec<u8>, CallError> {
+        self.call_held(addr, method, body)
+            .await
+            .map(HeldReply::into_body)
+    }
+
+    /// As [`call`](Pool::call), but the reply keeps its charge to
+    /// [`PoolConfig::reply_budget`] until it is dropped.
+    ///
+    /// # Errors
+    /// See [`CallError`].
+    pub async fn call_held(
+        &self,
+        addr: &str,
+        method: &str,
+        body: &[u8],
+    ) -> Result<HeldReply, CallError> {
         let mut sent = None;
         let call = tokio::time::timeout(
             self.cfg.call_timeout,
@@ -229,12 +281,12 @@ impl<N: Net> Pool<N> {
         method: &str,
         body: &[u8],
         sent: &mut Option<(Arc<Session>, u64)>,
-    ) -> Result<Vec<u8>, CallError> {
+    ) -> Result<HeldReply, CallError> {
         let (session, permit) = self.checkout(addr).await?;
         let idle = lock(&session.idle).pop();
         let mut stream = match idle {
             Some(stream) => stream,
-            None => session.open(self.cfg.max_value).await?,
+            None => session.open(&self.cfg).await?,
         };
         // rpc.md §2: one Seq counter for the whole session.
         let seq = session.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -259,10 +311,13 @@ impl<N: Net> Pool<N> {
             });
         }
         let body = value(&mut stream).await?;
+        // Moves the body's charge to the reply and releases the header's, so an idle stream
+        // holds none.
+        let charge = stream.take_charge(body.len());
         // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too.
         session.put_back(stream, permit);
         if head.error.is_empty() {
-            Ok(body)
+            Ok(HeldReply { body, charge })
         } else {
             Err(CallError::Remote(head.error))
         }
@@ -400,12 +455,16 @@ impl Session {
 
     /// Opens a stream. yamux sends its SYN with the first data, so an unused one costs nothing
     /// on the wire.
-    async fn open(&self, max_value: usize) -> Result<Stream, CallError> {
+    async fn open(&self, cfg: &PoolConfig) -> Result<Stream, CallError> {
         let (tx, rx) = oneshot::channel();
         let closed = || io::Error::new(io::ErrorKind::ConnectionAborted, "RPC session closed");
         self.opens.send(tx).map_err(|_| closed())?;
         let stream = rx.await.map_err(|_| closed())?;
-        Ok(ValueReader::new(stream.compat(), max_value))
+        let reader = ValueReader::new(stream.compat(), cfg.max_value);
+        Ok(match &cfg.reply_budget {
+            Some(budget) => reader.with_budget(Arc::clone(budget)),
+            None => reader,
+        })
     }
 
     /// Returns a stream after a complete call; the stream is idle before its permit is free.
