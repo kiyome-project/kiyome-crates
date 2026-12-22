@@ -29,6 +29,8 @@ pub const ACK_PAYLOAD_MAX: usize = 1400;
 /// A network coordinate (gossip.md §15.1). Distances are in seconds. On the wire it is the
 /// map `{Adjustment, Error, Height, Vec}` with float64 values (§15.3); the fields are
 /// declared in that order.
+///
+/// Deliberately exhaustive: the wire struct of §15.1 (ruling M4b-Q95).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Coordinate {

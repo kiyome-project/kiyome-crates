@@ -38,6 +38,8 @@ use crate::wire::Vsn;
 
 /// A Serf member's status (gossip.md §13.1; the values are those of the `conflictResponse`
 /// `Status` and Consul's API).
+///
+/// Deliberately exhaustive: the status value set of §13.1 (ruling M4b-Q95).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberStatus {
     /// Never listed.
@@ -139,7 +141,7 @@ const RELAY_MIN_PROTOCOL: u8 = 5; // gossip.md §13.5
 const VSN_SERF_CUR: usize = 5; // gossip.md §8.1
 const QUERY_MIN_PROTOCOL: u8 = 4; // gossip.md §13.5
 
-/// How [`Serf::query`] sends a query (gossip.md §12.2, §13.5). Build it from `Default` and
+/// How a query is sent (gossip.md §12.2, §13.5). Build it from `Default` and
 /// set the fields (ruling M4b-Q127).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -154,7 +156,7 @@ pub struct QueryParams {
     pub timeout: Option<Duration>,
 }
 
-/// A query sent by [`Serf::query`]: its `LTime` and `ID`.
+/// A query sent from here: its `LTime` and `ID`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryId {
     /// Query clock time.
@@ -176,7 +178,7 @@ pub struct QueryRequest {
     pub payload: Vec<u8>,
     /// The querying node.
     pub source_node: String,
-    /// [`Serf::respond`] is refused from this time on: receipt plus `Timeout`, or receipt for
+    /// A response is refused from this time on: receipt plus `Timeout`, or receipt for
     /// a `Timeout` of zero or below (ruling M4b-Q107). On the monotonic scale of the pool's
     /// clock (`Env::clock`), not a wall-clock time.
     pub deadline: Duration,
@@ -200,7 +202,7 @@ impl PartialEq for Responded {
 
 impl Eq for Responded {}
 
-/// An ack or response to a query sent by [`Serf::query`] (gossip.md §13.5).
+/// An ack or response to a query sent from here (gossip.md §13.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueryReply {
@@ -318,8 +320,8 @@ pub enum SerfError {
     /// `force_leave` named the local node, which leaves with `begin_leave`.
     #[error("the local node cannot be forced out; leave it instead")]
     ForceLeaveSelf,
-    /// The event or query clock is above `u64::MAX - 2^32`, where peers drop every time
-    /// (ruling M4b-Q102).
+    /// The member, event or query clock is above `u64::MAX - 2^32`, where peers drop every
+    /// time (ruling M4b-Q102).
     #[error("the clock is exhausted")]
     ClockExhausted,
     /// An encoded query over `SerfLimits::query_size` (gossip.md §13.5).
@@ -1216,7 +1218,7 @@ impl Serf {
         }
         let local = self.local_ip();
         let ip = ip_from(&h.dest_addr.ip).filter(|ip| usable(*ip, local));
-        // ruling: M4b-Q41 — port 0 names no destination.
+        // ruling: M4b-Q76 — port 0 names no destination.
         let port = u16::try_from(h.dest_addr.port).ok().filter(|p| *p != 0);
         if let Some((ip, port)) = ip.zip(port)
             && self.relay_rate.take(now)
@@ -1427,7 +1429,8 @@ impl Serf {
             return false;
         }
         if leave && self.lifecycle == Lifecycle::Alive {
-            self.join_intent(now);
+            // At the clock top no refutation is sent: peers would drop it.
+            let _ = self.join_intent(now);
             return false;
         }
         let Some(local) = self.members.get_mut(&self.name) else {
@@ -1500,7 +1503,12 @@ impl Serf {
 
     /// Sends the join intent after a successful join (gossip.md §13.3): `LTime` is the member
     /// clock, which then witnesses it; it is applied locally and queued.
-    pub fn join_intent(&mut self, now: Duration) {
+    ///
+    /// # Errors
+    /// [`SerfError::ClockExhausted`] when the member clock is above `u64::MAX - 2^32`
+    /// (ruling M4b-Q102); nothing changes.
+    pub fn join_intent(&mut self, now: Duration) -> Result<(), SerfError> {
+        self.local_intent_allowed()?;
         let j = JoinIntent {
             ltime: self.member_clock.time(),
             node: self.name.clone(),
@@ -1508,6 +1516,17 @@ impl Serf {
         self.member_clock.witness(j.ltime);
         self.on_join_intent(&j, now);
         self.intents.push(None, encode_serf(&SerfMsg::Join(j)));
+        Ok(())
+    }
+
+    /// Whether a local join or leave intent may still be sent at the member clock.
+    fn local_intent_allowed(&self) -> Result<(), SerfError> {
+        // ruling: M4b-Q102 — peers would drop a time this high, and the clock must not wrap.
+        if self.member_clock.plausible(self.member_clock.time()) {
+            Ok(())
+        } else {
+            Err(SerfError::ClockExhausted)
+        }
     }
 
     /// Starts a graceful leave (gossip.md §13.3): the local node becomes leaving, and its
@@ -1515,13 +1534,18 @@ impl Serf {
     /// alive, queued. Returns that broadcast to wait on (at most the broadcast timeout), or
     /// `None` when there is nothing to wait for. memberlist's leave and
     /// [`Serf::finish_leave`] follow.
-    pub fn begin_leave(&mut self, now: Duration) -> Option<BroadcastId> {
+    ///
+    /// # Errors
+    /// [`SerfError::ClockExhausted`] when the member clock is above `u64::MAX - 2^32`
+    /// (ruling M4b-Q102); nothing changes.
+    pub fn begin_leave(&mut self, now: Duration) -> Result<Option<BroadcastId>, SerfError> {
+        self.local_intent_allowed()?;
         self.lifecycle = Lifecycle::Leaving;
         if let Some(local) = self.members.get_mut(&self.name) {
             local.status = MemberStatus::Leaving;
         }
         let node = self.name.clone();
-        self.send_leave(node, false, now)
+        Ok(self.send_leave(node, false, now))
     }
 
     /// Ends a graceful leave after the leave propagate delay: the local node is left.
@@ -1537,7 +1561,9 @@ impl Serf {
     ///
     /// # Errors
     /// [`SerfError::ForceLeaveSelf`] for the local node, which leaves with
-    /// [`Serf::begin_leave`] (and is never pruned, ruling M4b-Q103).
+    /// [`Serf::begin_leave`] (and is never pruned, ruling M4b-Q103), and
+    /// [`SerfError::ClockExhausted`] when the member clock is above `u64::MAX - 2^32`;
+    /// nothing changes.
     pub fn force_leave(
         &mut self,
         node: &str,
@@ -1547,6 +1573,7 @@ impl Serf {
         if node == self.name {
             return Err(SerfError::ForceLeaveSelf);
         }
+        self.local_intent_allowed()?;
         Ok(self.send_leave(node.to_owned(), prune, now))
     }
 
@@ -1930,5 +1957,25 @@ mod tests {
             Err(SerfError::ClockExhausted)
         );
         assert_eq!(s.query_clock.time(), top + 1);
+    }
+
+    #[test]
+    fn local_intents_at_the_clock_ceiling_are_refused() {
+        // ruling: M4b-Q102 — as for events: no local join or leave intent above the top.
+        let top = u64::MAX - (1 << 32);
+        let mut s = serf();
+        s.member_clock.witness(top - 1);
+        s.join_intent(T).unwrap();
+        assert_eq!(s.member_clock.time(), top + 1);
+        let queued = s.intents.len();
+        assert_eq!(s.join_intent(T), Err(SerfError::ClockExhausted));
+        assert_eq!(s.begin_leave(T), Err(SerfError::ClockExhausted));
+        assert_eq!(s.lifecycle, Lifecycle::Alive);
+        assert_eq!(
+            s.force_leave("n1", false, T),
+            Err(SerfError::ClockExhausted)
+        );
+        assert_eq!(s.member_clock.time(), top + 1);
+        assert_eq!(s.intents.len(), queued);
     }
 }

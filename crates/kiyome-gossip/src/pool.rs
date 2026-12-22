@@ -333,6 +333,13 @@ impl Delegate for Waking {
     }
 }
 
+/// Runs Serf's timers when one is due.
+fn tick(s: &mut Serf, now: Duration) {
+    if s.poll_deadline().is_some_and(|t| t <= now) {
+        s.handle_timeout(now);
+    }
+}
+
 /// A finished `spawn_blocking` task's result; a panic or cancellation is an I/O error.
 async fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> io::Result<R> + Send + 'static,
@@ -452,6 +459,7 @@ impl<T: Transport> Pool<T> {
         let (tx, rx) = mpsc::channel(limits.event_stream.clamp(1, Semaphore::MAX_PERMITS));
         // Not cut at the stop token: it closes the snapshot after its last pass.
         s.tasks.spawn(Arc::clone(&s).run(tx));
+        // The snapshot rejoin runs in the background (ruling M4b-Q124).
         let rejoin = s.serf.with(|s| s.rejoin_list());
         if !rejoin.is_empty() {
             let r = Arc::clone(&s);
@@ -473,7 +481,9 @@ impl<T: Transport> Pool<T> {
     /// ends, also when this future is dropped (ruling M4b-Q128).
     ///
     /// # Errors
-    /// As [`Memberlist::join`]; [`JoinError::Stopped`] once the pool stopped (ruling M4b-Q123).
+    /// As [`Memberlist::join`]; [`JoinError::Stopped`] once the pool stopped (ruling M4b-Q123),
+    /// and [`JoinError::ClockExhausted`] when memberlist joined but the member clock is above
+    /// `u64::MAX - 2^32` (ruling M4b-Q102), so no join intent was sent.
     pub async fn join(&self, addrs: &[String]) -> Result<usize, JoinError> {
         if self.s.is_stopped() {
             return Err(JoinError::Stopped);
@@ -482,8 +492,10 @@ impl<T: Transport> Pool<T> {
         let _mark = self.s.mark_ignore_old(self.s.ignore_old_on_join);
         let r = self.s.ml.join(addrs).await;
         // ruling: M4b-Q129 — only a product join sends the join intent.
-        self.s.joined(r.is_ok(), true);
-        r
+        let sent = self.s.joined(r.is_ok(), true);
+        let n = r?;
+        sent.map_err(|_| JoinError::ClockExhausted)?;
+        Ok(n)
     }
 
     /// Leaves the pool gracefully (gossip.md §13.3, ruling M4b-Q31): the node becomes leaving
@@ -496,12 +508,14 @@ impl<T: Transport> Pool<T> {
     /// the rest of the steps; call it again to finish.
     ///
     /// # Errors
-    /// [`PoolError::Stopped`] when the pool stopped before, [`PoolError::Leave`] when it stops
+    /// [`PoolError::Stopped`] when the pool stopped before, [`PoolError::Serf`] with
+    /// [`SerfError::ClockExhausted`] when the member clock is above `u64::MAX - 2^32` (nothing
+    /// changes; ruling M4b-Q102), [`PoolError::Leave`] when it stops
     /// during memberlist's leave, and [`PoolError::Io`] when the snapshot `leave` failed (the
     /// leave still completes, and the next compaction writes it, ruling M4b-Q117).
     pub async fn leave(&self) -> Result<(), PoolError> {
         self.s.live()?;
-        let id = self.s.with_serf(Serf::begin_leave);
+        let id = self.s.with_serf(Serf::begin_leave)?;
         let written = if self.s.snapshotting {
             let snap = Arc::clone(&self.s.snapshot);
             blocking(move || {
@@ -529,7 +543,9 @@ impl<T: Transport> Pool<T> {
     /// error.
     ///
     /// # Errors
-    /// [`PoolError::Serf`] for the local node, [`PoolError::Stopped`] once the pool stopped.
+    /// [`PoolError::Serf`] for the local node or when the member clock is above
+    /// `u64::MAX - 2^32` ([`SerfError::ClockExhausted`], ruling M4b-Q102; nothing is sent),
+    /// [`PoolError::Stopped`] once the pool stopped.
     pub async fn force_leave(&self, node: &str, prune: bool) -> Result<(), PoolError> {
         self.s.live()?;
         let id = self.s.with_serf(|s, now| s.force_leave(node, prune, now))?;
@@ -576,7 +592,9 @@ impl<T: Transport> Pool<T> {
     /// Sends a user event (gossip.md §13.4); it is also delivered here.
     ///
     /// # Errors
-    /// [`PoolError::Serf`] as [`Serf::user_event`], [`PoolError::Stopped`].
+    /// [`PoolError::Serf`] with [`SerfError::EventTooLarge`] when the name plus payload, or the
+    /// encoded message, exceeds `SerfLimits::user_event_size`, or [`SerfError::ClockExhausted`]
+    /// when the event clock is above `u64::MAX - 2^32`; [`PoolError::Stopped`].
     pub fn user_event(&self, name: &str, payload: &[u8], coalesce: bool) -> Result<(), PoolError> {
         self.s.live()?;
         Ok(self
@@ -589,8 +607,10 @@ impl<T: Transport> Pool<T> {
     /// then, so the caller bounds how many run at once.
     ///
     /// # Errors
-    /// [`PoolError::Serf`] as [`Serf::query`], [`PoolError::Stopped`] once the pool stopped
-    /// (nothing is sent then).
+    /// [`PoolError::Serf`] with [`SerfError::ProtocolTooOld`] below Serf protocol 4,
+    /// [`SerfError::ClockExhausted`] when the query clock is above `u64::MAX - 2^32`, or
+    /// [`SerfError::QueryTooLarge`] for an encoded query over `SerfLimits::query_size`;
+    /// [`PoolError::Stopped`] once the pool stopped (nothing is sent then).
     pub fn query(
         &self,
         name: &str,
@@ -620,7 +640,10 @@ impl<T: Transport> Pool<T> {
     /// Answers a query from the event stream (gossip.md §13.5), sent best-effort.
     ///
     /// # Errors
-    /// [`PoolError::Serf`] as [`Serf::respond`], [`PoolError::Stopped`].
+    /// [`PoolError::Serf`] with [`SerfError::DeadlinePassed`] from `q.deadline` on,
+    /// [`SerfError::AlreadyResponded`] after a response was sent, or
+    /// [`SerfError::ResponseTooLarge`] for an encoded response over
+    /// `SerfLimits::query_response_size`; [`PoolError::Stopped`].
     pub fn respond(&self, q: &QueryRequest, payload: &[u8]) -> Result<(), PoolError> {
         self.s.live()?;
         Ok(self.s.with_serf(|s, now| s.respond(q, payload, now))?)
@@ -726,13 +749,14 @@ impl<T: Transport> Shared<T> {
 
     /// Clears the ignore-old mark after a join, and with `intent` sends the join intent after
     /// a success (gossip.md §13.3; rulings M4b-Q81, M4b-Q129).
-    fn joined(&self, ok: bool, intent: bool) {
+    fn joined(&self, ok: bool, intent: bool) -> Result<(), SerfError> {
         self.with_serf(|s, now| {
             s.set_join_ignore_old(false);
             if ok && intent {
-                s.join_intent(now);
+                s.join_intent(now)?;
             }
-        });
+            Ok(())
+        })
     }
 
     /// One serialized join exchange with `to`, named `name` (reconnect and rejoin; rulings
@@ -741,7 +765,8 @@ impl<T: Transport> Shared<T> {
         let _one = self.joins.lock().await;
         let _mark = self.mark_ignore_old(ignore_old);
         let ok = self.ml.join_addr(Some(name), to).await.is_ok();
-        self.joined(ok, false);
+        // No intent is asked for, so nothing is refused.
+        let _ = self.joined(ok, false);
         ok
     }
 
@@ -798,11 +823,7 @@ impl<T: Transport> Shared<T> {
         let mut records = Vec::new();
         let mut ticked = None;
         loop {
-            self.step(|s, now| {
-                if s.poll_deadline().is_some_and(|t| t <= now) {
-                    s.handle_timeout(now);
-                }
-            });
+            self.step(tick);
             if !self.drain(&tx, &mut records) || !self.merge_stashed(&tx, &mut records).await {
                 break;
             }
@@ -845,7 +866,7 @@ impl<T: Transport> Shared<T> {
     /// Drains what Serf produced: events into the stream (dropped and counted when it is full,
     /// ruling M4b-Q80), actions, snapshot records into `records`, and query replies to their
     /// handles; a handle whose query is done is closed. False on a lost name conflict, which
-    /// stops the pool (ruling M4b-Q88).
+    /// stops the pool (ruling M4b-Q88), and once the stop token is cancelled.
     fn drain(
         self: &Arc<Self>,
         tx: &mpsc::Sender<SerfEvent>,
@@ -890,13 +911,15 @@ impl<T: Transport> Shared<T> {
                 }
             }
         }
-        true
+        // Checked after every merge step too, so a long merge ends at shutdown.
+        !self.stop.is_cancelled()
     }
 
     /// Merges the stashed push/pull states one at a time, oldest first, each taken from the
     /// stash only when its turn comes: each is decoded without a lock,
     /// then applied in steps of 4096 entries under the Serf lock only, draining after each
-    /// step (ruling M4b-Q84). False as [`Shared::drain`].
+    /// step (ruling M4b-Q84); due Serf timers run before each step, so a long merge does not
+    /// hold them. False as [`Shared::drain`], so it ends at the stop token.
     async fn merge_stashed(
         self: &Arc<Self>,
         tx: &mpsc::Sender<SerfEvent>,
@@ -913,7 +936,10 @@ impl<T: Transport> Shared<T> {
             };
             drop(state);
             loop {
-                let done = self.step(|s, now| s.state_merge_step(&mut m, now));
+                let done = self.step(|s, now| {
+                    tick(s, now);
+                    s.state_merge_step(&mut m, now)
+                });
                 if !self.drain(tx, records) {
                     return false;
                 }

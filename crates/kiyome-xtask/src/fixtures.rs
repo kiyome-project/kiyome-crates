@@ -781,7 +781,7 @@ fn confined(root: &Path, file: &str) -> Result<std::path::PathBuf> {
 }
 
 /// A streamed body as recorded: `{"stream": [<line>, …]}`, each line as
-/// [`parse_body`] reads it, a frame's `Events` sorted by `Topic`, `Type`
+/// `parse_body` reads it, a frame's `Events` sorted by `Topic`, `Type`
 /// and `Key` (their order within a frame differs between runs).
 #[must_use]
 pub fn stream_body(bytes: &[u8]) -> Value {

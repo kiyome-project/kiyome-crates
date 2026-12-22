@@ -33,7 +33,7 @@ die() {
 }
 
 usage() {
-    sed -n '5,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '5,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Read `key = "value"` from a flat TOML file.

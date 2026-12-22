@@ -10,14 +10,16 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kiyome_core::Env;
 use kiyome_gossip::{
-    Delegate, Framing, JoinError, Keyring, KeyringHandle, Limits, Memberlist, MemberlistConfig,
-    MetaError, SecretKey, TokioTransport, Transport,
+    Delegate, EventStream, Framing, JoinError, Keyring, KeyringHandle, Limits, Memberlist,
+    MemberlistConfig, MetaError, Pool, PoolConfig, PoolKeyring, QueryHandle, SecretKey,
+    TokioTransport, Transport,
 };
 use support::{VSN, test_lan};
 use tokio_util::sync::CancellationToken;
@@ -82,4 +84,48 @@ fn framing_new_holds_the_section_9_1_defaults() {
     // gossip.md §9.1: both verification flags on, compression on.
     assert!(f.verify_incoming && f.verify_outgoing && f.compression);
     assert_eq!(f.limits, Limits::default());
+}
+
+fn send_sync<T: Send + Sync>() {}
+fn is_send<T: Send>(_: &T) {}
+
+type Udp = <TokioTransport as Transport>::Udp;
+type Listener = <TokioTransport as Transport>::Listener;
+
+// req: ARC-6
+#[test]
+fn pool_types_and_futures_are_send() {
+    send_sync::<Pool<TokioTransport>>();
+    send_sync::<PoolKeyring>();
+    send_sync::<EventStream>();
+    send_sync::<QueryHandle>();
+    // Never called: the closure only makes the compiler check each future's type.
+    let _ = |udp: Udp,
+             listener: Listener,
+             cfg: PoolConfig,
+             env: Env,
+             pool: Pool<TokioTransport>,
+             ring: PoolKeyring,
+             key: SecretKey,
+             events: &mut EventStream,
+             query: &mut QueryHandle| {
+        is_send(&Pool::start(
+            TokioTransport,
+            udp,
+            listener,
+            cfg,
+            env,
+            CancellationToken::new(),
+        ));
+        is_send(&pool.join(&[]));
+        is_send(&pool.leave());
+        is_send(&pool.force_leave("n", false));
+        is_send(&pool.set_tags(BTreeMap::new()));
+        is_send(&ring.use_key(&key));
+        is_send(&ring.remove(&key));
+        is_send(&ring.install(key));
+        is_send(&events.recv());
+        is_send(&query.next());
+        is_send(&pool.shutdown());
+    };
 }

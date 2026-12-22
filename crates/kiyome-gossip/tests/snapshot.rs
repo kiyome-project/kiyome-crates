@@ -627,7 +627,7 @@ fn query_below_the_minimum_time_is_dropped() {
 fn serf_without_a_snapshot_records_nothing() {
     let mut s = bare();
     ml(&mut s, MemberEvent::Join, "n1", 2);
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     s.on_message(&user_event(5), S);
     assert_eq!(s.poll_snapshot(), None);
 }
@@ -640,7 +640,7 @@ fn serf_emits_records_for_member_events_and_clock_increases() {
     ml(&mut s, MemberEvent::Join, "n1", 2);
     assert_eq!(drain(&mut s), [alive("n1", "10.0.0.2:7000")]);
     // gossip.md §14: the member clock minus 1, when above the last written.
-    s.join_intent(S);
+    s.join_intent(S).unwrap();
     let (member, _, _) = clocks(&s);
     assert_eq!(drain(&mut s), [SnapshotRecord::Clock(member - 1)]);
     ml(&mut s, MemberEvent::Leave, "n1", 2);
