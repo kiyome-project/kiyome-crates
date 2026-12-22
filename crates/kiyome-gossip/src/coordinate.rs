@@ -198,6 +198,7 @@ pub struct CoordinateClient {
     /// The last RTT samples per node, in seconds (§15.4 step 1).
     filters: BTreeMap<String, VecDeque<f64>>,
     resets: u64,
+    rejected: u64,
 }
 
 impl CoordinateClient {
@@ -205,8 +206,8 @@ impl CoordinateClient {
     /// M4b-Q82).
     #[must_use]
     pub fn new(mut cfg: CoordinateConfig, rng: Arc<dyn Rng>) -> Self {
-        // ruling: a window or filter of 0 is taken as 1, so neither can divide by zero or
-        // index an empty ring; no protocol fact involved.
+        // ruling: M4b-Q120 — a window or filter of 0 is taken as 1, so neither can divide by
+        // zero or index an empty ring.
         cfg.adjustment_window = cfg.adjustment_window.max(1);
         cfg.latency_filter = cfg.latency_filter.max(1);
         let origin = Coordinate::origin(&cfg);
@@ -217,6 +218,7 @@ impl CoordinateClient {
             ring_at: 0,
             filters: BTreeMap::new(),
             resets: 0,
+            rejected: 0,
             rng,
             cfg,
         }
@@ -234,6 +236,13 @@ impl CoordinateClient {
         self.resets
     }
 
+    /// How many samples [`update`](Self::update) rejected (gossip.md §15.4; ruling
+    /// M4b-Q121).
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
     /// Drops `node`'s latency filter (ruling M4b-Q82).
     pub fn forget(&mut self, node: &str) {
         self.filters.remove(node);
@@ -243,41 +252,51 @@ impl CoordinateClient {
     ///
     /// # Errors
     /// A coordinate with another dimensionality, a non-finite value or a negative `Error` or
-    /// `Height`, or an RTT above [`MAX_RTT`]; nothing changes.
+    /// `Height`, or an RTT above [`MAX_RTT`]; nothing changes but [`rejected`](Self::rejected),
+    /// which rises (ruling M4b-Q121).
     pub fn update(
         &mut self,
         node: &str,
         other: &Coordinate,
         rtt: Duration,
     ) -> Result<&Coordinate, CoordinateError> {
-        if other.vec.len() != self.cfg.dimensionality {
-            return Err(CoordinateError::Dimension {
-                expected: self.cfg.dimensionality,
-                got: other.vec.len(),
-            });
-        }
-        // ruling: a negative Error or Height is rejected like a non-finite value: §15.4
-        // never produces one, and a negative Error would push the weight above 1 and the
-        // local error below 0 with every value finite; no protocol fact involved.
-        if !other.is_finite() || other.error < 0.0 || other.height < 0.0 {
-            return Err(CoordinateError::Invalid);
-        }
-        if rtt > MAX_RTT {
-            return Err(CoordinateError::Rtt(rtt));
+        if let Err(e) = self.check(other, rtt) {
+            self.rejected = self.rejected.saturating_add(1);
+            return Err(e);
         }
         let r = self.filter(node, rtt.as_secs_f64());
         self.vivaldi(other, r);
         self.adjust(other, r);
         self.gravity();
         if !self.coord.is_finite() {
-            // §15.4 step 5; the ring is reset too, or a non-finite sample in it would keep
-            // every later adjustment non-finite.
+            // §15.4 step 5. ruling: M4b-Q119 — the ring is reset too, or a non-finite sample
+            // in it would keep every later adjustment non-finite.
             self.coord = self.origin.clone();
             self.ring.fill(0.0);
             self.ring_at = 0;
             self.resets = self.resets.saturating_add(1);
         }
         Ok(&self.coord)
+    }
+
+    /// The rejections of gossip.md §15.4.
+    fn check(&self, other: &Coordinate, rtt: Duration) -> Result<(), CoordinateError> {
+        if other.vec.len() != self.cfg.dimensionality {
+            return Err(CoordinateError::Dimension {
+                expected: self.cfg.dimensionality,
+                got: other.vec.len(),
+            });
+        }
+        // ruling: M4b-Q118 — a negative Error or Height is rejected like a non-finite value:
+        // §15.4 never produces one, and a negative Error would push the local error below 0
+        // with every value finite.
+        if !other.is_finite() || other.error < 0.0 || other.height < 0.0 {
+            return Err(CoordinateError::Invalid);
+        }
+        if rtt > MAX_RTT {
+            return Err(CoordinateError::Rtt(rtt));
+        }
+        Ok(())
     }
 
     /// §15.4 step 1: keeps the last samples of `node` and returns the element at `len / 2` of

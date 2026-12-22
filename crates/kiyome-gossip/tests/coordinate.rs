@@ -214,6 +214,10 @@ fn update_rejects_bad_rtt_and_foreign_dimensions() {
     neg.height = -1.0;
     assert!(c.update("n1", &neg, 10 * MS).is_err());
     assert_eq!(c.get(), &before);
+    // ruling: M4b-Q121 — every rejection counts: 1 RTT, 1 dimension, 12 non-finite, 2
+    // negative.
+    assert_eq!(c.rejected(), 16);
+    assert_eq!(c.resets(), 0);
     // A rejected sample does not enter the latency filter: the next one is used alone.
     let mut fresh = client(1);
     c.update("n1", &origin(), 10 * S).unwrap();
@@ -221,6 +225,26 @@ fn update_rejects_bad_rtt_and_foreign_dimensions() {
     assert_eq!(c.get(), fresh.get());
     c.update("n2", &origin(), Duration::ZERO).unwrap();
     assert!(is_sane(c.get()));
+}
+
+// req: CAT-003
+#[test]
+fn one_update_matches_the_section_15_4_formulas() {
+    // gossip.md §15.4: the origin samples n1 at [0.01, 0, ...] (E 1.5, A 0, H 1e-5) at 30 ms;
+    // golden values from an independent transcription of §15.
+    let mut c = client(1);
+    let other = at(&[0.01]);
+    let got = c.update("n1", &other, 30 * MS).unwrap().clone();
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-14;
+    assert!(close(got.vec[0], -0.002_497_499_610_744_823_5), "{got:?}");
+    assert!(got.vec[1..].iter().all(|v| *v == 0.0), "{got:?}");
+    assert!(close(got.error, 1.395_75), "{got:?}");
+    assert!(
+        close(got.adjustment, 0.000_436_937_624_999_999_9),
+        "{got:?}"
+    );
+    assert!(close(got.height, 1.499_499_610_433_108_1e-5), "{got:?}");
+    assert_eq!((c.resets(), c.rejected()), (0, 0));
 }
 
 // req: CAT-003
@@ -458,15 +482,16 @@ fn serf_attaches_and_caches_coordinates() {
         d.with(|s| s.coordinate_of("n0")),
         Some(d.with(|s| s.coordinate()))
     );
-    // Bound: only members of the Serf table are cached.
+    // Bound: only members of the Serf table are sampled and cached.
+    let before = d.with(|s| s.coordinate());
     d.notify_ping_complete(
         &member("stranger", 9, MemberState::Alive),
         5 * MS,
         &captured_payload(),
     );
     assert_eq!(d.with(|s| s.coordinate_of("stranger")), None);
+    assert_eq!(d.with(|s| s.coordinate()), before);
     // A hostile payload changes nothing.
-    let before = d.with(|s| s.coordinate());
     let mut nan = origin();
     nan.vec[0] = f64::NAN;
     d.notify_ping_complete(&n1, 5 * MS, &encode_ack_payload(&nan));
