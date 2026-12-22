@@ -32,6 +32,7 @@ pub type Reply = Result<Vec<u8>, ErrorReply>;
 /// An error reply: the `Error` text in the response header and the empty map as the body
 /// (`rpc.md` §3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ErrorReply {
     /// The `Error` text.
     pub text: String,
@@ -74,7 +75,7 @@ pub struct BodyDeadline {
     /// The time from the end of the header to the end of the body.
     pub after: Duration,
     /// The `Error` text replied when it passes; the stream is then half-closed.
-    pub error: String,
+    pub text: String,
 }
 
 /// The product's method table and handlers.
@@ -146,8 +147,13 @@ pub struct SessionConfig {
     pub body_deadline: Option<BodyDeadline>,
     /// Drains the session once cancelled, as when the listener stops (pass
     /// [`Conn::draining`](crate::Conn::draining); ruling: M4c-Q5). A stream waiting for a request
-    /// header is half-closed at once, a stream in a call right after its reply. A stream opened
-    /// after that is reset unread. The session ends once no call is in progress. Default: `None`.
+    /// header is half-closed at once, a stream in a call right after its reply. A stream that has
+    /// its header but not yet its body counts as in a call: it waits up to
+    /// [`body_deadline`](Self::body_deadline), or for ever without one, until the listener's
+    /// drain cuts it. A stream opened after that is reset unread. The session ends once no call
+    /// is in progress. Used without the listener, a draining session sets no time limit of its
+    /// own: not on a router call, and not in the final close on a peer that does not read.
+    /// Default: `None`.
     pub draining: Option<CancellationToken>,
     /// Encoder options for response headers. Default: [`kiyome_codec::Options::default`].
     pub header_options: kiyome_codec::Options,
@@ -251,7 +257,8 @@ pub enum SessionError {
 /// of the [module docs](self). Opening more than `max_streams` streams ends the session, and so
 /// does `idle_timeout` without an open stream; both return `Ok(())`. A drained session
 /// ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
-/// session ends, every stream task has ended.
+/// session returns normally, every stream task has ended. When the future is dropped (the
+/// listener cuts a session), its stream tasks are aborted and finish dropping shortly after.
 ///
 /// # Errors
 /// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
@@ -400,7 +407,7 @@ where
             let body = match &deadline {
                 Some(d) => tokio::time::timeout(d.after, values.next())
                     .await
-                    .map_err(|_| ErrorReply::end(d.error.clone())),
+                    .map_err(|_| ErrorReply::end(d.text.clone())),
                 None => Ok(values.next().await),
             };
             let reply = match body {

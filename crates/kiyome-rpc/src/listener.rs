@@ -182,7 +182,8 @@ struct Ctx<R, H, F> {
 /// Accept errors are reported, then the loop backs off (5 ms, doubling to 1 s) and keeps
 /// listening. Stopping closes the listener and cancels every [`Conn::draining`], waits up to
 /// [`ListenerConfig::drain`] for the connection tasks to end, then cuts the rest; every
-/// connection task has ended before this returns. Dropping the future (or a panic in `report`)
+/// connection task has ended before this returns. The stream tasks of a cut session are
+/// aborted, not awaited: they finish dropping shortly after this returns. Dropping the future (or a panic in `report`)
 /// cuts them at once.
 ///
 /// `report` is called inline: in the accept loop for accept errors and cap refusals, and on the
