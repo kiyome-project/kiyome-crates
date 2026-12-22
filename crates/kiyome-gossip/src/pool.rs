@@ -354,7 +354,7 @@ impl<T: Transport> Pool<T> {
     /// 1. checks `cfg.serf` and loads the keyring file, whose keys follow those of
     ///    `cfg.memberlist.framing`, so a configured key stays primary (gossip.md §8.5);
     /// 2. opens the snapshot and restores it (gossip.md §14), in `spawn_blocking`;
-    /// 3. starts memberlist with the encoded tags as its meta and a [`SerfDelegate`];
+    /// 3. starts memberlist with the encoded tags as its meta and the Serf delegate;
     /// 4. spawns the Serf loop, and a task that joins the snapshot's alive members in random
     ///    order until one join succeeds, without ignoring old events (§13.6, ruling M4b-Q81).
     ///
