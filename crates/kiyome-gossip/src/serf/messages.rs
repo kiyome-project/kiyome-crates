@@ -290,6 +290,7 @@ pub fn encode_conflict_response(record: Option<&MemberRecord>) -> Vec<u8> {
 #[must_use]
 pub fn decode_conflict_response(buf: &[u8]) -> Option<Option<MemberRecord>> {
     match buf.split_first() {
+        // Trailing bytes after the record or nil are ignored, as for every body (M4b-Q18).
         Some((&CONFLICT_RESPONSE, body)) => partial(body).ok().map(|(r, _)| r),
         _ => None,
     }

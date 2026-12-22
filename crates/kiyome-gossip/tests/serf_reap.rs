@@ -316,7 +316,7 @@ fn uncounted_conflict_replies_take_no_slot() {
     assert_eq!(
         actions(&mut s),
         vec![SerfAction::Shutdown],
-        "0 of 1 counted"
+        "0 of 1 matching"
     );
 }
 
