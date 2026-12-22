@@ -46,6 +46,13 @@
       ],
       "groupName": "github actions",
       "automerge": false
+    },
+    {
+      "description": "UI: htmx stays on 4.x (npm `latest` is still 2.x; 4 is published under `next`).",
+      "matchPackageNames": [
+        "htmx.org"
+      ],
+      "allowedVersions": "4.x"
     }
   ],
   "customManagers": [
