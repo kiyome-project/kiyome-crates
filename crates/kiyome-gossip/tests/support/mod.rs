@@ -1,13 +1,14 @@
-//! Shared helpers for the memberlist tests: the §9.1 LAN timings, a recording delegate, a
-//! switchboard that moves `Transmit::Packet` bytes between cores at zero latency, and turmoil
-//! clusters of the async shell with a fixed one-tick link latency.
+//! Shared helpers for the gossip tests: the §9.1 LAN and §9.2 Serf timings, a recording delegate,
+//! a switchboard (`Board`) that moves `Transmit::Packet` bytes between cores at zero latency, and
+//! turmoil clusters of the async shell and of the `Pool` with a fixed one-tick link latency.
 
 #![allow(dead_code)] // each test binary uses a part
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,12 @@ use std::time::Duration;
 use kiyome_core::{Clock, Env, SystemClock};
 use kiyome_gossip::internals::frame::Framing;
 use kiyome_gossip::internals::members::{Member, MemberEvent, MemberState};
-use kiyome_gossip::internals::serf::SerfTimings;
 use kiyome_gossip::internals::wire::{self, Ack, Alive, Msg, Vsn};
 use kiyome_gossip::internals::{Core, Transmit};
-use kiyome_gossip::{Delegate, Memberlist, MemberlistConfig, Timings, Transport};
+use kiyome_gossip::{
+    Delegate, MemberStatus, Memberlist, MemberlistConfig, MergeCheck, Pool, PoolConfig, SerfConfig,
+    SerfEvent, SerfLimits, SerfMember, SerfTimings, Timings, Transport,
+};
 use kiyome_testkit::{FakeClock, SeededRng, SeqIdGen};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -204,7 +207,7 @@ pub struct Sent {
 
 /// A switchboard. Packets between cores arrive at once; a packet to an address in `fakes`
 /// has every ping in it acked with an empty payload; other packets vanish.
-pub struct Pool<D: Delegate = Recorder> {
+pub struct Board<D: Delegate = Recorder> {
     pub clock: FakeClock,
     pub framing: Framing,
     pub nodes: Vec<Node<D>>,
@@ -213,14 +216,14 @@ pub struct Pool<D: Delegate = Recorder> {
     pub log: Vec<Sent>,
 }
 
-impl Pool<Recorder> {
+impl Board<Recorder> {
     /// `n` cores named `n0`, `n1`, … at `addr(1)`, `addr(2)`, …
     #[must_use]
     pub fn new(n: u8, seed: u64) -> Self {
         Self::with(n, seed, &plain(), |_| {})
     }
 
-    /// As [`Pool::new`], with `framing` for every node and `tweak` applied to each config.
+    /// As [`Board::new`], with `framing` for every node and `tweak` applied to each config.
     #[must_use]
     pub fn with(
         n: u8,
@@ -232,8 +235,8 @@ impl Pool<Recorder> {
     }
 }
 
-impl<D: Delegate> Pool<D> {
-    /// As [`Pool::with`], with node `i`'s delegate from `make(i, clock)`.
+impl<D: Delegate> Board<D> {
+    /// As [`Board::with`], with node `i`'s delegate from `make(i, clock)`.
     #[must_use]
     pub fn build(
         n: u8,
@@ -874,6 +877,364 @@ impl Cluster<'_> {
     }
 
     /// The names of members `who`.
+    pub fn names(&self, who: &[usize]) -> BTreeSet<String> {
+        who.iter().map(|&i| self.peers[i].name.clone()).collect()
+    }
+}
+
+// ---- turmoil clusters of the Pool ----
+
+pub type P = Pool<TurmoilTransport>;
+type PoolJob = Box<dyn FnOnce(Arc<P>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+type Jobs = mpsc::UnboundedSender<Option<PoolJob>>;
+
+/// `{k: v}` from pairs.
+#[must_use]
+pub fn tags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// How one pool starts.
+#[derive(Clone)]
+pub struct PoolSpec {
+    pub name: String,
+    pub host: String,
+    pub seed: u64,
+    pub tags: BTreeMap<String, String>,
+    pub serf: SerfTimings,
+    pub limits: SerfLimits,
+    pub snapshot: Option<PathBuf>,
+    pub keyring: Option<PathBuf>,
+    pub merge_check: Option<MergeCheck>,
+    /// Every query that applies here is answered with this payload.
+    pub respond: Option<Vec<u8>>,
+    /// At the end, drop the pool instead of calling `shutdown`.
+    pub drop_pool: bool,
+}
+
+impl PoolSpec {
+    /// Pool `name` on host `name`: plain framing, the §9.1 LAN and §9.2 Serf timings.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            host: name.into(),
+            seed: 0,
+            tags: BTreeMap::new(),
+            serf: test_serf(),
+            limits: SerfLimits::default(),
+            snapshot: None,
+            keyring: None,
+            merge_check: None,
+            respond: None,
+            drop_pool: false,
+        }
+    }
+}
+
+/// What a pool host shares with the test.
+#[derive(Clone)]
+pub struct PoolPeer {
+    pub name: String,
+    pub host: String,
+    pub transport: TurmoilTransport,
+    /// Every event read from the stream, with the time it was read.
+    pub events: Arc<Mutex<Vec<(Duration, SerfEvent)>>>,
+    /// While false, the event stream is not read.
+    pub drain: Arc<AtomicBool>,
+    /// The stream returned `None`.
+    pub stream_ended: Arc<AtomicBool>,
+    /// `members()`, refreshed every tick.
+    pub view: Arc<Mutex<Vec<SerfMember>>>,
+    pub tasks_before: Arc<AtomicUsize>,
+    pub tasks_after: Arc<AtomicUsize>,
+    /// The UDP and TCP ports bound again after the pool ended.
+    pub rebound: Arc<AtomicBool>,
+    jobs: Arc<Mutex<Jobs>>,
+    rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Option<PoolJob>>>>>,
+}
+
+impl PoolPeer {
+    pub fn member(&self, name: &str) -> Option<SerfMember> {
+        self.view
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+    }
+
+    pub fn status_of(&self, name: &str) -> Option<MemberStatus> {
+        self.member(name).map(|m| m.status)
+    }
+
+    /// The events read so far that `f` selects.
+    pub fn events_where(&self, f: impl Fn(&SerfEvent) -> bool) -> Vec<(Duration, SerfEvent)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, e)| f(e))
+            .cloned()
+            .collect()
+    }
+
+    fn start(
+        &self,
+        spec: &PoolSpec,
+        tick: Duration,
+    ) -> impl Future<Output = turmoil::Result> + use<> {
+        let (p, spec) = (self.clone(), spec.clone());
+        async move {
+            let advertise = SocketAddr::new(turmoil::lookup(spec.host.as_str()), PORT);
+            let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await?;
+            let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
+            let ml = MemberlistConfig::new(
+                spec.name.clone(),
+                advertise,
+                test_lan(),
+                plain(),
+                VSN,
+                Vec::new(),
+            )?;
+            let mut serf_cfg = SerfConfig::new(spec.tags.clone(), spec.serf)?;
+            serf_cfg.limits = spec.limits;
+            let mut cfg = PoolConfig::new(ml, serf_cfg);
+            cfg.snapshot_path = spec.snapshot.clone();
+            cfg.keyring_path = spec.keyring.clone();
+            cfg.merge_check = spec.merge_check.clone();
+            let env = Env::new(
+                Arc::new(SystemClock::new()),
+                Arc::new(SeededRng::new(spec.seed)),
+                Arc::new(SeqIdGen::default()),
+            );
+            p.tasks_before.store(alive_tasks(), Ordering::SeqCst);
+            let (pool, mut stream) = Pool::start(
+                p.transport.clone(),
+                udp,
+                listener,
+                cfg,
+                env,
+                CancellationToken::new(),
+            )
+            .await?;
+            let pool = Arc::new(pool);
+            let mut rx = p.rx.lock().unwrap().take().expect("one receiver per start");
+            let jobs = async {
+                while let Some(Some(job)) = rx.recv().await {
+                    job(pool.clone()).await;
+                }
+            };
+            let events = async {
+                loop {
+                    if !p.drain.load(Ordering::SeqCst) {
+                        tokio::time::sleep(tick).await;
+                        continue;
+                    }
+                    let Some(ev) = stream.recv().await else {
+                        break;
+                    };
+                    if let (Some(payload), SerfEvent::Query(q)) = (&spec.respond, &ev) {
+                        let _ = pool.respond(q, payload);
+                    }
+                    let at = turmoil::sim_elapsed().unwrap_or_default();
+                    p.events.lock().unwrap().push((at, ev));
+                }
+                p.stream_ended.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            };
+            let monitor = async {
+                loop {
+                    *p.view.lock().unwrap() = pool.members();
+                    tokio::time::sleep(tick).await;
+                }
+            };
+            tokio::select! {
+                () = jobs => {}
+                () = events => {}
+                () = monitor => {}
+            }
+            let pool = Arc::into_inner(pool).expect("no job holds the pool");
+            if spec.drop_pool {
+                drop(pool);
+                for _ in 0..1000 {
+                    if alive_tasks() == p.tasks_before.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(tick).await;
+                }
+            } else {
+                pool.shutdown().await;
+            }
+            p.tasks_after.store(alive_tasks(), Ordering::SeqCst);
+            // The stream ends once the pool stopped, after the events it still holds.
+            let drained = async { while stream.recv().await.is_some() {} };
+            let ended = tokio::time::timeout(S, drained).await.is_ok();
+            p.stream_ended.store(ended, Ordering::SeqCst);
+            let udp = turmoil::net::UdpSocket::bind(("0.0.0.0", PORT)).await;
+            let tcp = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await;
+            p.rebound
+                .store(udp.is_ok() && tcp.is_ok(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+}
+
+/// A turmoil simulation of pools, stepped by the test.
+pub struct PoolCluster<'a> {
+    pub sim: turmoil::Sim<'a>,
+    pub peers: Vec<PoolPeer>,
+    tick: Duration,
+}
+
+impl PoolCluster<'_> {
+    /// An empty cluster stepping `tick` at a time, with every link `tick` long.
+    pub fn new(tick: Duration) -> Self {
+        Self {
+            sim: Cluster::new(tick).sim,
+            peers: Vec::new(),
+            tick,
+        }
+    }
+
+    /// `n` pools `n0`, `n1`, … with `tweak` applied to each spec.
+    pub fn with(n: usize, tick: Duration, mut tweak: impl FnMut(&mut PoolSpec)) -> Self {
+        let mut c = Self::new(tick);
+        for i in 0..n {
+            let mut spec = PoolSpec {
+                seed: i as u64,
+                ..PoolSpec::new(&format!("n{i}"))
+            };
+            tweak(&mut spec);
+            c.add(spec);
+        }
+        c
+    }
+
+    /// Adds a pool host; it starts at the next step. Returns its index.
+    pub fn add(&mut self, spec: PoolSpec) -> usize {
+        let (jobs, rx) = mpsc::unbounded_channel();
+        let peer = PoolPeer {
+            name: spec.name.clone(),
+            host: spec.host.clone(),
+            transport: TurmoilTransport::default(),
+            events: Arc::default(),
+            drain: Arc::new(AtomicBool::new(true)),
+            stream_ended: Arc::default(),
+            view: Arc::default(),
+            tasks_before: Arc::default(),
+            tasks_after: Arc::default(),
+            rebound: Arc::default(),
+            jobs: Arc::new(Mutex::new(jobs)),
+            rx: Arc::new(Mutex::new(Some(rx))),
+        };
+        let (shared, tick, host) = (peer.clone(), self.tick, spec.host.clone());
+        self.sim
+            .host(host.as_str(), move || shared.start(&spec, tick));
+        self.peers.push(peer);
+        self.peers.len() - 1
+    }
+
+    /// Simulated time so far.
+    pub fn now(&self) -> Duration {
+        self.sim.elapsed()
+    }
+
+    pub fn step(&mut self) {
+        self.sim.step().unwrap();
+    }
+
+    pub fn run_for(&mut self, d: Duration) {
+        let end = self.now() + d;
+        while self.now() < end {
+            self.step();
+        }
+    }
+
+    /// Steps until `pred` holds or `limit` of simulated time passes; returns the time it
+    /// first held.
+    pub fn run_until(&mut self, limit: Duration, pred: impl Fn(&Self) -> bool) -> Option<Duration> {
+        let end = self.now() + limit;
+        loop {
+            if pred(self) {
+                return Some(self.now());
+            }
+            if self.now() >= end {
+                return None;
+            }
+            self.step();
+        }
+    }
+
+    /// Runs `f` on pool `i`'s host and steps until it returns.
+    pub fn call<R, F, Fut>(&mut self, i: usize, f: F) -> R
+    where
+        R: Send + 'static,
+        F: FnOnce(Arc<P>) -> Fut + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+    {
+        let (tx, mut rx) = oneshot::channel();
+        let job: PoolJob = Box::new(move |p| {
+            Box::pin(async move {
+                let _ = tx.send(f(p).await);
+            })
+        });
+        self.peers[i].jobs.lock().unwrap().send(Some(job)).unwrap();
+        loop {
+            match rx.try_recv() {
+                Ok(r) => return r,
+                Err(oneshot::error::TryRecvError::Empty) => self.step(),
+                Err(e) => panic!("pool {i} dropped the call: {e}"),
+            }
+        }
+    }
+
+    /// Joins pool `i` to `addrs`.
+    pub fn join(&mut self, i: usize, addrs: &[&str]) -> Result<usize, kiyome_gossip::JoinError> {
+        let addrs: Vec<String> = addrs.iter().map(|a| (*a).to_owned()).collect();
+        self.call(i, move |p| async move { p.join(&addrs).await })
+    }
+
+    /// Joins every pool but the first to the first one's host.
+    pub fn join_all_to_first(&mut self) {
+        let seed = self.peers[0].host.clone();
+        for i in 1..self.peers.len() {
+            self.join(i, &[seed.as_str()]).unwrap();
+        }
+    }
+
+    /// Restarts pool `i`'s host without a shutdown, as after a crash.
+    pub fn restart(&mut self, i: usize) {
+        let (jobs, rx) = mpsc::unbounded_channel();
+        *self.peers[i].jobs.lock().unwrap() = jobs;
+        *self.peers[i].rx.lock().unwrap() = Some(rx);
+        let host = self.peers[i].host.clone();
+        self.sim.bounce(host.as_str());
+    }
+
+    /// Ends pool `i` (shutdown, or drop with `drop_pool`) and steps until its host is done.
+    pub fn shutdown(&mut self, i: usize) {
+        self.peers[i].jobs.lock().unwrap().send(None).unwrap();
+        let host = self.peers[i].host.clone();
+        while self.sim.is_host_running(host.as_str()) {
+            self.step();
+        }
+    }
+
+    /// Whether every pool in `who` lists exactly `names`, all alive.
+    pub fn all_alive(&self, who: &[usize], names: &BTreeSet<String>) -> bool {
+        who.iter().all(|&i| {
+            let view = self.peers[i].view.lock().unwrap();
+            view.len() == names.len()
+                && view
+                    .iter()
+                    .all(|m| m.status == MemberStatus::Alive && names.contains(&m.name))
+        })
+    }
+
+    /// The names of pools `who`.
     pub fn names(&self, who: &[usize]) -> BTreeSet<String> {
         who.iter().map(|&i| self.peers[i].name.clone()).collect()
     }

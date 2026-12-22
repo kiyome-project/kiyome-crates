@@ -1,8 +1,9 @@
-//! Gossip membership: the memberlist wire, failure detection and dissemination
-//! (unsu `docs/protocol/gossip.md`).
+//! Gossip membership: the memberlist wire, failure detection and dissemination, and Serf with
+//! its snapshot file and Vivaldi coordinates (unsu `docs/protocol/gossip.md`).
 //!
-//! The product passes every product value (node name, timings, tags, label, keys); this crate
-//! holds no product constant. [`Limits`] defaults to the library limits of §8.7,
+//! Products run a [`Pool`]: Serf over a [`Memberlist`]. The product passes every product value
+//! (node name, timings, tags, label, keys); this crate holds no product constant. [`Limits`]
+//! and [`SerfLimits`] default to the library limits of §8.7 and §9.2 and the plan's rulings,
 //! which both products share.
 //!
 //! # Accepted risks
@@ -152,6 +153,21 @@
 //!   can pick a shorter stay but not an unbounded one; the local node is never reaped. A
 //!   reconnect asks the `Pool` to join a failed member's last address, at most once per
 //!   reconnect interval.
+//! - **Serf forgery** (gossip.md §12–§13, ruling M4b-Q83). In a plaintext pool anyone can forge
+//!   join and leave intents, user events, queries, responses and `_serf_conflict` responses;
+//!   a forged conflict response can shut a node down. The bullets above bound what each
+//!   forgery costs; gossip encryption with `verify_incoming` is the defence.
+//! - **Network coordinates** (gossip.md §15.4, ruling M4b-Q121). In a plaintext pool any member
+//!   can move or reset another node's network coordinate (gossip.md §15.4 has no magnitude
+//!   bound; a finite huge remote coordinate forces a step-5 reset, and a node holding a huge
+//!   coordinate for one probe interval can make the peers that ping it reset once).
+//!   Coordinates are advisory RTT estimates; gossip encryption is the defence.
+//! - **Pool event stream** (ruling M4b-Q80). [`Pool`]'s [`EventStream`] holds
+//!   `SerfLimits::event_stream` (4096) events; when the product reads too slowly, new events
+//!   are dropped and counted ([`Pool::dropped_events`]), so a slow reader never stalls gossip
+//!   but can miss events; [`Pool::members`] stays the source of truth. Each running
+//!   [`Pool::query`] holds up to `query_responses` replies until its timeout, so the product
+//!   bounds how many queries run at once.
 
 mod awareness;
 mod config;
@@ -162,6 +178,7 @@ mod limits;
 mod lzw;
 mod memberlist;
 mod members;
+mod pool;
 mod queue;
 mod serf;
 mod suspicion;
@@ -169,6 +186,7 @@ mod transport;
 mod wire;
 
 pub use config::{ConfigError, MemberlistConfig, Timings};
+pub use coordinate::{Coordinate, distance};
 pub use frame::{Framing, Label, LabelError};
 pub use keyring::{
     KeyError, Keyring, KeyringError, KeyringFileError, KeyringHandle, SecretKey, read_keyring_file,
@@ -177,6 +195,12 @@ pub use keyring::{
 pub use limits::Limits;
 pub use memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, StartError};
 pub use members::{Member, MemberEvent};
+pub use pool::{EventStream, Pool, PoolConfig, PoolError, PoolKeyring, QueryHandle};
+pub use serf::{
+    Filter, MemberStatus, MergeCheck, QueryParams, QueryReply, QueryRequest, SerfConfig,
+    SerfConfigError, SerfError, SerfEvent, SerfLimits, SerfMember, SerfTimings, TagsError,
+    UserEventInfo,
+};
 pub use transport::{TokioTransport, Transport};
 pub use wire::{MemberState, Vsn};
 

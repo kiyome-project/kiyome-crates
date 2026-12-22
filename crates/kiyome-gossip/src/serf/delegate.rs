@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use kiyome_core::Clock;
 
-use super::state::Serf;
+use super::state::{Serf, SerfMember};
 use crate::memberlist::Delegate;
 use crate::members::{Member, MemberEvent};
+
+/// The product's check of the members a join would merge (gossip.md §10.10 merge step 2): each
+/// peer as a [`SerfMember`], alive, tags decoded. An `Err` refuses the join with its reason.
+pub type MergeCheck = Arc<dyn Fn(&[SerfMember]) -> Result<(), String> + Send + Sync>;
 
 /// Connects a [`Serf`] to memberlist. Memberlist callbacks carry no time, so it reads `now`
 /// from `clock`, the clock the shell gives the core (ruling M4b-Q87).
@@ -16,7 +20,6 @@ use crate::members::{Member, MemberEvent};
 /// Lock order (ruling M4b-Q92): the core calls in under its lock and this takes the Serf
 /// lock, so code holding the Serf lock (inside [`SerfDelegate::with`]) never calls into
 /// memberlist.
-#[derive(Debug)]
 pub struct SerfDelegate {
     serf: Mutex<Serf>,
     clock: Arc<dyn Clock>,
@@ -24,6 +27,16 @@ pub struct SerfDelegate {
     /// Serf lock.
     stash: Mutex<Vec<(Vec<u8>, bool, bool)>>,
     max_stashed: usize,
+    merge_check: Option<MergeCheck>,
+}
+
+impl std::fmt::Debug for SerfDelegate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SerfDelegate")
+            .field("serf", &self.serf)
+            .field("max_stashed", &self.max_stashed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SerfDelegate {
@@ -36,7 +49,16 @@ impl SerfDelegate {
             clock,
             stash: Mutex::new(Vec::new()),
             max_stashed,
+            merge_check: None,
         }
+    }
+
+    /// Runs `check` on the members of every join (gossip.md §10.10 merge step 2), without the
+    /// Serf lock (ruling M4b-Q92).
+    #[must_use]
+    pub fn with_merge_check(mut self, check: MergeCheck) -> Self {
+        self.merge_check = Some(check);
+        self
     }
 
     /// Runs `f` under the Serf lock. `f` must not call into memberlist (ruling M4b-Q92).
@@ -75,6 +97,16 @@ impl Delegate for SerfDelegate {
         if stash.len() < self.max_stashed {
             stash.push((state.to_vec(), join, ignore_old));
         }
+    }
+
+    /// The merge check, on the peers as Serf members; called without the Serf lock (ruling
+    /// M4b-Q92), and without the core lock (ruling M4b-Q84).
+    fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
+        let Some(check) = &self.merge_check else {
+            return Ok(());
+        };
+        let members: Vec<SerfMember> = peers.iter().map(SerfMember::from_memberlist).collect();
+        check(&members)
     }
 
     /// Routes to [`Serf::on_conflict`] (gossip.md §13.7; ruling M4b-Q83).

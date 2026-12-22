@@ -10,7 +10,7 @@ mod tags;
 
 pub use clock::LamportClock;
 pub use config::{SerfConfig, SerfConfigError, SerfLimits, SerfTimings};
-pub use delegate::SerfDelegate;
+pub use delegate::{MergeCheck, SerfDelegate};
 pub use messages::*;
 pub use snapshot::{Replay, Snapshot, SnapshotRecord, format_record, parse_line};
 pub use state::{

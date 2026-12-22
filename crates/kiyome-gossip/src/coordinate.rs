@@ -44,6 +44,7 @@ pub struct Coordinate {
 
 impl Coordinate {
     /// The initial coordinate (gossip.md §15.1).
+    #[doc(hidden)] // ruling: M4b-Q95 — names the internal `CoordinateConfig`.
     #[must_use]
     pub fn origin(cfg: &CoordinateConfig) -> Self {
         Self {

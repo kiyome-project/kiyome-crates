@@ -1,0 +1,872 @@
+//! The product-facing pool: [`Serf`] over a [`Memberlist`], with the snapshot file, the
+//! keyring file and Vivaldi coordinates (gossip.md §8.5, §12–§15).
+//!
+//! The Serf loop sleeps until [`Serf::poll_deadline`] or until a memberlist callback changed
+//! Serf, then runs Serf's timers and drains everything Serf produced: events into the
+//! [`EventStream`], actions (reconnect joins, the conflict shutdown), snapshot records, query
+//! replies and stashed push/pull states. Lock order (ruling M4b-Q92): the core lock, then the
+//! Serf lock; the pool never holds the Serf lock across a memberlist call or an `.await`.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use kiyome_core::{Clock, Env};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
+
+use crate::config::MemberlistConfig;
+use crate::coordinate::Coordinate;
+use crate::keyring::{
+    KeyringError, KeyringFileError, KeyringHandle, SecretKey, read_keyring_file, write_keyring_file,
+};
+use crate::memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, StartError};
+use crate::members::{Member, MemberEvent};
+use crate::queue::BroadcastId;
+use crate::serf::{
+    MemberStatus, MergeCheck, QueryId, QueryParams, QueryReply, QueryRequest, Serf, SerfAction,
+    SerfConfig, SerfConfigError, SerfDelegate, SerfError, SerfEvent, SerfLimits, SerfMember,
+    SerfTimings, Snapshot, SnapshotRecord, TagsError, begin_state_merge,
+};
+use crate::transport::Transport;
+
+/// How often buffered snapshot records are written (gossip.md §14: at most every 500 ms).
+const FLUSH: Duration = Duration::from_millis(500); // gossip.md §14
+
+/// The configuration of one pool. Build it with [`PoolConfig::new`].
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PoolConfig {
+    /// memberlist; its `meta` is replaced by the encoded Serf tags.
+    pub memberlist: MemberlistConfig,
+    /// Serf.
+    pub serf: SerfConfig,
+    /// The snapshot file (gossip.md §14); `None` keeps no snapshot.
+    pub snapshot_path: Option<PathBuf>,
+    /// The keyring file (gossip.md §8.5): loaded at start, rewritten by every
+    /// [`PoolKeyring`] change; `None` keeps no file.
+    pub keyring_path: Option<PathBuf>,
+    /// Checks the members of every join (gossip.md §10.10 merge step 2).
+    pub merge_check: Option<MergeCheck>,
+}
+
+impl std::fmt::Debug for PoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolConfig")
+            .field("memberlist", &self.memberlist)
+            .field("serf", &self.serf)
+            .field("snapshot_path", &self.snapshot_path)
+            .field("keyring_path", &self.keyring_path)
+            .field("merge_check", &self.merge_check.is_some())
+            .finish()
+    }
+}
+
+impl PoolConfig {
+    /// `memberlist` and `serf`, without a snapshot, a keyring file or a merge check.
+    #[must_use]
+    pub fn new(memberlist: MemberlistConfig, serf: SerfConfig) -> Self {
+        Self {
+            memberlist,
+            serf,
+            snapshot_path: None,
+            keyring_path: None,
+            merge_check: None,
+        }
+    }
+}
+
+/// Why a [`Pool`] call failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PoolError {
+    /// memberlist did not start.
+    #[error(transparent)]
+    Start(#[from] StartError),
+    /// The Serf configuration is invalid.
+    #[error(transparent)]
+    Config(#[from] SerfConfigError),
+    /// Serf refused the call.
+    #[error(transparent)]
+    Serf(#[from] SerfError),
+    /// The tags do not fit the meta (gossip.md §8.7).
+    #[error(transparent)]
+    Tags(#[from] TagsError),
+    /// The meta update failed or timed out (gossip.md §10.8).
+    #[error(transparent)]
+    Meta(#[from] MetaError),
+    /// memberlist's leave failed.
+    #[error(transparent)]
+    Leave(#[from] LeaveError),
+    /// The keyring refused the change (gossip.md §8.5).
+    #[error(transparent)]
+    Keyring(#[from] KeyringError),
+    /// The keyring file could not be loaded.
+    #[error(transparent)]
+    KeyringFile(#[from] KeyringFileError),
+    /// A snapshot or keyring file operation failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// The pool stopped: shut down, or the minority of a name conflict (ruling M4b-Q88).
+    #[error("the pool stopped")]
+    Stopped,
+}
+
+/// The pool's events, oldest first (ruling M4b-Q80): it holds `SerfLimits::event_stream`
+/// events; when it is full, new events are dropped and counted by [`Pool::dropped_events`].
+/// [`Pool::members`] stays the source of truth.
+#[derive(Debug)]
+pub struct EventStream {
+    rx: mpsc::Receiver<SerfEvent>,
+}
+
+impl EventStream {
+    /// The next event; `None` once the pool stopped and every held event was read.
+    pub async fn recv(&mut self) -> Option<SerfEvent> {
+        self.rx.recv().await
+    }
+}
+
+/// The replies to one [`Pool::query`] (gossip.md §13.5).
+#[derive(Debug)]
+pub struct QueryHandle {
+    rx: mpsc::Receiver<QueryReply>,
+}
+
+impl QueryHandle {
+    /// The next ack or response; `None` after the query's timeout, or once the pool stopped.
+    pub async fn next(&mut self) -> Option<QueryReply> {
+        self.rx.recv().await
+    }
+}
+
+/// The pool's keyring (gossip.md §8.5); each change rewrites the keyring file, when one is
+/// configured, with blocking file I/O.
+#[derive(Debug, Clone)]
+pub struct PoolKeyring {
+    ring: KeyringHandle,
+    path: Option<PathBuf>,
+    /// Keeps the file in the ring's order when changes race.
+    write: Arc<Mutex<()>>,
+}
+
+impl PoolKeyring {
+    /// Adds `key`; it becomes primary only when the keyring was empty.
+    ///
+    /// # Errors
+    /// [`PoolError::Io`] when the file cannot be written; the key is installed.
+    pub fn install(&self, key: SecretKey) -> Result<(), PoolError> {
+        self.change(|r| {
+            r.install(key);
+            Ok(())
+        })
+    }
+
+    /// Makes a present key primary.
+    ///
+    /// # Errors
+    /// [`PoolError::Keyring`] for an absent key; [`PoolError::Io`] as for install.
+    pub fn use_key(&self, key: &SecretKey) -> Result<(), PoolError> {
+        self.change(|r| r.use_key(key))
+    }
+
+    /// Removes a key that is not primary; an unknown key is ignored.
+    ///
+    /// # Errors
+    /// [`PoolError::Keyring`] for the primary key; [`PoolError::Io`] as for install.
+    pub fn remove(&self, key: &SecretKey) -> Result<(), PoolError> {
+        self.change(|r| r.remove(key))
+    }
+
+    /// The keys, primary first.
+    #[must_use]
+    pub fn list(&self) -> Vec<SecretKey> {
+        self.ring.list()
+    }
+
+    fn change(
+        &self,
+        f: impl FnOnce(&KeyringHandle) -> Result<(), KeyringError>,
+    ) -> Result<(), PoolError> {
+        let _write = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&self.ring)?;
+        if let Some(path) = &self.path {
+            let ring = self.ring.read().clone();
+            write_keyring_file(path, &ring)?;
+        }
+        Ok(())
+    }
+}
+
+/// A running Serf pool member over transport `T` (gossip.md §12–§15). Dropping it stops its
+/// tasks; [`Pool::shutdown`] also waits for them.
+#[derive(Debug)]
+pub struct Pool<T: Transport> {
+    s: Arc<Shared<T>>,
+    _stop: DropGuard,
+}
+
+struct Shared<T: Transport> {
+    ml: Memberlist<T>,
+    serf: Arc<SerfDelegate>,
+    /// Woken by every memberlist callback that can change Serf, and by every pool call.
+    wake: Arc<Notify>,
+    clock: Arc<dyn Clock>,
+    name: String,
+    timings: SerfTimings,
+    limits: SerfLimits,
+    gossip_interval: Duration,
+    ignore_old_on_join: bool,
+    keyring: PoolKeyring,
+    /// `None` without a snapshot, and once it is closed.
+    snapshot: Arc<Mutex<Option<Snapshot>>>,
+    snapshotting: bool,
+    /// Joins run one at a time, so the ignore-old mark belongs to one join (ruling M4b-Q81).
+    joins: tokio::sync::Mutex<()>,
+    /// A reconnect join is running; at most one at a time.
+    reconnecting: AtomicBool,
+    stopped: AtomicBool,
+    dropped: AtomicU64,
+    /// The running local queries.
+    routes: Mutex<BTreeMap<QueryId, mpsc::Sender<QueryReply>>>,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+}
+
+impl<T: Transport> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Forwards memberlist's callbacks to the [`SerfDelegate`] and wakes the Serf loop after each
+/// one that can change Serf, so everything it produced is drained.
+struct Waking {
+    serf: Arc<SerfDelegate>,
+    wake: Arc<Notify>,
+}
+
+impl Waking {
+    fn woke(&self) {
+        self.wake.notify_one();
+    }
+}
+
+impl Delegate for Waking {
+    fn notify_msg(&self, msg: &[u8]) {
+        self.serf.notify_msg(msg);
+        self.woke();
+    }
+    fn broadcasts(&self, overhead: usize, limit: usize) -> Vec<Vec<u8>> {
+        self.serf.broadcasts(overhead, limit)
+    }
+    fn local_state(&self, join: bool) -> Vec<u8> {
+        self.serf.local_state(join)
+    }
+    fn merge_remote_state(&self, state: &[u8], join: bool) {
+        self.serf.merge_remote_state(state, join);
+        self.woke();
+    }
+    fn ack_payload(&self) -> Vec<u8> {
+        self.serf.ack_payload()
+    }
+    fn notify_ping_complete(&self, node: &Member, rtt: Duration, payload: &[u8]) {
+        self.serf.notify_ping_complete(node, rtt, payload);
+    }
+    fn notify_merge(&self, peers: &[Member]) -> Result<(), String> {
+        self.serf.notify_merge(peers)
+    }
+    fn notify_conflict(&self, existing: &Member, other: &Member) {
+        self.serf.notify_conflict(existing, other);
+        self.woke();
+    }
+    fn notify_event(&self, ev: &MemberEvent) {
+        self.serf.notify_event(ev);
+        self.woke();
+    }
+    fn take_sends(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.serf.take_sends()
+    }
+}
+
+/// A finished `spawn_blocking` task's result; a panic or cancellation is an I/O error.
+async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> io::Result<R> + Send + 'static,
+) -> io::Result<R> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(io::Error::other)?
+}
+
+impl<T: Transport> Pool<T> {
+    /// Starts a pool member on `udp` and `listener` (as [`Memberlist::start`]):
+    /// 1. checks `cfg.serf` and loads the keyring file, whose keys follow those of
+    ///    `cfg.memberlist.framing`, so a configured key stays primary (gossip.md §8.5);
+    /// 2. opens the snapshot and restores it (gossip.md §14), in `spawn_blocking`;
+    /// 3. starts memberlist with the encoded tags as its meta and a [`SerfDelegate`];
+    /// 4. spawns the Serf loop, and a task that joins the snapshot's alive members in random
+    ///    order until one join succeeds, without ignoring old events (§13.6, ruling M4b-Q81).
+    ///
+    /// Everything runs until [`Pool::shutdown`], `stop`, the pool is dropped, or a lost name
+    /// conflict (ruling M4b-Q88).
+    ///
+    /// # Errors
+    /// [`PoolError::Config`] and [`PoolError::Tags`] for an invalid Serf config,
+    /// [`PoolError::KeyringFile`] for a keyring file that exists and does not load,
+    /// [`PoolError::Io`] for a snapshot that does not open (`InvalidData` over
+    /// `SerfLimits::snapshot_size`, ruling M4b-Q114), [`PoolError::Start`] as memberlist's.
+    pub async fn start(
+        t: T,
+        udp: T::Udp,
+        listener: T::Listener,
+        cfg: PoolConfig,
+        env: Env,
+        stop: CancellationToken,
+    ) -> Result<(Self, EventStream), PoolError> {
+        let PoolConfig {
+            mut memberlist,
+            serf: serf_cfg,
+            snapshot_path,
+            keyring_path,
+            merge_check,
+        } = cfg;
+        // A zero interval would make the Serf loop spin; checked before the snapshot opens.
+        serf_cfg.validate()?;
+        if let Some(path) = keyring_path.clone() {
+            match blocking(move || Ok(read_keyring_file(&path))).await? {
+                Ok(file) => {
+                    let ring = memberlist
+                        .framing
+                        .keyring
+                        .get_or_insert_with(KeyringHandle::default);
+                    for k in file.keys() {
+                        ring.install(k.clone());
+                    }
+                }
+                Err(KeyringFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (clock, rng) = (env.clock().clone(), env.rng().clone());
+        let limits = serf_cfg.limits;
+        let mut serf = Serf::new(
+            memberlist.name.clone(),
+            serf_cfg.clone(),
+            &memberlist.timings,
+            rng,
+            clock.monotonic(),
+        );
+        memberlist.meta = serf.set_tags(serf_cfg.tags.clone())?;
+        let snapshot = match snapshot_path {
+            Some(path) => {
+                let (snap, replay) = blocking(move || Snapshot::open(&path, &limits)).await?;
+                serf.restore(&replay);
+                Some(snap)
+            }
+            None => None,
+        };
+        let snapshotting = snapshot.is_some();
+        let mut d = SerfDelegate::new(serf, clock.clone(), memberlist.framing.limits.push_pulls);
+        if let Some(check) = merge_check {
+            d = d.with_merge_check(check);
+        }
+        let (d, wake) = (Arc::new(d), Arc::new(Notify::new()));
+        let waking = Arc::new(Waking {
+            serf: d.clone(),
+            wake: wake.clone(),
+        });
+        let (name, gossip_interval) = (memberlist.name.clone(), memberlist.timings.gossip_interval);
+        let stop = stop.child_token();
+        let ml = Memberlist::start(t, udp, listener, memberlist, env, waking, stop.clone()).await?;
+        let keyring = PoolKeyring {
+            ring: ml.keyring(),
+            path: keyring_path,
+            write: Arc::default(),
+        };
+        let s = Arc::new(Shared {
+            ml,
+            serf: d,
+            wake,
+            clock,
+            name,
+            timings: serf_cfg.timings,
+            limits,
+            gossip_interval,
+            ignore_old_on_join: serf_cfg.ignore_old_events_on_join,
+            keyring,
+            snapshot: Arc::new(Mutex::new(snapshot)),
+            snapshotting,
+            joins: tokio::sync::Mutex::new(()),
+            reconnecting: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+            routes: Mutex::new(BTreeMap::new()),
+            tasks: TaskTracker::new(),
+            stop: stop.clone(),
+        });
+        let (tx, rx) = mpsc::channel(limits.event_stream.clamp(1, Semaphore::MAX_PERMITS));
+        // Not cut at the stop token: it closes the snapshot after its last pass.
+        s.tasks.spawn(Arc::clone(&s).run(tx));
+        let rejoin = s.serf.with(|s| s.rejoin_list());
+        if !rejoin.is_empty() {
+            let r = Arc::clone(&s);
+            s.spawn(async move { r.rejoin(rejoin).await });
+        }
+        Ok((
+            Self {
+                s,
+                _stop: stop.drop_guard(),
+            },
+            EventStream { rx },
+        ))
+    }
+
+    /// Joins through each address `[name/]host[:port]`, as [`Memberlist::join`], one join at a
+    /// time; the push/pull states it merges ignore old events when
+    /// `SerfConfig::ignore_old_events_on_join` is set (gossip.md §12.4 step 4, ruling M4b-Q81).
+    /// After a success the join intent is sent (§13.3).
+    ///
+    /// # Errors
+    /// As [`Memberlist::join`]; [`JoinError::Stopped`] once the pool stopped.
+    pub async fn join(&self, addrs: &[String]) -> Result<usize, JoinError> {
+        if self.s.is_stopped() {
+            return Err(JoinError::Stopped);
+        }
+        let _one = self.s.joins.lock().await;
+        self.s
+            .with_serf(|s, _| s.set_join_ignore_old(self.s.ignore_old_on_join));
+        let r = self.s.ml.join(addrs).await;
+        self.s.joined(r.is_ok());
+        r
+    }
+
+    /// Leaves the pool gracefully (gossip.md §13.3, ruling M4b-Q31): the node becomes leaving
+    /// and its snapshot records `leave` (synced); the leave intent goes out, waited for up to
+    /// the broadcast timeout; memberlist leaves with the same wait; after the leave propagate
+    /// delay the node is left. A wait that times out is not an error. The pool keeps running
+    /// until [`Pool::shutdown`].
+    ///
+    /// # Errors
+    /// [`PoolError::Stopped`] when the pool stopped before, [`PoolError::Leave`] when it stops
+    /// during memberlist's leave, and [`PoolError::Io`] when the snapshot `leave` failed (the
+    /// leave still completes, and the next compaction writes it, ruling M4b-Q117).
+    pub async fn leave(&self) -> Result<(), PoolError> {
+        self.s.live()?;
+        let id = self.s.with_serf(Serf::begin_leave);
+        let snap = Arc::clone(&self.s.snapshot);
+        let written = blocking(move || {
+            let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
+            snap.as_mut().map_or(Ok(()), Snapshot::leave)
+        })
+        .await;
+        let timeout = self.s.timings.broadcast_timeout;
+        self.s.wait_intent(id).await;
+        match self.s.ml.leave(timeout).await {
+            Ok(()) | Err(LeaveError::Timeout) => {}
+            Err(e) => return Err(PoolError::Leave(e)),
+        }
+        self.s.pause(self.s.timings.leave_propagate_delay).await;
+        self.s.with_serf(|s, _| s.finish_leave());
+        written?;
+        Ok(())
+    }
+
+    /// Forces `node` out (gossip.md §13.3 force-leave), with `prune` erasing it, and waits up
+    /// to the broadcast timeout for the intent to go out; that wait timing out is not an
+    /// error.
+    ///
+    /// # Errors
+    /// [`PoolError::Serf`] for the local node, [`PoolError::Stopped`] once the pool stopped.
+    pub async fn force_leave(&self, node: &str, prune: bool) -> Result<(), PoolError> {
+        self.s.live()?;
+        let id = self.s.with_serf(|s, now| s.force_leave(node, prune, now))?;
+        self.s.wait_intent(id).await;
+        Ok(())
+    }
+
+    /// Every Serf member, in name order.
+    #[must_use]
+    pub fn members(&self) -> Vec<SerfMember> {
+        self.s.serf.with(|s| s.members().cloned().collect())
+    }
+
+    /// The local member.
+    #[must_use]
+    pub fn local_member(&self) -> SerfMember {
+        let name = &self.s.name;
+        self.s
+            .serf
+            .with(|s| s.member(name).cloned())
+            .unwrap_or_else(|| SerfMember::from_memberlist(&self.s.ml.local()))
+    }
+
+    /// Sets the local tags and announces them as memberlist meta, waiting up to the broadcast
+    /// timeout (gossip.md §4, §10.8).
+    ///
+    /// # Errors
+    /// [`PoolError::Tags`] over 512 bytes (nothing changes), [`PoolError::Meta`] as
+    /// [`Memberlist::update_meta`] (the tags are set), [`PoolError::Stopped`].
+    pub async fn set_tags(&self, tags: BTreeMap<String, String>) -> Result<(), PoolError> {
+        self.s.live()?;
+        let meta = self.s.with_serf(|s, _| s.set_tags(tags))?;
+        let timeout = self.s.timings.broadcast_timeout;
+        Ok(self.s.ml.update_meta(meta, timeout).await?)
+    }
+
+    /// Sends a user event (gossip.md §13.4); it is also delivered here.
+    ///
+    /// # Errors
+    /// [`PoolError::Serf`] as [`Serf::user_event`], [`PoolError::Stopped`].
+    pub fn user_event(&self, name: &str, payload: &[u8], coalesce: bool) -> Result<(), PoolError> {
+        self.s.live()?;
+        Ok(self
+            .s
+            .with_serf(|s, now| s.user_event(name, payload, coalesce, now))?)
+    }
+
+    /// Sends a query (gossip.md §13.5); its acks and responses arrive through the handle
+    /// until the timeout. Each query holds up to `SerfLimits::query_responses` replies until
+    /// then, so the caller bounds how many run at once.
+    ///
+    /// # Errors
+    /// [`PoolError::Serf`] as [`Serf::query`], [`PoolError::Stopped`].
+    pub fn query(
+        &self,
+        name: &str,
+        payload: &[u8],
+        params: QueryParams,
+    ) -> Result<QueryHandle, PoolError> {
+        self.s.live()?;
+        let cap = self
+            .s
+            .limits
+            .query_responses
+            .clamp(1, Semaphore::MAX_PERMITS);
+        let (tx, rx) = mpsc::channel(cap);
+        self.s.with_serf(|s, now| {
+            let id = s.query(name, payload, params, now)?;
+            // Under the Serf lock, so no reply to `id` is drained before the route exists.
+            self.s.routes().insert(id, tx);
+            Ok::<_, SerfError>(())
+        })?;
+        Ok(QueryHandle { rx })
+    }
+
+    /// Answers a query from the event stream (gossip.md §13.5), sent best-effort.
+    ///
+    /// # Errors
+    /// [`PoolError::Serf`] as [`Serf::respond`], [`PoolError::Stopped`].
+    pub fn respond(&self, q: &QueryRequest, payload: &[u8]) -> Result<(), PoolError> {
+        self.s.live()?;
+        Ok(self.s.with_serf(|s, now| s.respond(q, payload, now))?)
+    }
+
+    /// The local network coordinate (gossip.md §15).
+    #[must_use]
+    pub fn coordinate(&self) -> Coordinate {
+        self.s.serf.with(|s| s.coordinate())
+    }
+
+    /// The latest coordinate of `name` (gossip.md §15.6).
+    #[must_use]
+    pub fn coordinate_of(&self, name: &str) -> Option<Coordinate> {
+        self.s.serf.with(|s| s.coordinate_of(name))
+    }
+
+    /// The keyring (gossip.md §8.5).
+    #[must_use]
+    pub fn keyring(&self) -> PoolKeyring {
+        self.s.keyring.clone()
+    }
+
+    /// Events dropped because the event stream was full (ruling M4b-Q80).
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.s.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Stops every task, closes the snapshot and waits for all of it. Leaves nothing; call
+    /// [`Pool::leave`] first for a graceful exit.
+    pub async fn shutdown(self) {
+        let Self { s, _stop } = self;
+        s.stop.cancel();
+        s.tasks.close();
+        s.tasks.wait().await;
+        if let Some(shared) = Arc::into_inner(s) {
+            shared.ml.shutdown().await;
+        }
+    }
+}
+
+impl<T: Transport> Shared<T> {
+    /// As [`Shared::step`], then wakes the Serf loop to drain the rest.
+    fn with_serf<R>(&self, f: impl FnOnce(&mut Serf, Duration) -> R) -> R {
+        let r = self.step(f);
+        self.wake.notify_one();
+        r
+    }
+
+    /// Runs `f` on Serf with the current time, then sends the best-effort datagrams it queued
+    /// through memberlist, after the Serf lock is released (ruling M4b-Q92).
+    fn step<R>(&self, f: impl FnOnce(&mut Serf, Duration) -> R) -> R {
+        let now = self.clock.monotonic();
+        let (r, sends) = self.serf.with(|s| (f(s, now), s.take_sends()));
+        for (to, msg) in sends {
+            self.ml.send_best_effort(to, &msg);
+        }
+        r
+    }
+
+    fn routes(&self) -> std::sync::MutexGuard<'_, BTreeMap<QueryId, mpsc::Sender<QueryReply>>> {
+        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst) || self.stop.is_cancelled()
+    }
+
+    fn live(&self) -> Result<(), PoolError> {
+        if self.is_stopped() {
+            return Err(PoolError::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Spawns `f` on the tracker; it ends at the stop token.
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = f => {}
+            }
+        });
+    }
+
+    /// Sleeps `d` on the clock; false when stopped first.
+    async fn pause(&self, d: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => false,
+            () = self.clock.sleep(d) => true,
+        }
+    }
+
+    /// Clears the ignore-old mark after a join, and sends the join intent after a success
+    /// (gossip.md §13.3, ruling M4b-Q81).
+    fn joined(&self, ok: bool) {
+        self.with_serf(|s, now| {
+            s.set_join_ignore_old(false);
+            if ok {
+                s.join_intent(now);
+            }
+        });
+    }
+
+    /// One serialized join exchange with `to`, named `name` (reconnect and rejoin).
+    async fn join_to(&self, name: &str, to: SocketAddr, ignore_old: bool) -> bool {
+        let _one = self.joins.lock().await;
+        self.with_serf(|s, _| s.set_join_ignore_old(ignore_old));
+        let ok = self.ml.join_addr(Some(name), to).await.is_ok();
+        self.joined(ok);
+        ok
+    }
+
+    /// gossip.md §13.6 rejoin: the snapshot's alive members in random order until one join
+    /// succeeds, never ignoring old events (ruling M4b-Q81).
+    async fn rejoin(&self, list: Vec<(String, SocketAddr)>) {
+        for (name, to) in list {
+            if self.join_to(&name, to, false).await {
+                return;
+            }
+        }
+    }
+
+    /// gossip.md §13.6 reconnect to `name/ip:port`, split at the last `/` because member
+    /// names come from the network; at most one runs at a time.
+    fn reconnect(self: &Arc<Self>, addr: &str, ignore_old: bool) {
+        let Some((name, to)) = addr
+            .rsplit_once('/')
+            .and_then(|(name, to)| Some((name.to_owned(), to.parse::<SocketAddr>().ok()?)))
+        else {
+            return;
+        };
+        if self.reconnecting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let s = Arc::clone(self);
+        self.spawn(async move {
+            s.join_to(&name, to, ignore_old).await;
+            s.reconnecting.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Waits until the intent `id` went out or the broadcast timeout passed, checking every
+    /// gossip interval (gossip.md §13.3); returns early when the pool stops.
+    async fn wait_intent(&self, id: Option<BroadcastId>) {
+        let Some(id) = id else {
+            return;
+        };
+        let end = self
+            .clock
+            .monotonic()
+            .saturating_add(self.timings.broadcast_timeout);
+        while !self.serf.with(|s| s.broadcast_done(id)) {
+            let left = end.saturating_sub(self.clock.monotonic());
+            if left.is_zero() || !self.pause(self.gossip_interval.min(left)).await {
+                return;
+            }
+        }
+    }
+
+    /// The Serf loop. It ends at the stop token or on a lost name conflict, then closes the
+    /// snapshot, ends the event stream and every query handle.
+    async fn run(self: Arc<Self>, tx: mpsc::Sender<SerfEvent>) {
+        let mut records = Vec::new();
+        loop {
+            self.step(|s, now| {
+                if s.poll_deadline().is_some_and(|t| t <= now) {
+                    s.handle_timeout(now);
+                }
+            });
+            if !self.drain(&tx, &mut records) || !self.merge_stashed(&tx, &mut records).await {
+                break;
+            }
+            self.write_snapshot(std::mem::take(&mut records)).await;
+            let now = self.clock.monotonic();
+            let mut wait = self
+                .serf
+                .with(|s| s.poll_deadline())
+                .map_or(FLUSH, |t| t.saturating_sub(now));
+            if self.snapshotting {
+                wait = wait.min(FLUSH);
+            }
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => break,
+                () = self.wake.notified() => {}
+                () = self.clock.sleep(wait) => {}
+            }
+        }
+        self.write_snapshot(records).await;
+        let snap = Arc::clone(&self.snapshot);
+        // A failed close loses at most the last 500 ms of records.
+        let _ = blocking(move || {
+            let snap = snap.lock().unwrap_or_else(PoisonError::into_inner).take();
+            snap.map_or(Ok(()), Snapshot::close)
+        })
+        .await;
+        self.routes().clear();
+    }
+
+    /// Drains what Serf produced: events into the stream (dropped and counted when it is full,
+    /// ruling M4b-Q80), actions, snapshot records into `records`, and query replies to their
+    /// handles; a handle whose query is done is closed. False on a lost name conflict, which
+    /// stops the pool (ruling M4b-Q88).
+    fn drain(
+        self: &Arc<Self>,
+        tx: &mpsc::Sender<SerfEvent>,
+        records: &mut Vec<SnapshotRecord>,
+    ) -> bool {
+        let routes: Vec<QueryId> = self.routes().keys().copied().collect();
+        let (events, actions, replies, done) = self.serf.with(|s| {
+            records.extend(std::iter::from_fn(|| s.poll_snapshot()));
+            let events: Vec<SerfEvent> = std::iter::from_fn(|| s.poll_event()).collect();
+            let actions: Vec<SerfAction> = std::iter::from_fn(|| s.poll_action()).collect();
+            let replies: Vec<(QueryId, QueryReply)> =
+                std::iter::from_fn(|| s.poll_reply()).collect();
+            // Read after the replies, so every reply of a done query is forwarded first.
+            let done: Vec<QueryId> = routes.into_iter().filter(|id| s.query_done(*id)).collect();
+            (events, actions, replies, done)
+        });
+        for ev in events {
+            if tx.try_send(ev).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        {
+            let mut routes = self.routes();
+            for (id, reply) in replies {
+                if let Some(r) = routes.get(&id) {
+                    // At most `query_responses` per query fit; a closed handle drops them.
+                    let _ = r.try_send(reply);
+                }
+            }
+            for id in done {
+                routes.remove(&id);
+            }
+        }
+        for a in actions {
+            match a {
+                SerfAction::Join { addr, ignore_old } => self.reconnect(&addr, ignore_old),
+                SerfAction::Shutdown => {
+                    // ruling: M4b-Q88 — memberlist stops without a leave.
+                    self.stopped.store(true, Ordering::SeqCst);
+                    self.stop.cancel();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Merges the stashed push/pull states one at a time: each is decoded without a lock,
+    /// then applied in steps of 4096 entries under the Serf lock only, draining after each
+    /// step (ruling M4b-Q84). False as [`Shared::drain`].
+    async fn merge_stashed(
+        self: &Arc<Self>,
+        tx: &mpsc::Sender<SerfEvent>,
+        records: &mut Vec<SnapshotRecord>,
+    ) -> bool {
+        for (state, join, ignore_old) in self.serf.take_state_merges() {
+            // gossip.md §12.4: a state that does not decode is ignored.
+            let Ok(mut m) = begin_state_merge(&state, join, ignore_old, &self.limits) else {
+                continue;
+            };
+            drop(state);
+            loop {
+                let done = self.step(|s, now| s.state_merge_step(&mut m, now));
+                if !self.drain(tx, records) {
+                    return false;
+                }
+                if done {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        true
+    }
+
+    /// Records and ticks the snapshot in `spawn_blocking`, outside every lock (gossip.md §14).
+    async fn write_snapshot(&self, records: Vec<SnapshotRecord>) {
+        if !self.snapshotting {
+            return;
+        }
+        let alive = self.serf.with(|s| {
+            s.members()
+                .filter(|m| m.status == MemberStatus::Alive)
+                .count()
+        });
+        let (snap, now) = (Arc::clone(&self.snapshot), self.clock.monotonic());
+        // Snapshot I/O errors are retried by the next tick's compaction (gossip.md §14).
+        let _ = blocking(move || {
+            let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(snap) = snap.as_mut() else {
+                return Ok(());
+            };
+            for r in records {
+                snap.record(r);
+            }
+            snap.tick(now, alive)
+        })
+        .await;
+    }
+}
