@@ -449,6 +449,71 @@ fn filters_match_as_section_13_5() {
 
 // req: WIRE-002
 #[test]
+fn query_with_more_than_16_filters_is_rebroadcast_but_not_answered() {
+    // ruling: M4b-Q110 — at most `query_filters` filters apply here.
+    let mut s = serf();
+    let all = encode_filter(&Filter::Nodes(vec![LOCAL.into()]));
+    let mut q = query(5, 1);
+    q.filters = vec![all.clone(); 16];
+    s.on_message(&enc(&q), S);
+    assert_eq!(requests(&mut s).len(), 1);
+    assert_eq!(s.take_sends().len(), 1);
+    queued(&mut s);
+    q.id = 2;
+    q.filters = vec![all; 17];
+    let msg = enc(&q);
+    s.on_message(&msg, S);
+    assert_eq!(events(&mut s), []);
+    assert_eq!(s.take_sends(), []);
+    assert_eq!(queued(&mut s), vec![msg.clone()]);
+    // Recorded: a copy is a duplicate.
+    s.on_message(&msg, S);
+    assert_eq!(queued(&mut s), Vec::<Vec<u8>>::new());
+}
+
+// req: WIRE-002
+#[test]
+fn query_with_an_unusable_addr_sends_nothing() {
+    // ruling: M4b-Q106 — no reply address: delivered and rebroadcast, nothing sent.
+    let mut s = serf();
+    peers(&mut s, 2);
+    let mut odd = query(5, 0);
+    odd.addr = vec![10, 0, 0];
+    let mut filtered = query(5, 1);
+    filtered.addr = vec![224, 0, 0, 1];
+    let mut loopback = query(5, 2);
+    loopback.addr = vec![127, 0, 0, 1]; // the local address is not loopback (M4b-Q47)
+    let mut port0 = query(5, 3);
+    port0.port = 0;
+    for mut q in [odd, filtered, loopback, port0] {
+        q.relay_factor = 2;
+        let msg = enc(&q);
+        s.on_message(&msg, S);
+        let [req] = requests(&mut s).try_into().unwrap();
+        assert_eq!(queued(&mut s), vec![msg]);
+        assert_eq!(s.respond(&req, b"r", S), Ok(()));
+        assert_eq!(s.take_sends(), [], "query {}", q.id);
+    }
+}
+
+// req: WIRE-002
+#[test]
+fn timeout_of_zero_or_below_ends_at_receipt() {
+    // ruling: M4b-Q107 — the deadline is the time of receipt, and it is exclusive.
+    let mut s = serf();
+    for (id, timeout) in [(1, 0), (2, -5)] {
+        let mut q = query(5, id);
+        q.flags = 0;
+        q.timeout = timeout;
+        s.on_message(&enc(&q), S);
+        let [req] = requests(&mut s).try_into().unwrap();
+        assert_eq!(req.deadline, S);
+        assert_eq!(s.respond(&req, b"r", S), Err(SerfError::DeadlinePassed));
+    }
+}
+
+// req: WIRE-002
+#[test]
 fn duplicate_query_is_dropped() {
     let mut s = serf();
     let msg = enc(&query(5, 1));

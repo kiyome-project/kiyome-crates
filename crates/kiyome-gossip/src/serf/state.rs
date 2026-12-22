@@ -149,10 +149,12 @@ pub struct QueryRequest {
     pub payload: Vec<u8>,
     /// The querying node.
     pub source_node: String,
-    /// [`Serf::respond`] is refused from this time on (receipt plus `Timeout`).
+    /// [`Serf::respond`] is refused from this time on: receipt plus `Timeout`, or receipt for
+    /// a `Timeout` of zero or below (ruling M4b-Q107).
     pub deadline: Duration,
-    /// The query's `Addr:Port`, where acks and responses go.
-    to: SocketAddr,
+    /// The query's `Addr:Port`, where acks and responses go; `None` when it names no usable
+    /// address (ruling M4b-Q106).
+    to: Option<SocketAddr>,
     /// `RelayFactor`, clamped to `max_relay_factor` (ruling M4b-Q76).
     relay_factor: u8,
     responded: Responded,
@@ -703,6 +705,9 @@ impl Serf {
     /// and name. The local node handles it as any member does, then it is queued; acks and
     /// responses arrive through [`Serf::poll_reply`] until the timeout.
     ///
+    /// Every pending query is kept until its timeout with up to `query_responses` replies, so
+    /// the caller bounds how many queries run at once.
+    ///
     /// # Errors
     /// [`SerfError::ProtocolTooOld`] below Serf protocol 4, [`SerfError::ClockExhausted`]
     /// when the query clock is above `u64::MAX - 2^32` (ruling M4b-Q102) and
@@ -801,23 +806,26 @@ impl Serf {
             Some((t, ids)) if *t == q.ltime => ids.push(q.id),
             _ => *slot = Some((q.ltime, vec![q.id])),
         }
-        if !self.filters_match(&q.filters) {
+        // ruling: M4b-Q110 — over `query_filters` filters, the query does not apply here.
+        if q.filters.len() > limits.query_filters || !self.filters_match(&q.filters) {
             return true;
         }
+        let local = self.local_ip();
         let req = QueryRequest {
             ltime: q.ltime,
             id: q.id,
             name: q.name.clone(),
             payload: q.payload.clone(),
             source_node: q.source_node.clone(),
+            // ruling: M4b-Q107 — a `Timeout` of zero or below ends at receipt.
             deadline: now
                 .saturating_add(Duration::from_nanos(u64::try_from(q.timeout).unwrap_or(0))),
-            // An `Addr` that is not 4 or 16 bytes names no address, so the core drops the
-            // sends (ruling M4b-Q47).
-            to: SocketAddr::new(
-                ip_from(&q.addr).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-                q.port,
-            ),
+            // ruling: M4b-Q106 — an `Addr` that is not 4 or 16 bytes, fails the M4b-Q47
+            // filter or has port 0 names no reply address.
+            to: ip_from(&q.addr)
+                .filter(|ip| usable(*ip, local))
+                .zip(Some(q.port).filter(|p| *p != 0))
+                .map(|(ip, port)| SocketAddr::new(ip, port)),
             // ruling: M4b-Q76 — clamped.
             relay_factor: q.relay_factor.min(limits.max_relay_factor),
             responded: Responded::default(),
@@ -830,7 +838,7 @@ impl Serf {
                 flags: QUERY_FLAG_ACK,
                 payload: Vec::new(),
             };
-            // An ack over `query_response_size` (only a local name near 1 KiB) is not sent.
+            // ruling: M4b-Q108 — an ack over `query_response_size` is not sent.
             let _ = self.reply(&req, ack);
         }
         if !q.name.starts_with(INTERNAL_QUERY) {
@@ -856,8 +864,12 @@ impl Serf {
         })
     }
 
-    /// Sends `r` to the query's `Addr:Port` and through its relays (gossip.md §13.5).
+    /// Sends `r` to the query's `Addr:Port` and through its relays (gossip.md §13.5); nothing
+    /// without a reply address (ruling M4b-Q106).
     fn reply(&mut self, q: &QueryRequest, r: QueryResponse) -> Result<(), SerfError> {
+        let Some(to) = q.to else {
+            return Ok(());
+        };
         let max = self.cfg.limits.query_response_size;
         let msg = encode_serf(&SerfMsg::QueryResponse(r));
         if msg.len() > max {
@@ -869,14 +881,14 @@ impl Serf {
         let targets = self.relay_targets(q.relay_factor);
         let header = RelayHeader {
             dest_addr: RelayAddr {
-                ip: ip_bytes(q.to),
-                port: i64::from(q.to.port()),
+                ip: ip_bytes(to),
+                port: i64::from(to.port()),
                 zone: String::new(),
             },
             dest_name: q.source_node.clone(),
         };
         let relay = encode_serf(&SerfMsg::Relay(header, msg.clone()));
-        self.sends.push((q.to, msg));
+        self.sends.push((to, msg));
         // ruling: M4b-Q76 — a relay over the limit is skipped; the direct response still goes.
         if relay.len() <= max {
             self.sends
@@ -886,7 +898,8 @@ impl Serf {
     }
 
     /// `factor` random members that are alive, have Serf protocol max 5 or more and are not
-    /// the local node, when at least `factor + 1` members are known (gossip.md §13.5).
+    /// the local node, when at least `factor + 1` members of any status, the local node
+    /// included, are known (gossip.md §13.5; ruling M4b-Q109: fewer go when fewer qualify).
     fn relay_targets(&self, factor: u8) -> Vec<SocketAddr> {
         let n = usize::from(factor);
         if n == 0 || self.members.len() <= n {
@@ -909,7 +922,8 @@ impl Serf {
 
     /// Answers `q` (gossip.md §13.5): a response sent to the query's `Addr:Port` and relayed
     /// through `RelayFactor` members; a relay over `query_response_size` is skipped (ruling
-    /// M4b-Q76).
+    /// M4b-Q76). A query without a usable reply address is answered with nothing sent
+    /// (ruling M4b-Q106).
     ///
     /// # Errors
     /// [`SerfError::DeadlinePassed`] from `q.deadline` on, [`SerfError::AlreadyResponded`]
@@ -921,6 +935,7 @@ impl Serf {
         payload: &[u8],
         now: Duration,
     ) -> Result<(), SerfError> {
+        // ruling: M4b-Q107 — the deadline is exclusive.
         if now >= q.deadline {
             return Err(SerfError::DeadlinePassed);
         }
@@ -947,6 +962,7 @@ impl Serf {
             id: r.id,
         };
         let cap = self.cfg.limits.query_responses;
+        // ruling: M4b-Q107 — the deadline is exclusive.
         let Some(p) = self.pending.get_mut(&id).filter(|p| now < p.deadline) else {
             return;
         };
@@ -976,10 +992,7 @@ impl Serf {
         if !matches!(decode_serf(&inner), Ok(SerfMsg::QueryResponse(_))) {
             return;
         }
-        let local = self
-            .members
-            .get(&self.name)
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |m| m.addr.ip());
+        let local = self.local_ip();
         let ip = ip_from(&h.dest_addr.ip).filter(|ip| usable(*ip, local));
         // ruling: M4b-Q41 — port 0 names no destination.
         let port = u16::try_from(h.dest_addr.port).ok().filter(|p| *p != 0);
@@ -990,7 +1003,16 @@ impl Serf {
         }
     }
 
-    /// The next ack or response to a local query, oldest first.
+    /// The local member's address, unspecified before memberlist reported it, for the
+    /// M4b-Q47 filter.
+    fn local_ip(&self) -> IpAddr {
+        self.members
+            .get(&self.name)
+            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |m| m.addr.ip())
+    }
+
+    /// The next ack or response to a local query, oldest first. Replies stay queued until
+    /// polled, also after the query is done.
     pub fn poll_reply(&mut self) -> Option<(QueryId, QueryReply)> {
         self.replies.pop_front()
     }
