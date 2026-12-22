@@ -104,6 +104,10 @@ pub struct PoolConfig {
     pub preamble: Preamble,
     /// The largest reply value (header or body) read. unsu: 64 MiB (M4-Q4).
     pub max_value: usize,
+    /// The largest reply header read (or `max_value` when that is smaller): a larger one fails
+    /// the call with [`ReadError::TooLarge`] as soon as it announces its size. Default 64 KiB,
+    /// the server's request header limit (ruling: M4c-Q106).
+    pub max_header: usize,
     /// The most streams a session holds, busy or idle, clamped to 1..=256. Calls beyond it wait
     /// for a stream within their timeout. Keep it at or below the server's limit: a server
     /// may end the whole session when a client opens more.
@@ -120,7 +124,9 @@ pub struct PoolConfig {
     /// [`ValueReader::with_budget`] counts them. While a reply is read it needs up to about twice
     /// its size (the reader's buffer and the returned copy); a [`HeldReply`] then holds its size
     /// until it is dropped. A reply the budget cannot cover fails at once with
-    /// [`ReadError::OverBudget`]. Idle streams hold no charge. `None`: no bound.
+    /// [`ReadError::OverBudget`]. Idle streams hold no charge: a stream with bytes buffered past
+    /// its reply is dropped, and a closed session drops its idle streams (ruling: M4c-Q106).
+    /// `None`: no bound.
     pub reply_budget: Option<Arc<Semaphore>>,
 }
 
@@ -190,6 +196,8 @@ impl PoolConfig {
         Self {
             preamble,
             max_value: 4 << 20,
+            // ruling: M4c-Q106: SessionConfig::max_header's default.
+            max_header: 64 << 10,
             max_streams: POOL_MAX_STREAMS as usize,
             connect_timeout: Duration::from_secs(5),
             call_timeout: Duration::from_secs(30),
@@ -201,10 +209,19 @@ impl PoolConfig {
 }
 
 /// A reply body that stays charged to [`PoolConfig::reply_budget`] until it is dropped.
-#[derive(Debug)]
 pub struct HeldReply {
     body: Vec<u8>,
     charge: Option<OwnedSemaphorePermit>,
+}
+
+/// The body's length, never its bytes: a reply may carry secrets.
+impl fmt::Debug for HeldReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldReply")
+            .field("len", &self.body.len())
+            .field("charged", &self.charged())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldReply {
@@ -283,7 +300,7 @@ impl<N: Net> Pool<N> {
         sent: &mut Option<(Arc<Session>, u64)>,
     ) -> Result<HeldReply, CallError> {
         let (session, permit) = self.checkout(addr).await?;
-        let idle = lock(&session.idle).pop();
+        let idle = lock(&session.shared.idle).pop();
         let mut stream = match idle {
             Some(stream) => stream,
             None => session.open(&self.cfg).await?,
@@ -302,20 +319,26 @@ impl<N: Net> Pool<N> {
         let io = stream.get_mut();
         io.write_all(&out).await?;
         io.flush().await?;
-        let head = value(&mut stream).await?;
-        let head: ResponseHeader = kiyome_codec::from_slice(&head).map_err(CallError::Header)?;
+        // ruling: M4c-Q106: the header is bounded, and its raw bytes are gone before the body.
+        let head: ResponseHeader = {
+            let raw = value(&mut stream, self.cfg.max_header).await?;
+            kiyome_codec::from_slice(&raw).map_err(CallError::Header)?
+        };
         if head.seq != seq {
             return Err(CallError::Seq {
                 sent: seq,
                 got: head.seq,
             });
         }
-        let body = value(&mut stream).await?;
+        let body = value(&mut stream, self.cfg.max_value).await?;
         // Moves the body's charge to the reply and releases the header's, so an idle stream
         // holds none.
         let charge = stream.take_charge(body.len());
-        // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too.
-        session.put_back(stream, permit);
+        // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too. One with
+        // bytes past its reply is not, and is reset (ruling: M4c-Q106).
+        if stream.is_drained() {
+            session.put_back(stream, permit);
+        }
         if head.error.is_empty() {
             Ok(HeldReply { body, charge })
         } else {
@@ -351,9 +374,9 @@ impl<N: Net> Pool<N> {
     }
 }
 
-/// Reads one reply value.
-async fn value(stream: &mut Stream) -> Result<Vec<u8>, CallError> {
-    match stream.next().await {
+/// Reads one reply value of at most `limit` bytes.
+async fn value(stream: &mut Stream, limit: usize) -> Result<Vec<u8>, CallError> {
+    match stream.next_within(limit).await {
         Ok(Some(v)) => Ok(v),
         Ok(None) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -372,7 +395,6 @@ type Opener = oneshot::Sender<yamux::Stream>;
 /// One client session: its connection runs on a driver task.
 struct Session {
     opens: mpsc::UnboundedSender<Opener>,
-    idle: Mutex<Vec<Stream>>,
     seq: AtomicU64,
     shared: Arc<Shared>,
     driver: JoinHandle<()>,
@@ -382,6 +404,8 @@ struct Session {
 struct Shared {
     /// One permit per stream, busy or idle; closed once the session ends.
     permits: Arc<Semaphore>,
+    /// Idle streams; only while the session is live.
+    idle: Mutex<Vec<Stream>>,
     streams: u32,
     /// When a call last took or returned a stream.
     last: Mutex<Instant>,
@@ -402,12 +426,19 @@ impl Shared {
         }
         // Holding every permit means no call is running, and none can start.
         if let Ok(all) = self.permits.try_acquire_many(self.streams) {
-            self.permits.close();
+            self.close();
             drop(all);
             return true;
         }
         self.touch();
         false
+    }
+
+    /// Ends the session and drops its idle streams, so their readers release their charges
+    /// (ruling: M4c-Q106). A stream returned after this is dropped by `put_back`.
+    fn close(&self) {
+        self.permits.close();
+        lock(&self.idle).clear();
     }
 }
 
@@ -418,6 +449,7 @@ impl Session {
             .clamp(1, POOL_MAX_STREAMS);
         let shared = Arc::new(Shared {
             permits: Arc::new(Semaphore::new(streams as usize)),
+            idle: Mutex::default(),
             streams,
             last: Mutex::new(Instant::now()),
             received: AtomicU64::new(0),
@@ -438,7 +470,6 @@ impl Session {
         ));
         Self {
             opens,
-            idle: Mutex::default(),
             seq: AtomicU64::new(0),
             shared,
             driver,
@@ -469,7 +500,12 @@ impl Session {
 
     /// Returns a stream after a complete call; the stream is idle before its permit is free.
     fn put_back(&self, stream: Stream, permit: OwnedSemaphorePermit) {
-        lock(&self.idle).push(stream);
+        let mut idle = lock(&self.shared.idle);
+        // Checked under the lock that `Shared::close` clears under.
+        if self.live() {
+            idle.push(stream);
+        }
+        drop(idle);
         self.shared.touch();
         drop(permit);
     }
@@ -477,7 +513,7 @@ impl Session {
     /// Ends the session if nothing arrived on it since the byte count was `received`.
     fn kill_if_silent(&self, received: u64) {
         if self.received() == received {
-            self.shared.permits.close();
+            self.shared.close();
             self.driver.abort();
         }
     }
@@ -485,6 +521,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.shared.close();
         self.driver.abort();
     }
 }
@@ -520,7 +557,7 @@ async fn drive(
             break;
         }
     }
-    shared.permits.close();
+    shared.close();
 }
 
 /// Moves the connection; ready once it has ended (or its session was dropped).

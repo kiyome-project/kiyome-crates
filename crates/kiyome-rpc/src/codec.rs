@@ -199,6 +199,12 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
         taken
     }
 
+    /// `true` when nothing is buffered past the values returned: a stream between calls with
+    /// unread bytes is out of step (ruling: M4c-Q106).
+    pub(crate) fn is_drained(&self) -> bool {
+        self.start == self.buf.len()
+    }
+
     /// Reads into the buffer without scanning until it holds `limit` bytes (or `max_value`, when
     /// smaller), each read charged as in [`next`](ValueReader::next): `true` at EOF, `false` once
     /// full. Drops the returned values first; their copies must be gone or handed off
