@@ -463,28 +463,70 @@ fn forged_status_time_far_above_the_state_clock_is_skipped() {
     assert_eq!(clocks(&s).0, 10);
     ml_join(&mut s, "n3", 4);
     assert_eq!(s.member("n3").unwrap().status_ltime, 5);
-    // Replayed events and the ignore-old minimum are checked against the event clock too.
+}
+
+// req: WIRE-002
+#[test]
+fn forged_ascending_times_cannot_ratchet_the_clocks() {
+    // ruling: M4b-Q105 — the clocks after step 1 bound every merged time, so ascending times
+    // cannot each move the clock 2^32 further.
+    let top = u64::MAX - (1 << 32);
+    let mut s = serf();
+    let names: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
+    for n in &names {
+        ml_join(&mut s, n, 2);
+    }
+    events(&mut s);
+    let status = names
+        .iter()
+        .zip(0u64..)
+        .map(|(n, k)| (n.clone(), (10 + k) + ((k + 1) << 32)))
+        .collect();
+    let mut slots = buffer(&[]);
+    for k in 1..=5u64 {
+        let ltime = (k << 32) + k + 10;
+        slots[usize::try_from(ltime % 512).unwrap()] = Some(EventSlot {
+            ltime,
+            events: vec![EventEntry {
+                name: format!("f{k}"),
+                payload: Vec::new(),
+            }],
+        });
+    }
+    let st = SerfPushPull {
+        ltime: top,
+        status_ltimes: status,
+        event_ltime: top,
+        events: slots,
+        ..SerfPushPull::default()
+    };
+    s.merge_remote_state(&push_pull(st), false, S);
+    assert!(s.members().all(|m| m.status_ltime == 0));
+    assert_eq!(events(&mut s), []);
+    let (member, event, _) = clocks(&s);
+    assert_eq!((member, event), (2 + (1 << 32), 2 + (1 << 32)));
+}
+
+// req: EVT-001
+#[test]
+fn ignore_old_minimum_never_sits_above_the_event_clock() {
+    // ruling: M4b-Q105 — `event_min_time` is capped at the event clock.
     let mut s = serf();
     s.set_join_ignore_old(true);
-    let mut slots = buffer(&[(1 << 32, "ok")]);
-    slots[3] = Some(EventSlot {
-        ltime: (1 << 40) + 3 * 512,
-        events: vec![EventEntry {
-            name: "far".into(),
-            payload: Vec::new(),
-        }],
-    });
     let st = push_pull(SerfPushPull {
         event_ltime: 1 << 40,
-        events: slots,
+        events: buffer(&[(1 << 32, "old")]),
         ..SerfPushPull::default()
     });
     s.merge_remote_state(&st, true, S);
-    let ok_after = clocks(&s).1;
-    assert_eq!(ok_after, (1 << 32) + 2);
-    // `EventLTime` 2^40 was implausible: no minimum, so the event at 2^32 was replayed; the
-    // one at 2^40 + 1536 was skipped.
-    assert_eq!(events(&mut s), vec![info(1 << 32, "ok", b"")]);
+    let clock = clocks(&s).1;
+    assert_eq!(clock, (1 << 32) + 2);
+    // The replayed event is below the minimum; one at the clock is not.
+    assert_eq!(events(&mut s), []);
+    s.on_message(&ev(clock - 1, "below", b""), S);
+    assert_eq!(events(&mut s), []);
+    s.user_event("at", b"", false, S).unwrap();
+    assert_eq!(events(&mut s), vec![info(clock, "at", b"")]);
 }
 
 // req: WIRE-002
@@ -599,8 +641,9 @@ fn merge_without_ignore_old_replays_every_slot() {
 
 // req: EVT-001
 #[test]
-fn replay_takes_no_rate_token() {
-    // ruling: M4b-Q77, M4b-Q104 — 10 slots of 60 events at one `now`, past the 512 rate.
+fn replay_delivers_every_event_and_queues_within_the_rate() {
+    // ruling: M4b-Q77, M4b-Q104 — 10 slots of 60 events at one `now`: all are delivered,
+    // and at most `event_rate` (512) are queued for rebroadcast.
     let entries: Vec<(u64, String)> = (1..=10)
         .flat_map(|t| (0..60).map(move |i| (t, format!("e{i}"))))
         .collect();
@@ -613,7 +656,7 @@ fn replay_takes_no_rate_token() {
     let mut s = serf();
     s.merge_remote_state(&st, false, S);
     assert_eq!(events(&mut s).len(), 600);
-    assert_eq!(queued(&mut s).len(), 600);
+    assert_eq!(queued(&mut s).len(), 512);
 }
 
 // req: EVT-001
@@ -666,7 +709,7 @@ fn undecodable_state_is_ignored() {
     let before = s.local_state();
     s.merge_remote_state(&huge, false, S);
     assert_eq!(s.local_state(), before);
-    // With the default limits the same state decodes, and about 2.3 MiB of nil slots exceeds
+    // With the default limits the same state decodes, and about 2.3 M bytes of nil slots exceeds
     // `U` (2 197 520) though not `2·len`.
     assert!(begin_state_merge(&huge, false, false, &limits).is_ok());
     let n: u32 = 2_300_000;
