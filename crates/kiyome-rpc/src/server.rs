@@ -99,6 +99,11 @@ impl Body {
         }
     }
 
+    /// The bytes and the charge apart, so the charge can outlive the bytes' move.
+    pub(crate) fn split(self) -> (Vec<u8>, Option<OwnedSemaphorePermit>) {
+        (self.bytes, self.charge)
+    }
+
     /// Returns its permits to the budget; the bytes stay.
     pub fn release(&mut self) {
         self.charge = None;
@@ -146,11 +151,9 @@ pub trait Router: Clone + Send + Sync + 'static {
     /// Answers one call; the compatibility path, planned for removal once both products
     /// implement [`call_body`](Router::call_body). `body` is the raw msgpack request body.
     ///
-    /// Reached through the default `call_body`, which takes the bytes with [`Body::into_vec`]:
-    /// the body's budget charge is released then, before this method runs, so a router that
-    /// implements only `call` holds its request bytes outside the listener budget while it works
-    /// (as in `v0.7.0`, where the reader's copy was dropped before the call). Cancel-safety is
-    /// as for `call_body`.
+    /// Reached through the default `call_body`, which keeps the body's budget charge until this
+    /// call's future ends or is dropped, as in `v0.7.0`. Bytes that `call` moves into a spawned
+    /// task escape the charge. Cancel-safety is as for `call_body`.
     fn call(
         &self,
         method: String,
@@ -159,7 +162,8 @@ pub trait Router: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Reply> + Send;
 
     /// Answers one call; the session always calls this. `body` is the raw msgpack request body,
-    /// with its budget charge. The default calls [`call`](Router::call) with `body.into_vec()`.
+    /// with its budget charge. The default calls [`call`](Router::call) with the bytes and holds
+    /// the charge until that call ends (ruling: M4c-Q107).
     ///
     /// The returned future may be dropped at any `.await`: the session drops it when the client
     /// resets the stream during the call (ruling: M4c-Q89), so keep state that must survive (a
@@ -175,7 +179,13 @@ pub trait Router: Clone + Send + Sync + 'static {
         body: Body,
         peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send {
-        self.call(method, body.into_vec(), peer)
+        let (bytes, charge) = body.split();
+        let call = self.call(method, bytes, peer);
+        async move {
+            let reply = call.await;
+            drop(charge);
+            reply
+        }
     }
 }
 
