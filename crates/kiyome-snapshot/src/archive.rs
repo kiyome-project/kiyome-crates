@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::rc::Rc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -47,7 +47,8 @@ pub struct SnapshotMeta {
     pub configuration: Configuration,
     /// Raft index of that configuration.
     pub configuration_index: u64,
-    /// Byte length of `state.bin`. [`write_archive`] sets it.
+    /// Byte length of `state.bin`. [`write_archive`] and
+    /// [`write_archive_with`] set it.
     pub size: u64,
 }
 
@@ -178,23 +179,27 @@ pub enum ArchiveError {
         /// The limit it exceeded.
         limit: u64,
     },
-    /// `Size` in `meta.json` is not the length of `state.bin`.
+    /// `Size` in `meta.json` is not the length of `state.bin`. When writing,
+    /// [`write_archive_with`] was not given the length it was told.
     #[error("snapshot meta.json size {meta} but state.bin has {actual} bytes")]
     Size {
         /// `Size` from `meta.json`.
         meta: u64,
-        /// Length of `state.bin`.
+        /// Length of `state.bin`. When writing too much, the length up to
+        /// the first piece that did not fit.
         actual: u64,
     },
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    hex(&Sha256::digest(data))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 fn len(data: &[u8]) -> u64 {
@@ -215,6 +220,71 @@ fn set_checksum(header: &mut tar::Header) {
     }
 }
 
+/// The tar header of a member of `size` bytes.
+fn header(name: &str, size: u64, mtime: u64) -> io::Result<tar::Header> {
+    let mut header = tar::Header::new_ustar();
+    header.set_size(size);
+    header.set_mode(0o600);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(mtime);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_device_major(0)?;
+    header.set_device_minor(0)?;
+    header.set_path(name)?;
+    set_checksum(&mut header);
+    Ok(header)
+}
+
+/// Why [`StateWriter`] stopped taking bytes.
+enum Failure {
+    /// Given more than the announced length: this many bytes so far.
+    Long(u64),
+    /// Writing to the sink failed.
+    Io(io::Error),
+}
+
+/// The writer [`write_archive_with`] hands out: hashes and counts `state.bin`
+/// on its way into the archive. A failure is kept, so a producer that ignores
+/// it cannot end up with an `Ok`.
+struct StateWriter<'a, W: Write> {
+    out: &'a mut W,
+    hash: Sha256,
+    announced: u64,
+    written: u64,
+    failure: Option<Failure>,
+}
+
+impl<W: Write> StateWriter<'_, W> {
+    fn check(&self) -> io::Result<()> {
+        match &self.failure {
+            None => Ok(()),
+            Some(Failure::Long(_)) => Err(io::Error::other("state.bin is too long")),
+            Some(Failure::Io(e)) => Err(io::Error::new(e.kind(), e.to_string())),
+        }
+    }
+}
+
+impl<W: Write> Write for StateWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        if len(buf) > self.announced - self.written {
+            self.failure = Some(Failure::Long(self.written.saturating_add(len(buf))));
+        } else if let Err(e) = self.out.write_all(buf) {
+            self.failure = Some(Failure::Io(e));
+        } else {
+            self.hash.update(buf);
+            self.written += len(buf);
+        }
+        self.check().map(|()| buf.len())
+    }
+
+    /// Does not flush the sink: that would change the compressed bytes.
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()
+    }
+}
+
 /// Writes a snapshot archive of `state_bin` to `out` and returns `out`.
 ///
 /// `meta.size` is replaced by the length of `state_bin`. `mtime` (unix seconds)
@@ -222,45 +292,87 @@ fn set_checksum(header: &mut tar::Header) {
 ///
 /// # Errors
 /// [`ArchiveError::Io`] if writing fails, [`ArchiveError::Meta`] if the
-/// metadata cannot be encoded.
+/// metadata cannot be encoded. After an error, `out` holds a partial archive
+/// that must be thrown away.
 pub fn write_archive<W: Write>(
     out: W,
     meta: &SnapshotMeta,
     state_bin: &[u8],
     mtime: u64,
 ) -> Result<W, ArchiveError> {
+    write_archive_with(out, meta, len(state_bin), mtime, |w| w.write_all(state_bin))
+}
+
+/// [`write_archive`] for a `state.bin` that is not held in memory: `write`
+/// gives its `state_bin_len` bytes, in any number of pieces. The tar stream is
+/// the same. The compressed bytes are the same only with flate2's default
+/// backend (`miniz_oxide`): another one, which any crate in the build can
+/// enable, may compress pieces differently.
+///
+/// `meta.size` is replaced by `state_bin_len`. Flushing the writer handed to
+/// `write` does not flush `out`.
+///
+/// # Errors
+/// [`ArchiveError::Size`] if `write` gives more or fewer than `state_bin_len`
+/// bytes, [`ArchiveError::Io`] if writing to `out` or `write` itself fails,
+/// [`ArchiveError::Meta`] if the metadata cannot be encoded. After an error,
+/// `out` holds a partial archive (it may even end like a whole gzip or tar
+/// stream) that must be thrown away.
+pub fn write_archive_with<W: Write>(
+    out: W,
+    meta: &SnapshotMeta,
+    state_bin_len: u64,
+    mtime: u64,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<W, ArchiveError> {
     let meta = SnapshotMeta {
-        size: len(state_bin),
+        size: state_bin_len,
         ..meta.clone()
     };
     let mut meta_json = serde_json::to_vec(&meta)?;
     meta_json.push(b'\n');
-    let sums = format!(
-        "{}  {META}\n{}  {STATE}\n",
-        sha256_hex(&meta_json),
-        sha256_hex(state_bin)
-    );
 
     let gz = flate2::GzBuilder::new().write(out, Compression::default());
     let mut tar = tar::Builder::new(gz);
-    for (name, data) in [
-        (META, meta_json.as_slice()),
-        (STATE, state_bin),
-        (SUMS, sums.as_bytes()),
-    ] {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(len(data));
-        header.set_mode(0o600);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(mtime);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_device_major(0)?;
-        header.set_device_minor(0)?;
-        header.set_path(name)?;
-        set_checksum(&mut header);
-        tar.append(&header, data)?;
+    tar.append(&header(META, len(&meta_json), mtime)?, meta_json.as_slice())?;
+
+    // `tar::Builder` only takes a reader, so this entry is written by hand:
+    // header, data, zeros to the next 512-byte block.
+    let gz = tar.get_mut();
+    gz.write_all(header(STATE, state_bin_len, mtime)?.as_bytes())?;
+    let mut state = StateWriter {
+        out: gz,
+        hash: Sha256::new(),
+        announced: state_bin_len,
+        written: 0,
+        failure: None,
+    };
+    let produced = write(&mut state);
+    match state.failure {
+        Some(Failure::Long(actual)) => {
+            return Err(ArchiveError::Size {
+                meta: state_bin_len,
+                actual,
+            });
+        }
+        Some(Failure::Io(e)) => return Err(e.into()),
+        None => produced?,
     }
+    if state.written != state_bin_len {
+        return Err(ArchiveError::Size {
+            meta: state_bin_len,
+            actual: state.written,
+        });
+    }
+    let state_hash = hex(&state.hash.finalize());
+    let padding = (512 - state_bin_len % 512) % 512;
+    io::copy(&mut io::repeat(0).take(padding), state.out)?;
+
+    let sums = format!(
+        "{}  {META}\n{state_hash}  {STATE}\n",
+        sha256_hex(&meta_json)
+    );
+    tar.append(&header(SUMS, len(sums.as_bytes()), mtime)?, sums.as_bytes())?;
     Ok(tar.into_inner()?.finish()?)
 }
 

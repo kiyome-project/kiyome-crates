@@ -13,7 +13,7 @@ use std::io::Read;
 
 use kiyome_snapshot::{
     ArchiveError, Configuration, Limits, Server, SnapshotMeta, StateBin, read_archive,
-    read_archive_with_limits, snapshot_id, write_archive,
+    read_archive_with_limits, snapshot_id, write_archive, write_archive_with,
 };
 use sha2::{Digest, Sha256};
 
@@ -547,4 +547,185 @@ fn long_name_entry_is_capped() {
         ),
         "{e}"
     );
+}
+
+/// `write_archive_with` given `state` in pieces of `piece` bytes, flushing
+/// after each.
+fn streamed(meta: &SnapshotMeta, announced: u64, state: &[u8], piece: usize) -> Vec<u8> {
+    write_archive_with(Vec::new(), meta, announced, 7, |w| {
+        w.write_all(&[])?;
+        for chunk in state.chunks(piece) {
+            w.write_all(chunk)?;
+            w.flush()?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+// req: SNAP-002
+#[test]
+fn streamed_archive_is_byte_identical() {
+    let meta = SnapshotMeta::new(1, 5, 0, Configuration::default(), 1);
+    // SHA-256 of the tar stream as kiyome-crates v0.10.0 wrote it.
+    for (n, tar) in [
+        (
+            0u32,
+            "56f7ec54adfdc162f0449f92bbf48efa7b8cc269534c19abebf9cf56e4f039f2",
+        ),
+        (
+            1,
+            "96dd5658831e5185d10420dd6da6f373e41bd72540f9d16d23c254af4d88b392",
+        ),
+        (
+            511,
+            "0fb2dad55a0b5cb4018220404e0de1a84a2cff45722e623a70083dbb20ef1846",
+        ),
+        (
+            512,
+            "9e39fe0a10ceb12b73f48c0a09cc4ef89abf94243ebdc5436cdb1ec49246c3a6",
+        ),
+        (
+            513,
+            "cbb1234fac4e79283b80073cfb5a0204dfa94150787dc4ecf79672b79bfc4d6c",
+        ),
+        (
+            100_000,
+            "0f004a96ef4276d228f2fd570d88daf072a612ab7c95a5b17fa9ad70c163b6bb",
+        ),
+    ] {
+        let state: Vec<u8> = (0..n).map(|i| (i * 7919 % 251) as u8).collect();
+        let whole = write_archive(Vec::new(), &meta, &state, 7).unwrap();
+        assert_eq!(hex(&gunzip(&whole)), tar, "{n}");
+        for piece in [1, 4096] {
+            let out = streamed(&meta, u64::from(n), &state, piece);
+            assert!(out == whole, "{n} bytes in pieces of {piece}");
+        }
+    }
+}
+
+/// The error of an archive announced as `announced` bytes of `state.bin` and
+/// given `pieces`; `strict` passes on the first error of the handed writer,
+/// otherwise every error is ignored.
+fn length_error(announced: u64, pieces: &[&[u8]], strict: bool) -> (u64, u64) {
+    let meta = SnapshotMeta::new(1, 1, 0, Configuration::default(), 1);
+    let e = write_archive_with(Vec::new(), &meta, announced, 0, |w| {
+        for piece in pieces {
+            let written = w.write_all(piece);
+            if strict {
+                written?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    match e {
+        ArchiveError::Size { meta, actual } => (meta, actual),
+        other => panic!("not a size error: {other}"),
+    }
+}
+
+// req: SNAP-002
+#[test]
+fn wrong_state_bin_length_is_an_error() {
+    for strict in [true, false] {
+        assert_eq!(length_error(3, &[b"ab"], strict), (3, 2));
+        assert_eq!(length_error(3, &[b"abcd"], strict), (3, 4));
+        assert_eq!(length_error(3, &[b"ab", b"cd"], strict), (3, 4));
+        assert_eq!(length_error(0, &[b"a"], strict), (0, 1));
+    }
+    // After the first excess piece nothing more is looked at.
+    assert_eq!(length_error(3, &[b"abcd", b"abcde"], false), (3, 4));
+    // Lengths near the top of `u64` and past the 11 octal digits of a ustar
+    // size field.
+    for huge in [1 << 33, u64::MAX - 1, u64::MAX] {
+        assert_eq!(length_error(huge, &[b"abc"], true), (huge, 3));
+    }
+}
+
+/// A sink that fails once, when the `after` bytes it takes are used up, and
+/// then takes everything again.
+#[derive(Debug)]
+struct FailsOnce {
+    after: usize,
+    failed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("disk full")]
+struct DiskFull;
+
+impl std::io::Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.failed && buf.len() > self.after {
+            self.failed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                DiskFull,
+            ));
+        }
+        self.after = self.after.saturating_sub(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `e` is the sink's own error value, not a copy.
+fn is_disk_full(e: &ArchiveError) -> bool {
+    matches!(e, ArchiveError::Io(e)
+        if e.kind() == std::io::ErrorKind::StorageFull
+            && e.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<DiskFull>))
+}
+
+// req: SNAP-002
+#[test]
+fn writer_error_is_passed_on() {
+    let meta = SnapshotMeta::new(1, 1, 0, Configuration::default(), 1);
+    // Incompressible, so the gzip encoder reaches the sink during `state.bin`.
+    let mut x = 1u32;
+    let state: Vec<u8> = (0..200_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x.to_le_bytes()[0]
+        })
+        .collect();
+    let out = || FailsOnce {
+        after: 1000,
+        failed: false,
+    };
+
+    // The producer passes on, ignores or replaces the error it sees.
+    for reaction in 0..3 {
+        let e = write_archive_with(out(), &meta, state.len() as u64, 0, |w| {
+            let mut seen = Ok(());
+            for chunk in state.chunks(4096) {
+                seen = seen.and(w.write_all(chunk));
+            }
+            assert_eq!(
+                seen.as_ref().unwrap_err().kind(),
+                std::io::ErrorKind::StorageFull
+            );
+            assert!(w.flush().is_err());
+            match reaction {
+                0 => seen,
+                1 => Ok(()),
+                _ => Err(std::io::Error::other("cannot encode")),
+            }
+        })
+        .unwrap_err();
+        assert!(is_disk_full(&e), "{reaction}: {e}");
+    }
+
+    // The producer's own error, with too few bytes written by then.
+    let e = write_archive_with(Vec::new(), &meta, 9, 0, |w| {
+        w.write_all(b"abc")?;
+        Err(std::io::Error::other("cannot encode"))
+    })
+    .unwrap_err();
+    assert_eq!(e.to_string(), "snapshot archive: cannot encode");
 }
