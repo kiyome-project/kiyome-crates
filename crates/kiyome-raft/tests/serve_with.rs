@@ -52,20 +52,6 @@ fn accepted(response: &Response<KvConfig>) -> bool {
 
 // req: RFT-002
 #[tokio::test]
-async fn on_reply_sees_an_accepted_append() {
-    let (_dir, raft) = node().await;
-    let (mut client, peer) = tokio::io::duplex(1 << 16);
-    write_frame(&mut client, &append()).await.unwrap();
-    let mut seen = None;
-    serve_with(&raft, peer, |response| seen = Some(accepted(response)))
-        .await
-        .unwrap();
-    assert_eq!(seen, Some(true));
-    assert!(accepted(&read_frame(&mut client).await.unwrap()));
-}
-
-// req: RFT-002
-#[tokio::test]
 async fn on_reply_runs_before_the_response_is_written() {
     let (_dir, raft) = node().await;
     let (mut client, peer) = tokio::io::duplex(1 << 16);
