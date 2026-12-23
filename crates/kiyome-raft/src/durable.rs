@@ -4,13 +4,28 @@
 //! log at once. If the install then fails or is interrupted, the log on disk is purged beyond
 //! the newest stored snapshot and the node can never start again. [`pair`] wraps a log store and
 //! a state machine so that a purge waits until a snapshot covering it is stored. If the state
-//! machine fails or its task ends first, the purge fails and nothing is purged: the node stops,
-//! starts again from its old state and gets the snapshot anew.
+//! machine fails or its task ends first, the purge fails and nothing is purged. The node stops, and
+//! after a failure that passes (a full disk, a crash) it starts again from its old state and gets
+//! the snapshot anew. An `apply` that always fails on the same entry fails again at each start.
 //!
 //! # What the state machine must do
 //!
 //! `install_snapshot` and `build_snapshot` may return `Ok` only once the snapshot is durable on
-//! disk: the purge follows immediately. `get_current_snapshot` returns the newest stored one.
+//! disk: the purge follows immediately. `get_current_snapshot` returns the newest stored one, and
+//! only a stored one.
+//!
+//! A build runs beside installs. One that began before an install and ends after it must not
+//! replace the installed, newer snapshot: the log may already be purged up to that one.
+//!
+//! A machine that stores its applied state apart from the snapshot stores the snapshot first.
+//! After a crash between the two it opens from the snapshot, the newer one. In the other order
+//! the crash leaves a state that no snapshot covers, and [`pair`] refuses it at every start.
+//!
+//! # What the caller must do
+//!
+//! Give both wrappers to the same `Raft::new`. The wrapped machine with the plain log store
+//! compiles, but nothing waits then. The machine must not change between [`pair`] and
+//! `Raft::new`: if a clone applies entries beyond the log in between, `Raft::new` waits for ever.
 //!
 //! # What waiting costs
 //!
@@ -98,13 +113,18 @@ pub fn check_start<C: RaftTypeConfig>(
 
 /// Wraps `log` and `machine` for `Raft::new`: the log's purges wait for the machine's snapshots.
 ///
-/// Reads the stored snapshot, so the purge `Raft::new` itself may do does not wait. `machine`
-/// may have clones elsewhere; only the wrapper must be owned by openraft.
+/// `machine` may have clones elsewhere, but must not change until `Raft::new` has returned; only
+/// the wrapper must be owned by openraft.
+///
+/// If the machine is ahead of the log (a crash after a snapshot was stored and before the log was
+/// purged), this reads the stored snapshot, and purges a log that ends before it. Such a log can
+/// end in an uncommitted entry of a higher term; `Raft::new` compares log ids, would take that
+/// log for the newer one and leave a hole.
 ///
 /// # Errors
-/// Fails when a store cannot be read, when [`check_start`] does, and with
-/// [`StartError::NoSnapshot`] when `Raft::new` would purge up to a state no stored snapshot
-/// covers.
+/// Fails when a store cannot be read or purged, when [`check_start`] does, and with
+/// [`StartError::NoSnapshot`] when the machine is ahead of the log and no stored snapshot covers
+/// it.
 pub async fn pair<C, LS, SM>(
     mut log: LS,
     mut machine: SM,
@@ -117,20 +137,27 @@ where
     let state = log.get_log_state().await?;
     let (applied, _) = machine.applied_state().await?;
     check_start(&state, applied.as_ref())?;
-    let snapshot = machine.get_current_snapshot().await?;
-    let snapshot = snapshot.and_then(|s| s.meta.last_log_id);
-    if let Some(applied) = applied
-        && Some(&applied) > state.last_log_id.as_ref()
-        && Some(&applied) > snapshot.as_ref()
-    {
-        return Err(StartError::NoSnapshot {
-            applied,
-            last_log: state.last_log_id,
-            snapshot,
-        });
+    let mut durable = None;
+    if let Some(applied) = applied {
+        let last_log = state.last_log_id;
+        let beyond = last_log.as_ref().is_none_or(|l| applied.index > l.index);
+        if beyond || Some(&applied) > last_log.as_ref() {
+            let snapshot = machine.get_current_snapshot().await?;
+            durable = snapshot.and_then(|s| s.meta.last_log_id);
+            if Some(&applied) > durable.as_ref() {
+                return Err(StartError::NoSnapshot {
+                    applied,
+                    last_log,
+                    snapshot: durable,
+                });
+            }
+        }
+        if beyond {
+            log.purge(applied).await?;
+        }
     }
     let (tx, status) = watch::channel(Status {
-        durable: snapshot,
+        durable,
         failed: None,
     });
     let report = Report(Arc::new(tx));
@@ -167,7 +194,8 @@ impl<NID: NodeId> Report<NID> {
         });
     }
 
-    /// Reports the error in `result`: openraft ends the state machine's task on any error.
+    /// Reports the error in `result`. Any of them stops the node: openraft ends the state machine's
+    /// task, or after a failed build its core.
     fn note<T>(&self, result: &Result<T, StorageError<NID>>) {
         if let Err(e) = result {
             self.failed(e.clone());
@@ -359,6 +387,10 @@ where
     ) -> Result<Option<Snapshot<C>>, StorageError<C::NodeId>> {
         let result = self.inner.get_current_snapshot().await;
         self.report.note(&result);
+        // `Raft::new` takes its purge limit from here; it can be newer than what `pair` saw.
+        if let Ok(Some(snapshot)) = &result {
+            self.report.durable(snapshot.meta.last_log_id.clone());
+        }
         result
     }
 }
