@@ -22,7 +22,7 @@ use kiyome_gossip::internals::wire::{self, Ack, Alive, Msg, Vsn};
 use kiyome_gossip::internals::{Core, Transmit};
 use kiyome_gossip::{
     Delegate, MemberStatus, Memberlist, MemberlistConfig, MergeCheck, Pool, PoolConfig, SerfConfig,
-    SerfEvent, SerfLimits, SerfMember, SerfTimings, Timings, Transport,
+    SerfEvent, SerfLimits, SerfMember, SerfTimings, Timings, Transport, TurmoilTransport,
 };
 use kiyome_testkit::{FakeClock, SeededRng, SeqIdGen};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -438,9 +438,9 @@ impl<D: Delegate> Board<D> {
 /// One simulation step, and the fixed link latency (as in `kiyome-rpc/tests/support`).
 pub const TICK: Duration = Duration::from_millis(1);
 
-/// turmoil's simulated UDP and TCP, with switches the tests flip.
+/// The crate's [`TurmoilTransport`], with switches the tests flip (ruling M4d-Q9).
 #[derive(Debug, Clone, Default)]
-pub struct TurmoilTransport {
+pub struct KnobTransport {
     /// Drops every datagram this host sends.
     pub drop_udp: Arc<AtomicBool>,
     /// Holds every write on accepted streams while set.
@@ -499,7 +499,7 @@ impl AsyncWrite for SimStream {
     }
 }
 
-impl Transport for TurmoilTransport {
+impl Transport for KnobTransport {
     type Udp = turmoil::net::UdpSocket;
     type Stream = SimStream;
     type Listener = turmoil::net::TcpListener;
@@ -511,17 +511,17 @@ impl Transport for TurmoilTransport {
         while self.stall_udp.load(Ordering::SeqCst) {
             tokio::time::sleep(TICK).await;
         }
-        s.send_to(buf, to).await
+        TurmoilTransport.send_to(s, buf, to).await
     }
 
     async fn recv_from(&self, s: &Self::Udp, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let got = s.recv_from(buf).await;
+        let got = TurmoilTransport.recv_from(s, buf).await;
         self.received.fetch_add(1, Ordering::SeqCst);
         got
     }
 
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
-        let (inner, peer) = l.accept().await?;
+        let (inner, peer) = TurmoilTransport.accept(l).await?;
         let stream = SimStream {
             inner,
             stall: Some(self.stall_accepted.clone()),
@@ -531,7 +531,7 @@ impl Transport for TurmoilTransport {
     }
 
     async fn connect(&self, to: SocketAddr) -> io::Result<Self::Stream> {
-        let inner = turmoil::net::TcpStream::connect(to).await?;
+        let inner = TurmoilTransport.connect(to).await?;
         Ok(SimStream {
             inner,
             stall: None,
@@ -540,15 +540,15 @@ impl Transport for TurmoilTransport {
     }
 
     fn resolve(&self, host: &str) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send {
-        std::future::ready(Ok(vec![turmoil::lookup(host)]))
+        TurmoilTransport.resolve(host)
     }
 
     fn udp_local_addr(&self, s: &Self::Udp) -> io::Result<SocketAddr> {
-        s.local_addr()
+        TurmoilTransport.udp_local_addr(s)
     }
 
     fn listener_local_addr(&self, l: &Self::Listener) -> io::Result<SocketAddr> {
-        l.local_addr()
+        TurmoilTransport.listener_local_addr(l)
     }
 }
 
@@ -559,7 +559,7 @@ pub fn alive_tasks() -> usize {
         .num_alive_tasks()
 }
 
-pub type Ml = Memberlist<TurmoilTransport>;
+pub type Ml = Memberlist<KnobTransport>;
 type Job = Box<dyn FnOnce(Arc<Ml>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 /// One state change a host saw: when, which member, its state, address and incarnation.
@@ -577,7 +577,7 @@ pub struct Seen {
 pub struct Peer {
     pub name: String,
     pub host: String,
-    pub transport: TurmoilTransport,
+    pub transport: KnobTransport,
     pub delegate: Arc<Recorder>,
     /// The member list, refreshed every tick.
     pub view: Arc<Mutex<Vec<Member>>>,
@@ -723,7 +723,7 @@ impl Cluster<'_> {
         let peer = Peer {
             name: spec.name.clone(),
             host: spec.host.clone(),
-            transport: TurmoilTransport::default(),
+            transport: KnobTransport::default(),
             delegate: Arc::new(Recorder {
                 local_state: spec.local_state.clone(),
                 ..Recorder::default()
@@ -892,7 +892,7 @@ impl Cluster<'_> {
 
 // ---- turmoil clusters of the Pool ----
 
-pub type P = Pool<TurmoilTransport>;
+pub type P = Pool<KnobTransport>;
 type PoolJob = Box<dyn FnOnce(Arc<P>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 type Jobs = mpsc::UnboundedSender<Option<PoolJob>>;
 
@@ -947,7 +947,7 @@ impl PoolSpec {
 pub struct PoolPeer {
     pub name: String,
     pub host: String,
-    pub transport: TurmoilTransport,
+    pub transport: KnobTransport,
     /// Every event read from the stream, with the time it was read.
     pub events: Arc<Mutex<Vec<(Duration, SerfEvent)>>>,
     /// While false, the event stream is not read.
@@ -1128,7 +1128,7 @@ impl PoolCluster<'_> {
         let peer = PoolPeer {
             name: spec.name.clone(),
             host: spec.host.clone(),
-            transport: TurmoilTransport::default(),
+            transport: KnobTransport::default(),
             events: Arc::default(),
             drain: Arc::new(AtomicBool::new(true)),
             stream_ended: Arc::default(),

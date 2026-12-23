@@ -1145,6 +1145,7 @@ dependencies = [
  "getrandom 0.4.4",
  "kiyome-codec",
  "kiyome-core",
+ "kiyome-gossip",
  "kiyome-gotypes",
  "kiyome-testkit",
  "proptest",

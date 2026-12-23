@@ -977,7 +977,7 @@ fn dropping_a_member_stops_its_tasks() {
         );
         let before = support::alive_tasks();
         let ml = Memberlist::start(
-            support::TurmoilTransport::default(),
+            support::KnobTransport::default(),
             udp,
             listener,
             cfg,
@@ -1182,7 +1182,7 @@ fn stream_ping_names_the_canonical_advertise_address() {
             Arc::new(kiyome_testkit::SeqIdGen::default()),
         );
         let _ml = Memberlist::start(
-            support::TurmoilTransport::default(),
+            support::KnobTransport::default(),
             udp,
             listener,
             cfg,

@@ -145,6 +145,51 @@ impl Transport for TokioTransport {
     }
 }
 
+/// turmoil's simulated UDP and TCP, for deterministic tests (ARC-7). Behind the crate feature
+/// `turmoil`, off by default: a product enables it in `[dev-dependencies]` only (ruling: M4d-Q9).
+///
+/// Bind the sockets on `0.0.0.0` (turmoil binds no other address) and advertise
+/// `turmoil::lookup(host)`. `resolve` is `turmoil::lookup`, which gives an unknown name a fresh
+/// address instead of failing.
+#[cfg(feature = "turmoil")]
+#[derive(Clone, Debug, Default)]
+pub struct TurmoilTransport;
+
+#[cfg(feature = "turmoil")]
+impl Transport for TurmoilTransport {
+    type Udp = turmoil::net::UdpSocket;
+    type Stream = turmoil::net::TcpStream;
+    type Listener = turmoil::net::TcpListener;
+
+    async fn send_to(&self, s: &Self::Udp, buf: &[u8], to: SocketAddr) -> io::Result<usize> {
+        s.send_to(buf, to).await
+    }
+
+    async fn recv_from(&self, s: &Self::Udp, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        s.recv_from(buf).await
+    }
+
+    async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
+        l.accept().await
+    }
+
+    async fn connect(&self, to: SocketAddr) -> io::Result<Self::Stream> {
+        turmoil::net::TcpStream::connect(to).await
+    }
+
+    fn resolve(&self, host: &str) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send {
+        std::future::ready(Ok(vec![turmoil::lookup(host)]))
+    }
+
+    fn udp_local_addr(&self, s: &Self::Udp) -> io::Result<SocketAddr> {
+        s.local_addr()
+    }
+
+    fn listener_local_addr(&self, l: &Self::Listener) -> io::Result<SocketAddr> {
+        l.local_addr()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
