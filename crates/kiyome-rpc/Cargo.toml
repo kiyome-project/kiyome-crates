@@ -25,6 +25,8 @@ turmoil = { workspace = true, optional = true }
 yamux.workspace = true
 
 [dev-dependencies]
+# The global allocator of `tests/reply_memory.rs`, which measures what a reply holds.
+dhat.workspace = true
 # The crate's own tests run on its turmoil `Net`.
 kiyome-rpc = { workspace = true, features = ["turmoil"] }
 kiyome-testkit.workspace = true

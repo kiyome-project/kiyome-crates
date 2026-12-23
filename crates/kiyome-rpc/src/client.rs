@@ -24,6 +24,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 use crate::codec::{ReadError, RequestHeader, ResponseHeader, ValueReader};
 use crate::listener::lock;
 use crate::net::{BoxIo, Net};
+use crate::server::Body;
 
 /// What a dialled connection starts with (`rpc.md` §1, §8.4).
 #[derive(Debug, Clone)]
@@ -218,8 +219,9 @@ impl PoolConfig {
 
 /// A reply body that stays charged to [`PoolConfig::reply_budget`] until it is dropped.
 ///
-/// Like [`Body`](crate::Body) it reads as a byte slice and has `into_vec` and `charged`. It has
-/// no `release`: the pool's reply is handed on or dropped whole, and `into_vec` ends the charge.
+/// Like [`Body`] it reads as a byte slice and has `into_vec` and `charged`. It has no `release`:
+/// the pool's reply is handed on or dropped whole; `into_vec` ends the charge, and `into_charged`
+/// hands it on.
 pub struct HeldReply {
     body: Vec<u8>,
     charge: Option<OwnedSemaphorePermit>,
@@ -248,6 +250,14 @@ impl HeldReply {
     #[must_use]
     pub fn into_vec(self) -> Vec<u8> {
         self.body
+    }
+
+    /// The body with its charge, as a [`Body`] a router can reply with
+    /// ([`Router::call_charged`](crate::Router::call_charged)): the charge then stays until the
+    /// session has written it (ruling: M4d-Q4).
+    #[must_use]
+    pub fn into_charged(self) -> Body {
+        Body::held(self.body, self.charge)
     }
 }
 
@@ -505,7 +515,8 @@ impl Session {
         self.opens.send(tx).map_err(|_| closed())?;
         let mut stream = rx.await.map_err(|_| closed())?.compat();
         if let Some(byte) = cfg.stream_byte {
-            // Queued, not flushed: it leaves with the stream's first request.
+            // Not flushed: written before the first request, which flushes both; whether they
+            // share a yamux frame is yamux's.
             stream.write_all(&[byte]).await?;
         }
         let reader = ValueReader::new(stream, cfg.max_value);
