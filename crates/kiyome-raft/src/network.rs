@@ -5,6 +5,10 @@
 //! frame. The stream type is abstracted by [`Connector`], so the same code runs
 //! over tokio TCP, over turmoil's simulated network in tests, and later over an
 //! `kiyome-rpc` stream.
+//!
+//! The request frame changed in 0.10: it was a bare [`Request`] and is now an
+//! [`Envelope`]. There is no fallback for bare frames, so every node of a
+//! cluster must run the same frame format and upgrade together.
 
 use std::future::Future;
 use std::io;
@@ -83,10 +87,10 @@ pub fn frame_len<T: Serialize>(value: &T) -> io::Result<usize> {
         .map_err(io::Error::other)
 }
 
-/// Reads one length-prefixed frame.
+/// Reads one length-prefixed frame. The payload must decode exactly, with no bytes left over.
 ///
 /// # Errors
-/// Fails on I/O errors, oversized frames or invalid encoding.
+/// Fails on I/O errors, oversized frames, invalid encoding or trailing bytes.
 pub async fn read_frame<R, T>(reader: &mut R) -> io::Result<T>
 where
     R: AsyncRead + Unpin,
@@ -102,7 +106,15 @@ where
 {
     let len = checked_len(reader.read_u32().await?, max)?;
     let buf = read_payload(reader, len).await?;
-    postcard::from_bytes(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let (value, rest) = postcard::take_from_bytes(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !rest.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in frame",
+        ));
+    }
+    Ok(value)
 }
 
 /// Initial payload capacity; the buffer grows only with bytes that arrive.
@@ -155,6 +167,10 @@ pub enum Request<C: RaftTypeConfig> {
 }
 
 /// A request frame: the request and the id of the node it is for (ruling: M4d-Q70).
+///
+/// New in 0.10, replacing the bare [`Request`] frame. [`serve`] has no fallback for bare
+/// frames: one is refused unless its bytes happen to decode exactly as an `Envelope` for the
+/// serving node, so all nodes of a cluster must upgrade together.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct Envelope<C: RaftTypeConfig> {
@@ -178,6 +194,23 @@ pub enum Response<C: RaftTypeConfig> {
     ),
 }
 
+/// Refuses `envelope` unless it is for node `me` (ruling: M4d-Q70).
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidData`] ("frame for another node") when `envelope.target` is not
+/// `me`: the same refusal [`serve`] gives. A server that answers frames itself checks each one
+/// before running any Raft method.
+pub fn check_target<C: RaftTypeConfig>(envelope: &Envelope<C>, me: &C::NodeId) -> io::Result<()> {
+    if envelope.target == *me {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame for another node",
+        ))
+    }
+}
+
 /// Serves one connection: reads a request, hands it to `raft`, writes the response.
 ///
 /// # Errors
@@ -191,10 +224,11 @@ where
     serve_with(raft, stream, |_| {}).await
 }
 
-/// [`serve`], calling `on_reply` with the response before it is written (ruling: M4d-Q81).
+/// [`serve`], calling `on_reply` with the response before it is written (ruling: M4d-Q73).
 ///
-/// `on_reply` runs after the request's Raft method; the response's variant names the request's
-/// kind. A peer that has its answer can rely on `on_reply` having run.
+/// `on_reply` runs only for a frame addressed to this node, after its Raft method ran; the
+/// response's variant names the request's kind. It is never called for a refused frame. A
+/// peer that has its answer can rely on `on_reply` having run.
 ///
 /// # Errors
 /// As [`serve`].
@@ -204,14 +238,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&Response<C>),
 {
-    let Envelope { target, request } = read_frame::<_, Envelope<C>>(&mut stream).await?;
-    if target != raft.metrics().borrow().id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame for another node",
-        ));
-    }
-    let response: Response<C> = match request {
+    let envelope: Envelope<C> = read_frame(&mut stream).await?;
+    check_target(&envelope, &raft.metrics().borrow().id)?;
+    let response: Response<C> = match envelope.request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
         Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
@@ -697,6 +726,11 @@ mod tests {
         a.write_all(&[0xff]).await.unwrap();
         let err = read_frame::<_, String>(&mut b).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // A frame with bytes after the value is refused.
+        write_frame(&mut a, &(7_u8, 8_u8)).await.unwrap();
+        let err = read_frame::<_, u8>(&mut b).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     // req: RFT-002
@@ -764,6 +798,15 @@ mod tests {
         max: u32,
         reply: fn() -> AppendEntriesResponse<u64>,
     ) -> (StreamNetwork<KvConfig, Fake>, Sent) {
+        recording_to(2, max, reply).await
+    }
+
+    /// [`recording`] for a client of node `target`.
+    async fn recording_to(
+        target: u64,
+        max: u32,
+        reply: fn() -> AppendEntriesResponse<u64>,
+    ) -> (StreamNetwork<KvConfig, Fake>, Sent) {
         let sent = Sent::default();
         let log = Arc::clone(&sent);
         let respond: Responder = Arc::new(move |req| {
@@ -779,7 +822,10 @@ mod tests {
             refuse: false,
         };
         let mut factory = StreamNetworkFactory::<KvConfig, _>::new(fake).with_max_frame(max);
-        (factory.new_client(2, &BasicNode::new("peer")).await, sent)
+        (
+            factory.new_client(target, &BasicNode::new("peer")).await,
+            sent,
+        )
     }
 
     fn log_id(index: u64) -> LogId<u64> {
@@ -889,27 +935,29 @@ mod tests {
         }
     }
 
-    /// The real frame of the first `k` entries of `rpc`, as M4c-Q7 says they are sent.
-    fn part_len(rpc: &AppendEntriesRequest<KvConfig>, k: usize) -> usize {
+    /// The real frame to `target` of the first `k` entries of `rpc`, as M4c-Q7 says they are sent.
+    fn part_len(target: u64, rpc: &AppendEntriesRequest<KvConfig>, k: usize) -> usize {
         let mut part = rpc.clone();
         part.entries.truncate(k);
         if k < rpc.entries.len() {
             part.leader_commit = part.leader_commit.min(Some(part.entries[k - 1].log_id));
         }
         let envelope = Envelope::<KvConfig> {
-            target: 2,
+            target,
             request: Request::Append(part),
         };
         postcard::to_stdvec(&envelope).unwrap().len()
     }
 
-    /// Sends `rpc` under `max`: the response, and each written frame's (size, entry count).
+    /// Sends `rpc` to `target` under `max`: the response, and each written frame's (size, entry
+    /// count).
     async fn send_under(
+        target: u64,
         rpc: &AppendEntriesRequest<KvConfig>,
         max: usize,
     ) -> (Option<AppendEntriesResponse<u64>>, Vec<(usize, usize)>) {
         let max = u32::try_from(max).unwrap();
-        let (mut net, sent) = recording(max, || AppendEntriesResponse::Success).await;
+        let (mut net, sent) = recording_to(target, max, || AppendEntriesResponse::Success).await;
         let resp = net.append_entries(rpc.clone(), option()).await.ok();
         let sent = sent.lock().unwrap();
         (
@@ -920,39 +968,42 @@ mod tests {
 
     // req: RFT-002
     #[tokio::test]
-    async fn frames_never_exceed_the_limit_for_any_leader_id() {
+    async fn frames_never_exceed_the_limit_for_any_leader_and_target_id() {
         let rpc = old_term_append(10);
-        let lens: Vec<usize> = (1..=10).map(|k| part_len(&rpc, k)).collect();
-        for max in lens[0] - 1..=lens[9] + 1 {
-            let fit = lens.iter().take_while(|&&n| n <= max).count();
-            let want_resp = match fit {
-                0 => None,
-                10 => Some(AppendEntriesResponse::Success),
-                k => Some(AppendEntriesResponse::PartialSuccess(Some(
-                    rpc.entries[k - 1].log_id,
-                ))),
-            };
-            let want_sent: Vec<_> = (fit > 0)
-                .then(|| (lens[fit - 1], fit))
-                .into_iter()
-                .collect();
-            assert_eq!(
-                send_under(&rpc, max).await,
-                (want_resp, want_sent),
-                "max {max}"
-            );
-        }
+        // A 1-byte and a 10-byte target varint.
+        for target in [2, u64::MAX] {
+            let lens: Vec<usize> = (1..=10).map(|k| part_len(target, &rpc, k)).collect();
+            for max in lens[0] - 1..=lens[9] + 1 {
+                let fit = lens.iter().take_while(|&&n| n <= max).count();
+                let want_resp = match fit {
+                    0 => None,
+                    10 => Some(AppendEntriesResponse::Success),
+                    k => Some(AppendEntriesResponse::PartialSuccess(Some(
+                        rpc.entries[k - 1].log_id,
+                    ))),
+                };
+                let want_sent: Vec<_> = (fit > 0)
+                    .then(|| (lens[fit - 1], fit))
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    send_under(target, &rpc, max).await,
+                    (want_resp, want_sent),
+                    "target {target} max {max}"
+                );
+            }
 
-        // Only the first entry fits, in a frame of exactly `max`.
-        let (resp, sent) = send_under(&rpc, lens[0]).await;
-        assert_eq!(sent, [(lens[0], 1)]);
-        let first = rpc.entries[0].log_id;
-        assert_eq!(
-            resp,
-            Some(AppendEntriesResponse::PartialSuccess(Some(first)))
-        );
-        // The exact boundary: five entries in a frame of exactly `max`.
-        assert_eq!(send_under(&rpc, lens[4]).await.1, [(lens[4], 5)]);
+            // Only the first entry fits, in a frame of exactly `max`.
+            let (resp, sent) = send_under(target, &rpc, lens[0]).await;
+            assert_eq!(sent, [(lens[0], 1)]);
+            let first = rpc.entries[0].log_id;
+            assert_eq!(
+                resp,
+                Some(AppendEntriesResponse::PartialSuccess(Some(first)))
+            );
+            // The exact boundary: five entries in a frame of exactly `max`.
+            assert_eq!(send_under(target, &rpc, lens[4]).await.1, [(lens[4], 5)]);
+        }
     }
 
     // req: RFT-002

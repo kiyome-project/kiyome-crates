@@ -9,13 +9,15 @@ use std::sync::Arc;
 use kiyome_raft::kv::{KvConfig, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{
-    Envelope, Request, Response, StreamNetworkFactory, TcpConnector, read_frame, serve, write_frame,
+    Envelope, Request, Response, StreamNetworkFactory, TcpConnector, check_target, read_frame,
+    serve, serve_with, write_frame,
 };
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
 };
 use openraft::storage::SnapshotMeta;
 use openraft::{CommittedLeaderId, Config, Entry, EntryPayload, LogId, Raft, Vote};
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
@@ -24,11 +26,16 @@ const ME: u64 = 3;
 
 /// An uninitialized node `ME`: it never starts an election, so only frames change its vote.
 async fn node() -> (TempDir, Raft<KvConfig>) {
+    node_with(ME).await
+}
+
+/// [`node`] with id `id`.
+async fn node_with(id: u64) -> (TempDir, Raft<KvConfig>) {
     let dir = tempfile::tempdir().unwrap();
     let store = RedbLogStore::<KvConfig>::open(dir.path().join("raft.redb")).unwrap();
     let config = Arc::new(Config::default().validate().unwrap());
     let network = StreamNetworkFactory::new(TcpConnector);
-    let raft = Raft::new(ME, config, network, store, KvStateMachine::default())
+    let raft = Raft::new(id, config, network, store, KvStateMachine::default())
         .await
         .unwrap();
     (dir, raft)
@@ -40,10 +47,16 @@ async fn exchange(
     target: u64,
     request: Request<KvConfig>,
 ) -> (io::Result<()>, Vec<u8>) {
+    exchange_frame(raft, &Envelope { target, request }).await
+}
+
+/// Sends `frame` through `serve`: its result and the bytes it answered.
+async fn exchange_frame(
+    raft: &Raft<KvConfig>,
+    frame: &impl Serialize,
+) -> (io::Result<()>, Vec<u8>) {
     let (mut client, peer) = tokio::io::duplex(1 << 16);
-    write_frame(&mut client, &Envelope { target, request })
-        .await
-        .unwrap();
+    write_frame(&mut client, frame).await.unwrap();
     let served = serve(raft, peer).await;
     let mut reply = Vec::new();
     client.read_to_end(&mut reply).await.unwrap();
@@ -127,15 +140,113 @@ async fn frames_for_this_node_are_served() {
         other => panic!("{other:?}"),
     }
     // A chunk from an older term is answered with the current vote, not installed.
-    let stale = Request::Snapshot(InstallSnapshotRequest {
-        vote: Vote::new_committed(1, 1),
+    match answered(&raft, snapshot(Vote::new_committed(1, 1))).await {
+        Response::Snapshot(Ok(resp)) => assert_eq!(resp.vote, Vote::new_committed(5, 1)),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn snapshot(vote: Vote<u64>) -> Request<KvConfig> {
+    Request::Snapshot(InstallSnapshotRequest {
+        vote,
         meta: SnapshotMeta::default(),
         offset: 0,
         data: vec![],
         done: true,
-    });
-    match answered(&raft, stale).await {
-        Response::Snapshot(Ok(resp)) => assert_eq!(resp.vote, Vote::new_committed(5, 1)),
-        other => panic!("{other:?}"),
+    })
+}
+
+// req: RFT-002
+#[tokio::test]
+async fn snapshot_for_another_node_is_refused() {
+    let (_dir, raft) = node().await;
+    assert_refused(exchange(&raft, 2, snapshot(Vote::new_committed(5, 1))).await);
+    assert_eq!(raft.metrics().borrow().vote, Vote::default());
+    // Had node 3 taken leader 1's term-5 vote from the chunk, it could not vote for 2 in term 5.
+    assert!(granted(answered(&raft, vote_from(2)).await));
+}
+
+// req: RFT-002
+#[tokio::test]
+async fn bare_v0_9_frame_is_refused() {
+    // A 0.9 frame: a bare `Request` without a target.
+    let last = LogId::new(CommittedLeaderId::new(0, 7), 9);
+    let bare = Request::<KvConfig>::Vote(VoteRequest::new(Vote::new(1, 1), Some(last)));
+    // Read loosely, its prefix is an `Envelope` for node 1, with bytes left over.
+    let payload = postcard::to_stdvec(&bare).unwrap();
+    let (loose, rest) = postcard::take_from_bytes::<Envelope<KvConfig>>(&payload).unwrap();
+    assert_eq!(loose.target, 1);
+    assert_eq!(rest, [7, 9]);
+
+    let (_dir, raft) = node_with(1).await;
+    assert_refused(exchange_frame(&raft, &bare).await);
+    assert_eq!(raft.metrics().borrow().vote, Vote::default());
+}
+
+/// Sends `request` addressed to `target` through [`serve_with`]: its result, the bytes it
+/// answered and the responses `on_reply` saw.
+async fn exchange_with(
+    raft: &Raft<KvConfig>,
+    target: u64,
+    request: Request<KvConfig>,
+) -> ((io::Result<()>, Vec<u8>), Vec<Response<KvConfig>>) {
+    let (mut client, peer) = tokio::io::duplex(1 << 16);
+    write_frame(&mut client, &Envelope { target, request })
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let served = serve_with(raft, peer, |response: &Response<KvConfig>| {
+        // Round trip through the wire format: `Response` is not `Clone`.
+        seen.push(postcard::from_bytes(&postcard::to_stdvec(response).unwrap()).unwrap());
+    })
+    .await;
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    ((served, reply), seen)
+}
+
+// req: RFT-002
+#[tokio::test]
+async fn on_reply_sees_an_accepted_append() {
+    let (_dir, raft) = node().await;
+    let ((served, reply), seen) = exchange_with(&raft, ME, append(None, &[0])).await;
+    served.unwrap();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [Response::Append(Ok(AppendEntriesResponse::Success))]
+        ),
+        "{seen:?}"
+    );
+    // The response written is the one `on_reply` saw.
+    let written: Response<KvConfig> = read_frame(&mut reply.as_slice()).await.unwrap();
+    assert_eq!(format!("{written:?}"), format!("{:?}", seen[0]));
+}
+
+// req: RFT-002
+#[tokio::test]
+async fn on_reply_is_not_called_for_a_refused_frame() {
+    let (_dir, raft) = node().await;
+    for request in [
+        vote_from(1),
+        append(None, &[0]),
+        snapshot(Vote::new_committed(5, 1)),
+    ] {
+        let (exchanged, seen) = exchange_with(&raft, 2, request).await;
+        assert_refused(exchanged);
+        assert!(seen.is_empty(), "{seen:?}");
     }
+}
+
+// req: RFT-002
+#[test]
+fn check_target_accepts_this_node_and_refuses_another() {
+    let envelope = Envelope::<KvConfig> {
+        target: ME,
+        request: vote_from(1),
+    };
+    check_target(&envelope, &ME).unwrap();
+    let err = check_target(&envelope, &2).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "frame for another node");
 }
