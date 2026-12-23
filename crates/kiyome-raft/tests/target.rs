@@ -1,5 +1,5 @@
 //! Raft frames name their target node, and `serve` refuses a frame for another node
-//! (ruling: M4d-Q70).
+//! (ruling: M4d-Q70) or one without the envelope tag (ruling: M4d-Q74).
 
 #![allow(clippy::unwrap_used, clippy::panic)] // test-only crate
 
@@ -9,8 +9,8 @@ use std::sync::Arc;
 use kiyome_raft::kv::{KvConfig, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{
-    Envelope, Request, Response, StreamNetworkFactory, TcpConnector, check_target, read_frame,
-    serve, serve_with, write_frame,
+    ENVELOPE_TAG, Envelope, Request, Response, StreamNetworkFactory, TcpConnector, check_target,
+    read_frame, serve, serve_with, write_frame,
 };
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
@@ -166,21 +166,52 @@ async fn snapshot_for_another_node_is_refused() {
     assert!(granted(answered(&raft, vote_from(2)).await));
 }
 
+/// The envelope before M4d-Q74: target and request, untagged.
+#[derive(serde::Deserialize)]
+struct Untagged {
+    target: u64,
+    request: Request<KvConfig>,
+}
+
 // req: RFT-002
 #[tokio::test]
 async fn bare_v0_9_frame_is_refused() {
-    // A 0.9 frame: a bare `Request` without a target.
-    let last = LogId::new(CommittedLeaderId::new(0, 7), 9);
-    let bare = Request::<KvConfig>::Vote(VoteRequest::new(Vote::new(1, 1), Some(last)));
-    // Read loosely, its prefix is an `Envelope` for node 1, with bytes left over.
-    let payload = postcard::to_stdvec(&bare).unwrap();
-    let (loose, rest) = postcard::take_from_bytes::<Envelope<KvConfig>>(&payload).unwrap();
-    assert_eq!(loose.target, 1);
-    assert_eq!(rest, [7, 9]);
+    let vote = |v, last| Request::<KvConfig>::Vote(VoteRequest::new(v, last));
+    let log = |term, node, index| Some(LogId::new(CommittedLeaderId::new(term, node), index));
+    // Untagged, this one decoded exactly: as a committed AppendEntries for node 1.
+    let exact = vote(Vote::new(0, 1), log(0, 0, 0));
+    let payload = postcard::to_stdvec(&exact).unwrap();
+    let (untagged, rest) = postcard::take_from_bytes::<Untagged>(&payload).unwrap();
+    assert_eq!((untagged.target, rest.len()), (1, 0));
+    assert!(matches!(untagged.request, Request::Append(_)));
+    // Untagged, this one's prefix decoded as a frame for node 1, with bytes left over.
+    let prefix = vote(Vote::new(1, 1), log(0, 7, 9));
+    // The term-1 vote without a last log id (M4d-Q74).
+    let short = vote(Vote::new(1, 1), None);
 
     let (_dir, raft) = node_with(1).await;
-    assert_refused(exchange_frame(&raft, &bare).await);
+    for bare in [exact, prefix, short] {
+        assert_ne!(postcard::to_stdvec(&bare).unwrap()[0], ENVELOPE_TAG);
+        assert_refused(exchange_frame(&raft, &bare).await);
+    }
     assert_eq!(raft.metrics().borrow().vote, Vote::default());
+    assert_eq!(raft.metrics().borrow().last_log_index, None);
+}
+
+// req: RFT-002
+#[test]
+fn envelope_frames_start_with_the_tag() {
+    let envelope = Envelope::<KvConfig> {
+        target: ME,
+        request: vote_from(1),
+    };
+    let mut payload = postcard::to_stdvec(&envelope).unwrap();
+    assert_eq!(payload[0], ENVELOPE_TAG);
+    let decoded: Envelope<KvConfig> = postcard::from_bytes(&payload).unwrap();
+    assert_eq!(decoded.target, ME);
+    // Any other first byte is refused.
+    payload[0] = ENVELOPE_TAG + 1;
+    assert!(postcard::from_bytes::<Envelope<KvConfig>>(&payload).is_err());
 }
 
 /// Sends `request` addressed to `target` through [`serve_with`]: its result, the bytes it
