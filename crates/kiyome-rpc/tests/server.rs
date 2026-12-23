@@ -1629,13 +1629,14 @@ async fn unwritten_reply_is_cut_at_the_write_deadline() {
 
 // req: WIRE-004, ARC-6
 #[tokio::test(start_paused = true)]
-async fn final_half_close_is_bounded_by_the_write_deadline() {
+async fn stalled_error_reply_write_is_cut_at_the_write_deadline() {
     let (cfg, reports) = reporting(SessionConfig {
         write_deadline: Some(WRITE_DEADLINE),
         ..CFG
     });
     // A first reply of exactly one yamux window, header included: written at once, it fills
-    // the window.
+    // the window, so the write of the ending error reply after it stalls. (Under yamux 0.14.1 the
+    // FIN itself does not stall; `fin`'s own test in `src/server.rs` covers its deadline.)
     let window = yamux::DEFAULT_CREDIT as usize;
     let router = Charged {
         shared: Arc::new(Semaphore::new(window)),

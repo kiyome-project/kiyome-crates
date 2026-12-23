@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use kiyome_core::{Env, SystemClock};
 use kiyome_gossip::{
-    MemberStatus, MemberlistConfig, Pool, PoolConfig, SerfConfig, TurmoilTransport,
+    MemberStatus, MemberlistConfig, Pool, PoolConfig, SerfConfig, Transport, TurmoilTransport,
 };
 use kiyome_testkit::{SeededRng, SeqIdGen};
 use support::{PORT, TICK, VSN, plain, test_lan, test_serf};
@@ -89,6 +89,21 @@ fn turmoil_transport_joins_two_pools() {
             );
             tokio::time::sleep(TICK).await;
         }
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-7
+#[test]
+fn turmoil_resolve_gives_an_unknown_name_an_address() {
+    let mut sim = turmoil::Builder::new().tick_duration(TICK).build();
+    sim.host("a", || async { std::future::pending().await });
+    sim.client("test", async {
+        // As documented: `turmoil::lookup`, so no error, and an address no host has.
+        let ips = TurmoilTransport.resolve("nowhere").await?;
+        assert_eq!(ips.len(), 1, "{ips:?}");
+        assert_ne!(ips[0], turmoil::lookup("a"));
         Ok(())
     });
     sim.run().unwrap();

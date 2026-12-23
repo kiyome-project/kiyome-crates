@@ -499,7 +499,8 @@ pub enum EndError {
 /// regular files in that order, and nothing follows the tar's end blocks or its gzip stream
 /// (unsu M4c-Q115, Q116). Everything decompressed is capped at `bound` (the members and the
 /// tar's overhead) plus 1 MiB. It checks the layout only: [`read_archive_with_limits`] checks
-/// the members.
+/// the members. A tar that ends after its last member, without one or both of its end blocks,
+/// passes: as unsu's own check did, so unsu's answers do not change (ruling M4d-Q8).
 ///
 /// # Errors
 /// An [`EndError`] naming the first thing that does not hold.
