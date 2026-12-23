@@ -8,6 +8,7 @@
 //!   [`SessionConfig::max_header`] gets no reply and a FIN (kind 2).
 //! - A body that does not arrive within [`SessionConfig::body_deadline`] is answered with the
 //!   deadline's text, then the stream is half-closed (kind 1).
+//! - A reply not written within [`SessionConfig::write_deadline`] is cut: the stream is reset.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -30,6 +31,9 @@ use crate::net::BoxIo;
 
 /// A call's outcome: `Ok` is the product-encoded body, `Err` the error reply.
 pub type Reply = Result<Vec<u8>, ErrorReply>;
+
+/// A call's outcome whose body may hold a charge until it is written ([`Router::call_charged`]).
+pub type ChargedReply = Result<Body, ErrorReply>;
 
 /// An error reply: the `Error` text in the response header and the empty map as the body
 /// (`rpc.md` §3.1).
@@ -80,41 +84,59 @@ pub struct BodyDeadline {
     pub text: String,
 }
 
-/// A request body: the raw msgpack bytes and the budget permits they were read with (ruling:
-/// M4c-Q88). The permits stay counted against [`SessionConfig::budget`] (or the session's own)
-/// until the body is released or dropped, so a router that holds a large body for long should
-/// release it once decoded.
+/// Raw msgpack bytes and the permits charged for them.
+///
+/// A request body holds the budget permits it was read with (ruling: M4c-Q88). They stay counted
+/// against [`SessionConfig::budget`] (or the session's own) until the body is released or
+/// dropped, so a router that holds a large body for long should release it once decoded.
+///
+/// A reply body ([`Router::call_charged`]) holds what the router gave it ([`Body::hold`],
+/// [`HeldReply::into_charged`](crate::HeldReply::into_charged)) until the session has written it
+/// (ruling: M4d-Q4).
 pub struct Body {
     bytes: Vec<u8>,
-    charge: Option<OwnedSemaphorePermit>,
+    charge: Vec<OwnedSemaphorePermit>,
 }
 
 impl Body {
     /// A body that holds no permits.
     #[must_use]
     pub fn new(bytes: Vec<u8>) -> Self {
+        Self::held(bytes, None)
+    }
+
+    /// A body that holds `charge`.
+    pub(crate) fn held(bytes: Vec<u8>, charge: Option<OwnedSemaphorePermit>) -> Self {
         Self {
             bytes,
-            charge: None,
+            charge: charge.into_iter().collect(),
         }
     }
 
     /// The bytes and the charge apart, so the charge can outlive the bytes' move.
-    pub(crate) fn split(self) -> (Vec<u8>, Option<OwnedSemaphorePermit>) {
+    pub(crate) fn split(self) -> (Vec<u8>, Vec<OwnedSemaphorePermit>) {
         (self.bytes, self.charge)
     }
 
-    /// Returns its permits to the budget; the bytes stay.
-    pub fn release(&mut self) {
-        self.charge = None;
+    /// Adds `permit` to the charge, released with the others. Permits of any semaphore may be
+    /// held: a product may hold slot permits (1 each) beside byte permits.
+    pub fn hold(&mut self, permit: OwnedSemaphorePermit) {
+        self.charge.push(permit);
     }
 
-    /// The permits it holds: its length until released, 0 without a budget.
+    /// Returns every permit it holds; the bytes stay.
+    pub fn release(&mut self) {
+        self.charge.clear();
+    }
+
+    /// The permits it holds, summed whatever their semaphore: a request body's length until
+    /// released, 0 without a budget.
     #[must_use]
     pub fn charged(&self) -> usize {
         self.charge
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits)
+            .iter()
+            .map(OwnedSemaphorePermit::num_permits)
+            .sum()
     }
 
     /// The bytes; the permits are released.
@@ -144,9 +166,9 @@ impl fmt::Debug for Body {
 
 /// The product's method table and handlers.
 ///
-/// The session calls [`call_body`](Router::call_body), whose default forwards to
-/// [`call`](Router::call), so a router written for `call` alone keeps working
-/// (ruling: M4c-Q107).
+/// The session calls [`call_charged`](Router::call_charged), whose default forwards to
+/// [`call_body`](Router::call_body), whose default forwards to [`call`](Router::call), so a
+/// router written for `call` or `call_body` alone keeps working (rulings: M4c-Q107, M4d-Q4).
 pub trait Router: Clone + Send + Sync + 'static {
     /// Answers one call; the compatibility path, planned for removal once both products
     /// implement [`call_body`](Router::call_body). `body` is the raw msgpack request body.
@@ -161,9 +183,10 @@ pub trait Router: Clone + Send + Sync + 'static {
         peer: SocketAddr,
     ) -> impl Future<Output = Reply> + Send;
 
-    /// Answers one call; the session always calls this. `body` is the raw msgpack request body,
-    /// with its budget charge. The default calls [`call`](Router::call) with the bytes and holds
-    /// the charge until that call ends (ruling: M4c-Q107).
+    /// Answers one call; reached through the default [`call_charged`](Router::call_charged).
+    /// `body` is the raw msgpack request body, with its budget charge. The default calls
+    /// [`call`](Router::call) with the bytes and holds the charge until that call ends (ruling:
+    /// M4c-Q107).
     ///
     /// The returned future may be dropped at any `.await`: the session drops it when the client
     /// resets the stream during the call (ruling: M4c-Q89), so keep state that must survive (a
@@ -186,6 +209,21 @@ pub trait Router: Clone + Send + Sync + 'static {
             drop(charge);
             reply
         }
+    }
+
+    /// Answers one call; the session always calls this. As [`call_body`](Router::call_body), but
+    /// the reply is a [`Body`] whose charge the session keeps until the reply's write ends:
+    /// written, failed, or cut by [`SessionConfig::write_deadline`]. The default calls
+    /// `call_body` and wraps its bytes uncharged (ruling: M4d-Q4). Cancel-safety is as for
+    /// `call_body`.
+    fn call_charged(
+        &self,
+        method: String,
+        body: Body,
+        peer: SocketAddr,
+    ) -> impl Future<Output = ChargedReply> + Send {
+        let call = self.call_body(method, body, peer);
+        async move { call.await.map(Body::new) }
     }
 }
 
@@ -251,7 +289,8 @@ const SESSION_MAX_STREAMS: usize = {
 /// and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
 /// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
-/// being written. With a shared `budget` of B bytes, sessions together buffer at most about
+/// being written. A reply is held once while it is written, with the charge its router gave it,
+/// for at most [`write_deadline`](SessionConfig::write_deadline). With a shared `budget` of B bytes, sessions together buffer at most about
 /// `B + sessions × max_streams × (256 KiB + 8 KiB + 3 × max_header)`. A budget counts the
 /// buffers' lengths, not their capacity: the memory allocated may be up to about twice the
 /// budget.
@@ -314,6 +353,13 @@ pub struct SessionConfig {
     /// How each stream starts: with its request header, a required byte, or a byte that may
     /// pick a [`StreamHandler`] (ruling: M4d-Q2). Default: [`StreamByte::None`].
     pub stream_byte: StreamByte,
+    /// Bounds the write and flush of each reply, each anew, and the stream's final half-close,
+    /// so a client that does not read cannot hold a reply and its charge for ever. When it
+    /// passes, the stream is dropped, which yamux sends as a reset, and reported as
+    /// [`StreamClosed::WriteDeadline`]; the session's other streams go on. A client that reads
+    /// the reply slowly, but within it, gets the whole reply. Default: `None`, no bound (ruling:
+    /// M4d-Q5).
+    pub write_deadline: Option<Duration>,
 }
 
 impl Default for SessionConfig {
@@ -330,6 +376,7 @@ impl Default for SessionConfig {
             header_options: kiyome_codec::Options::default(),
             report: None,
             stream_byte: StreamByte::None,
+            write_deadline: None,
         }
     }
 }
@@ -348,6 +395,7 @@ impl fmt::Debug for SessionConfig {
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
             .field("stream_byte", &self.stream_byte)
+            .field("write_deadline", &self.write_deadline)
             .finish()
     }
 }
@@ -398,6 +446,10 @@ pub enum StreamClosed {
     /// sent; the stream was half-closed.
     #[error("unexpected stream byte {0:#04x}")]
     StreamByte(u8),
+    /// A reply or the final half-close was not written within
+    /// [`SessionConfig::write_deadline`]; the stream was dropped, a reset.
+    #[error("the reply was not written within the write deadline")]
+    WriteDeadline,
 }
 
 /// Why a session ended other than by the client closing it.
@@ -416,17 +468,18 @@ pub enum SessionError {
 /// type byte (`rpc.md` §1, §2).
 ///
 /// Each inbound stream is a msgpack-RPC stream, after the stream byte that
-/// [`SessionConfig::stream_byte`] asks for, or handed to a [`StreamHandler`]. A stream answers its calls in order, one at a
-/// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
+/// [`SessionConfig::stream_byte`] asks for, or handed to a [`StreamHandler`]. A stream answers
+/// its calls in order, one at a time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
 /// of the [module docs](self). A client's reset during a call drops the router's future at its
 /// current `.await` and ends the stream with [`StreamClosed::Cancelled`]; a FIN does not, and the
 /// reply is still written (ruling: M4c-Q89). A reset is not seen once the stream's read during
 /// the call has stopped: after a FIN, once `max_header` bytes are buffered, or after a read error
 /// (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved out of the call
-/// keeps its charge until released or dropped ([`Router::call_body`]). Opening more than
+/// keeps its charge until released or dropped ([`Router::call_body`]); a reply keeps its charge
+/// until it is written or cut by [`SessionConfig::write_deadline`]. Opening more than
 /// `max_streams` streams ends the session, and so does `idle_timeout` without an open stream;
-/// both return `Ok(())`. A drained session ([`SessionConfig::draining`]) closes its yamux connection and returns `Ok(())`. When the
-/// session returns normally, every stream task has ended. When the future is dropped (the
+/// both return `Ok(())`. A drained session ([`SessionConfig::draining`]) closes its yamux
+/// connection and returns `Ok(())`. When the session returns normally, every stream task has ended. When the future is dropped (the
 /// listener cuts a session), its stream tasks are aborted and finish dropping shortly after.
 ///
 /// # Errors
@@ -541,7 +594,7 @@ fn ended(
 
 /// Answers the calls of one stream in order until it ends; returns why the server closed it.
 fn serve_stream<R: Router>(
-    io: Compat<yamux::Stream>,
+    mut io: Compat<yamux::Stream>,
     peer: SocketAddr,
     router: R,
     cfg: &SessionConfig,
@@ -551,8 +604,8 @@ fn serve_stream<R: Router>(
     let deadline = cfg.body_deadline.clone();
     let draining = cfg.draining.clone().unwrap_or_default();
     let kind = cfg.stream_byte.clone();
+    let write_deadline = cfg.write_deadline;
     async move {
-        let mut io = io;
         let prefix = match stream_byte(&mut io, &kind, &draining).await {
             Ok(First::Rpc(prefix)) => prefix,
             Ok(First::Handler(byte, handler)) => {
@@ -560,7 +613,7 @@ fn serve_stream<R: Router>(
                 return None;
             }
             Err(closed) => {
-                let _ = io.shutdown().await;
+                let _ = within(write_deadline, io.shutdown()).await;
                 return closed;
             }
         };
@@ -594,8 +647,8 @@ fn serve_stream<R: Router>(
                 Ok(Ok(Some(bytes))) => {
                     // ruling: M4c-Q88: the router holds the body's charge.
                     let charge = values.take_charge(bytes.len());
-                    let body = Body { bytes, charge };
-                    let call = router.call_body(head.service_method.clone(), body, peer);
+                    let body = Body::held(bytes, charge);
+                    let call = router.call_charged(head.service_method.clone(), body, peer);
                     match watch(&mut values, max_header, call).await {
                         Some(reply) => reply,
                         None => break Some(StreamClosed::Cancelled),
@@ -608,7 +661,7 @@ fn serve_stream<R: Router>(
             let (error, body, end) = match reply {
                 Ok(body) => (String::new(), body, false),
                 // rpc.md §3.1: the error text in the header, an empty map as the body.
-                Err(e) => (e.text, EMPTY_MAP.to_vec(), e.end_stream),
+                Err(e) => (e.text, Body::new(EMPTY_MAP.to_vec()), e.end_stream),
             };
             let head = ResponseHeader {
                 error,
@@ -619,17 +672,24 @@ fn serve_stream<R: Router>(
                 Ok(out) => out,
                 Err(e) => break Some(StreamClosed::Encode(e)),
             };
-            out.extend_from_slice(&body);
-            // One write per reply: header and body leave together, then flush (rpc.md §3).
+            // rpc.md §3: the header, the body, then flush. A small body is copied behind the
+            // header, so the reply leaves in one write (and one yamux frame, as in §8.5); a large
+            // one is copied only up to ONE_WRITE, so it is held once (ruling: M4d-Q6), with its
+            // charge until the write ends (M4d-Q4).
+            let (first, rest) = body.split_at(body.len().min(ONE_WRITE));
+            out.extend_from_slice(first);
             let io = values.get_mut();
-            if let Err(e) = async {
+            let written = within(write_deadline, async {
                 io.write_all(&out).await?;
+                io.write_all(rest).await?;
                 io.flush().await
+            });
+            match written.await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => break Some(StreamClosed::Write(e)),
+                None => break Some(StreamClosed::WriteDeadline),
             }
-            .await
-            {
-                break Some(StreamClosed::Write(e));
-            }
+            drop(body);
             if end {
                 break Some(StreamClosed::Ended(head.error));
             }
@@ -637,9 +697,26 @@ fn serve_stream<R: Router>(
                 break None;
             }
         };
+        // F1: a stream cut by the write deadline is dropped, which resets it.
+        if matches!(closed, Some(StreamClosed::WriteDeadline)) {
+            return closed;
+        }
         // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
-        let _ = values.get_mut().shutdown().await;
-        closed
+        match within(write_deadline, values.get_mut().shutdown()).await {
+            Some(_) => closed,
+            None => Some(StreamClosed::WriteDeadline),
+        }
+    }
+}
+
+/// The most of a reply's body copied behind its header to leave in the same write.
+const ONE_WRITE: usize = 64 << 10;
+
+/// Runs a write within `deadline`, if any; `None` once it passes (ruling: M4d-Q5).
+async fn within<T>(deadline: Option<Duration>, write: impl Future<Output = T>) -> Option<T> {
+    match deadline {
+        Some(d) => tokio::time::timeout(d, write).await.ok(),
+        None => Some(write.await),
     }
 }
 
@@ -683,11 +760,11 @@ async fn stream_byte(
 /// Runs a router call while reading the stream to see a reset (ruling: M4c-Q89); `None` when
 /// the client reset it and the call was dropped. The read does not scan values: it buffers at
 /// most `limit` bytes, a pipelined next header, then stops until the reply (ruling: M4c-Q103).
-async fn watch(
+async fn watch<T>(
     values: &mut ValueReader<Compat<yamux::Stream>>,
     limit: usize,
-    call: impl Future<Output = Reply>,
-) -> Option<Reply> {
+    call: impl Future<Output = T>,
+) -> Option<T> {
     let mut call = pin!(call);
     let mut reading = true;
     loop {

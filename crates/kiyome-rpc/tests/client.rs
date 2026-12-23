@@ -869,6 +869,22 @@ fn held_reply_keeps_its_charge_until_dropped() {
 
 // req: WIRE-004, ARC-6
 #[test]
+fn held_reply_into_charged_keeps_the_charge() {
+    run_plain(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        let body = bin(24 << 10);
+        let held = pool.call_held(ADDR, "Test.Echo", &body).await.unwrap();
+        let charged = held.into_charged();
+        assert_eq!((&*charged, charged.charged()), (&body[..], 24 << 10));
+        assert_eq!(budget.available_permits(), 40 << 10);
+        drop(charged);
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+    });
+}
+
+// req: WIRE-004, ARC-6
+#[test]
 fn idle_streams_hold_no_reply_charge() {
     let conns = run_plain(|| async {
         let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));

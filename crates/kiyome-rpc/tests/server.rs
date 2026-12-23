@@ -22,14 +22,14 @@ mod support;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    Body, BodyDeadline, BoxIo, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError,
-    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, SessionError, StreamByte,
-    StreamClosed, StreamHandler, StreamReport, ValueReader, serve, serve_session,
+    Body, BodyDeadline, BoxIo, ChargedReply, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig,
+    ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig, SessionError,
+    StreamByte, StreamClosed, StreamHandler, StreamReport, ValueReader, serve, serve_session,
 };
 use proptest::prelude::*;
 use support::TICK;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -48,6 +48,7 @@ const CFG: SessionConfig = SessionConfig {
     header_options: kiyome_codec::Options::consul(),
     report: None,
     stream_byte: StreamByte::None,
+    write_deadline: None,
 };
 
 type Reports = Arc<Mutex<Vec<StreamReport>>>;
@@ -1507,6 +1508,291 @@ async fn pipelining_during_a_call_buffers_at_most_max_header() {
     assert_eq!(s.recv().await, (ok(1, "Test.Sleep1"), EMPTY_MAP.to_vec()));
 }
 
+/// Replies `size` bytes that hold `size` permits of `shared` (`Router::call_charged`), except
+/// that `Test.Echo` echoes and `Test.End` ends the stream.
+#[derive(Clone)]
+struct Charged {
+    shared: Arc<Semaphore>,
+    size: usize,
+}
+
+impl Router for Charged {
+    fn call(
+        &self,
+        _method: String,
+        body: Vec<u8>,
+        _peer: SocketAddr,
+    ) -> impl Future<Output = Reply> + Send {
+        std::future::ready(Ok(body))
+    }
+
+    fn call_charged(
+        &self,
+        method: String,
+        body: Body,
+        _peer: SocketAddr,
+    ) -> impl Future<Output = ChargedReply> + Send {
+        std::future::ready(match method.as_str() {
+            "Test.Echo" => Ok(body),
+            "Test.End" => Err(ErrorReply::end("x")),
+            _ => {
+                let mut reply = Body::new(bin32(self.size));
+                let n = u32::try_from(self.size).unwrap();
+                reply.hold(Arc::clone(&self.shared).try_acquire_many_owned(n).unwrap());
+                Ok(reply)
+            }
+        })
+    }
+}
+
+const MIB: usize = 1 << 20;
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The response header of a successful call, as the session encodes it.
+fn ok_bytes(seq: u64, method: &str) -> Vec<u8> {
+    kiyome_codec::to_vec_with(&ok(seq, method), kiyome_codec::Options::consul()).unwrap()
+}
+
+/// How the one stream reported so far closed; `None` before its report.
+fn closed(reports: &Reports) -> Option<String> {
+    let r = reports.lock().unwrap();
+    assert!(r.len() <= 1, "{r:?}");
+    r.first().map(|r| format!("{:?}", r.closed))
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn reply_keeps_its_charge_until_written() {
+    let shared = Arc::new(Semaphore::new(MIB));
+    let cfg = SessionConfig {
+        budget: Some(Arc::clone(&shared)),
+        ..CFG
+    };
+    let router = Charged {
+        shared: Arc::clone(&shared),
+        size: 600 << 10,
+    };
+    let (client, _server) = session(router, cfg);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Big", &EMPTY_MAP).await;
+    // The client does not read: the write stalls once the yamux window is full.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(shared.available_permits(), MIB - (600 << 10));
+    let (head, body) = s.recv().await;
+    assert_eq!((head, body.len()), (ok(1, "Test.Big"), 600 << 10));
+    sleep(TICK).await;
+    assert_eq!(shared.available_permits(), MIB);
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn unwritten_reply_is_cut_at_the_write_deadline() {
+    let shared = Arc::new(Semaphore::new(8 * MIB));
+    let (cfg, reports) = reporting(SessionConfig {
+        budget: Some(Arc::clone(&shared)),
+        write_deadline: Some(WRITE_DEADLINE),
+        ..CFG
+    });
+    assert!(
+        format!("{cfg:?}").contains("write_deadline: Some(5s)"),
+        "{cfg:?}"
+    );
+    let router = Charged {
+        shared: Arc::clone(&shared),
+        size: 4 * MIB,
+    };
+    let (client, _server) = session(router, cfg);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Big", &EMPTY_MAP).await;
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(shared.available_permits(), 4 * MIB);
+    assert_eq!(closed(&reports), None);
+    sleep(Duration::from_secs(1) + TICK).await;
+    assert_eq!(closed(&reports).as_deref(), Some("Some(WriteDeadline)"));
+    assert_eq!(
+        reports.lock().unwrap()[0]
+            .closed
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "the reply was not written within the write deadline"
+    );
+    assert_eq!(shared.available_permits(), 8 * MIB);
+    // F1: dropped, so reset; EOF alone would not show it, only `is_closed` does.
+    assert!(s.0.get_mut().get_ref().is_closed(), "a reset, not a FIN");
+    let mut other = client.stream().await;
+    assert_eq!(
+        other.call(2, "Test.Echo", &EMPTY_MAP).await,
+        (ok(2, "Test.Echo"), EMPTY_MAP.to_vec())
+    );
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn final_half_close_is_bounded_by_the_write_deadline() {
+    let (cfg, reports) = reporting(SessionConfig {
+        write_deadline: Some(WRITE_DEADLINE),
+        ..CFG
+    });
+    // A first reply of exactly one yamux window, header included: written at once, it fills
+    // the window.
+    let window = yamux::DEFAULT_CREDIT as usize;
+    let router = Charged {
+        shared: Arc::new(Semaphore::new(window)),
+        size: window - ok_bytes(1, "Test.Fill").len(),
+    };
+    let (client, _server) = session(router, cfg);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Fill", &EMPTY_MAP).await;
+    s.send(2, "Test.End", &EMPTY_MAP).await;
+    sleep(WRITE_DEADLINE.checked_sub(TICK).unwrap()).await;
+    assert_eq!(closed(&reports), None);
+    sleep(TICK * 2).await;
+    assert_eq!(closed(&reports).as_deref(), Some("Some(WriteDeadline)"));
+    assert!(s.0.get_mut().get_ref().is_closed(), "a reset, not a FIN");
+}
+
+// req: WIRE-004, ARC-6
+#[tokio::test(start_paused = true)]
+async fn reading_client_gets_the_reply_within_the_deadline() {
+    let shared = Arc::new(Semaphore::new(8 * MIB));
+    let (cfg, reports) = reporting(SessionConfig {
+        budget: Some(Arc::clone(&shared)),
+        write_deadline: Some(WRITE_DEADLINE),
+        ..CFG
+    });
+    let router = Charged {
+        shared: Arc::clone(&shared),
+        size: 4 * MIB,
+    };
+    let (client, _server) = session(router, cfg);
+    let mut s = client.stream().await;
+    s.send(1, "Test.Big", &EMPTY_MAP).await;
+    let want = [ok_bytes(1, "Test.Big"), bin32(4 * MIB)].concat();
+    let mut got = Vec::new();
+    // 1 MiB per simulated second.
+    while got.len() < want.len() {
+        let mut chunk = vec![0; MIB.min(want.len() - got.len())];
+        s.0.get_mut().read_exact(&mut chunk).await.unwrap();
+        got.extend_from_slice(&chunk);
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert!(got == want, "the reply differs");
+    assert_eq!(closed(&reports), None);
+    assert_eq!(shared.available_permits(), 8 * MIB);
+    assert_eq!(
+        s.call(2, "Test.Echo", &EMPTY_MAP).await,
+        (ok(2, "Test.Echo"), EMPTY_MAP.to_vec())
+    );
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn call_body_routers_still_answer() {
+    // ruling: M4c-Q107: the default `call_charged` goes through `call_body` to `call`.
+    let (client, _server) = session(CallOnly::default(), CFG);
+    let mut s = client.stream().await;
+    assert_eq!(
+        s.call(1, "Test.Echo", &[0xc3]).await,
+        (ok(1, "Test.Echo"), vec![0xc3])
+    );
+    assert_eq!(s.call(2, "Test.Err", &EMPTY_MAP).await.0.error, "nope");
+    // A router that implements `call_body`.
+    let (client, _server) = session(TestRouter::default(), CFG);
+    let mut s = client.stream().await;
+    assert_eq!(
+        s.call(3, "Test.Echo", &[0xc2]).await,
+        (ok(3, "Test.Echo"), vec![0xc2])
+    );
+}
+
+/// The client's side of a connection, keeping every byte the server sent.
+struct Tap {
+    io: tokio::io::DuplexStream,
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for Tap {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        let got = buf.filled()[before..].to_vec();
+        self.seen.lock().unwrap().extend(got);
+        read
+    }
+}
+
+impl AsyncWrite for Tap {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn small_reply_leaves_in_one_frame() {
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let _server = tokio::spawn(serve_session(Box::new(b), PEER, TestRouter::default(), CFG));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(Tap {
+        io: a,
+        seen: Arc::clone(&seen),
+    });
+    let mut s = client.stream().await;
+    let body = bin32(1000);
+    assert_eq!(
+        s.call(1, "Test.Echo", &body).await,
+        (ok(1, "Test.Echo"), body)
+    );
+    // rpc.md §2: a 12-byte frame header (type at 1, length at 8..12; a data frame's payload
+    // follows). rpc.md §8.5: Consul sends one data frame per reply.
+    let seen = seen.lock().unwrap();
+    let mut data = Vec::new();
+    let mut at = 0;
+    while at < seen.len() {
+        let len = u32::from_be_bytes(seen[at + 8..at + 12].try_into().unwrap()) as usize;
+        let payload = if seen[at + 1] == 0 { len } else { 0 };
+        if payload > 0 {
+            data.push(payload);
+        }
+        at += 12 + payload;
+    }
+    assert_eq!(data, [ok_bytes(1, "Test.Echo").len() + 1000]);
+}
+
+// req: WIRE-004
+#[test]
+fn held_permits_add_up_whatever_their_semaphore() {
+    let bytes = Arc::new(Semaphore::new(100));
+    let slots = Arc::new(Semaphore::new(2));
+    let mut body = Body::new(vec![0x80]);
+    body.hold(Arc::clone(&bytes).try_acquire_many_owned(40).unwrap());
+    body.hold(Arc::clone(&slots).try_acquire_owned().unwrap());
+    assert_eq!(body.charged(), 41);
+    body.release();
+    assert_eq!(body.charged(), 0);
+    assert_eq!(
+        (bytes.available_permits(), slots.available_permits()),
+        (100, 2)
+    );
+}
+
 /// A bare yamux server: its inbound streams, from a connection driven on its own task.
 fn bare_server(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1584,6 +1870,7 @@ async fn wrong_stream_byte_closes_without_a_reply() {
         .unwrap()
         .unwrap();
     assert_eq!(n, 0, "{got:?}");
+    assert!(!bad.0.get_mut().get_ref().is_closed(), "a FIN, not a reset");
     closes(&reports, 1).await;
     let closed = reports.lock().unwrap()[0].closed.take();
     assert!(
