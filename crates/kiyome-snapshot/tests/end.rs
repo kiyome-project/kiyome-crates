@@ -218,6 +218,21 @@ fn bytes_after_the_tar_are_counted() {
 
 // req: SNAP-001, ARC-6
 #[test]
+fn tar_without_its_end_blocks_passes() {
+    // Ruling M4d-Q8: as unsu's check did, so its answers do not change.
+    for cut in [512, 1024] {
+        let mut t = gunzip(&archive(b"state"));
+        assert!(
+            t[t.len() - 1024..].iter().all(|&b| b == 0),
+            "two end blocks"
+        );
+        t.truncate(t.len() - cut);
+        check_archive_end(&gzip(&t), BOUND).unwrap();
+    }
+}
+
+// req: SNAP-001, ARC-6
+#[test]
 fn bytes_after_the_gzip_stream_are_refused() {
     let mut a = archive(b"state");
     a.extend_from_slice(b"junk");

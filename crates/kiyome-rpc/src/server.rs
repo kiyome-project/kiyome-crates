@@ -20,7 +20,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -278,22 +278,23 @@ const SESSION_MAX_STREAMS: usize = {
 
 /// Limits, codec options and the stream report from the product (M4-Q2, M4-Q4, M4-Q5).
 ///
-/// Memory per session: each stream's reader buffers up to one value plus one 8 KiB read, and
-/// while it reads a value it also holds the copy it returns, so a read needs up to about twice
-/// the value (up to `2 × (max_value + 8 KiB)` in all). The body's charge then goes to the router
-/// with the [`Body`] and stays counted until the router releases or drops it (ruling: M4c-Q88).
-/// During a router call the reader's whole buffer is capped at `max_header` bytes (the unread
-/// bytes it held when the call started count too), charged like any read (ruling: M4c-Q103).
-/// yamux buffers up to a 256 KiB window per stream. A call's
-/// `ServiceMethod` is held outside the budget: decoded while the body arrives, the router's copy
-/// and the reply header, up to `3 × max_header` per stream.
+/// Memory per session: each stream's reader buffers up to one value plus one 8 KiB read, and while
+/// it reads a value it also holds the copy it returns, so a read needs up to about twice the value
+/// (up to `2 × (max_value + 8 KiB)` in all). The body's charge then goes to the router with the
+/// [`Body`] and stays counted until the router releases or drops it (ruling: M4c-Q88). During a
+/// router call the reader's whole buffer is capped at `max_header` bytes (the unread bytes it held
+/// when the call started count too), charged like any read (ruling: M4c-Q103). yamux buffers up to
+/// a 256 KiB window per stream. A call's `ServiceMethod` is held outside the budget: decoded while
+/// the body arrives, the router's copy and the reply header, up to `3 × max_header` per stream.
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
 /// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
-/// being written. A reply is held once while it is written, with the charge its router gave it,
-/// for at most [`write_deadline`](SessionConfig::write_deadline). With a shared `budget` of B bytes, sessions together buffer at most about
-/// `B + sessions × max_streams × (256 KiB + 8 KiB + 3 × max_header)`. A budget counts the
-/// buffers' lengths, not their capacity: the memory allocated may be up to about twice the
-/// budget.
+/// being written. A reply is held once while it is written, with the charge its router gave it, for
+/// at most [`write_deadline`](SessionConfig::write_deadline). Its header and up to the first 64 KiB
+/// of its body are also copied, outside any charge, for the write: up to
+/// `max_streams × (64 KiB + max_header)` per session. With a shared `budget` of B bytes, sessions
+/// together buffer at most about `B + sessions × max_streams × (256 KiB + 8 KiB + 3 × max_header)`
+/// plus those replies. A budget counts the buffers' lengths, not their capacity: the memory
+/// allocated may be up to about twice the budget.
 #[derive(Clone)]
 pub struct SessionConfig {
     /// The largest msgpack value (header or body) a stream may send. Default 4 MiB.
@@ -446,7 +447,7 @@ pub enum StreamClosed {
     /// sent; the stream was half-closed.
     #[error("unexpected stream byte {0:#04x}")]
     StreamByte(u8),
-    /// A reply or the final half-close was not written within
+    /// A reply, or the FIN that ends a stream on any path, was not written within
     /// [`SessionConfig::write_deadline`]; the stream was dropped, a reset.
     #[error("the reply was not written within the write deadline")]
     WriteDeadline,
@@ -468,19 +469,20 @@ pub enum SessionError {
 /// type byte (`rpc.md` §1, §2).
 ///
 /// Each inbound stream is a msgpack-RPC stream, after the stream byte that
-/// [`SessionConfig::stream_byte`] asks for, or handed to a [`StreamHandler`]. A stream answers
-/// its calls in order, one at a time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
-/// of the [module docs](self). A client's reset during a call drops the router's future at its
-/// current `.await` and ends the stream with [`StreamClosed::Cancelled`]; a FIN does not, and the
-/// reply is still written (ruling: M4c-Q89). A reset is not seen once the stream's read during
-/// the call has stopped: after a FIN, once `max_header` bytes are buffered, or after a read error
-/// (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved out of the call
-/// keeps its charge until released or dropped ([`Router::call_body`]); a reply keeps its charge
-/// until it is written or cut by [`SessionConfig::write_deadline`]. Opening more than
-/// `max_streams` streams ends the session, and so does `idle_timeout` without an open stream;
+/// [`SessionConfig::stream_byte`] asks for, or handed to a [`StreamHandler`]. A stream answers its
+/// calls in order, one at a time; concurrency comes from streams (M4-Q3). An error closes only its
+/// stream, by the rules of the [module docs](self). A client's reset during a call drops the
+/// router's future at its current `.await` and ends the stream with [`StreamClosed::Cancelled`]; a
+/// FIN does not, and the reply is still written (ruling: M4c-Q89). A reset is not seen once the
+/// stream's read during the call has stopped: after a FIN, once `max_header` bytes are buffered, or
+/// after a read error (ruling: M4c-Q103); that call runs to its end. A [`Body`] the router moved
+/// out of the call keeps its charge until released or dropped ([`Router::call_body`]); a reply
+/// keeps its charge until it is written or cut by [`SessionConfig::write_deadline`]. Opening more
+/// than `max_streams` streams ends the session, and so does `idle_timeout` without an open stream;
 /// both return `Ok(())`. A drained session ([`SessionConfig::draining`]) closes its yamux
-/// connection and returns `Ok(())`. When the session returns normally, every stream task has ended. When the future is dropped (the
-/// listener cuts a session), its stream tasks are aborted and finish dropping shortly after.
+/// connection and returns `Ok(())`. When the session returns normally, every stream task has ended.
+/// When the future is dropped (the listener cuts a session), its stream tasks are aborted and
+/// finish dropping shortly after.
 ///
 /// # Errors
 /// [`SessionError::Config`] for an out-of-range config; [`SessionError::Mux`] when the yamux
@@ -612,10 +614,7 @@ fn serve_stream<R: Router>(
                 handler(byte, Box::new(io), peer).await;
                 return None;
             }
-            Err(closed) => {
-                let _ = within(write_deadline, io.shutdown()).await;
-                return closed;
-            }
+            Err(closed) => return fin(&mut io, write_deadline, closed).await,
         };
         let mut values = ValueReader::new(io, max_value)
             .with_budget(budget)
@@ -672,10 +671,10 @@ fn serve_stream<R: Router>(
                 Ok(out) => out,
                 Err(e) => break Some(StreamClosed::Encode(e)),
             };
-            // rpc.md §3: the header, the body, then flush. A small body is copied behind the
-            // header, so the reply leaves in one write (and one yamux frame, as in §8.5); a large
-            // one is copied only up to ONE_WRITE, so it is held once (ruling: M4d-Q6), with its
-            // charge until the write ends (M4d-Q4).
+            // rpc.md §3: the header, the body, then flush. The header and the body's first
+            // ONE_WRITE bytes go out in one write, the rest from the body itself, so the body is
+            // held once (ruling: M4d-Q6), with its charge until the write ends (M4d-Q4). The bytes
+            // on the wire are the same as for one write of the whole reply.
             let (first, rest) = body.split_at(body.len().min(ONE_WRITE));
             out.extend_from_slice(first);
             let io = values.get_mut();
@@ -701,11 +700,21 @@ fn serve_stream<R: Router>(
         if matches!(closed, Some(StreamClosed::WriteDeadline)) {
             return closed;
         }
-        // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
-        match within(write_deadline, values.get_mut().shutdown()).await {
-            Some(_) => closed,
-            None => Some(StreamClosed::WriteDeadline),
-        }
+        fin(values.get_mut(), write_deadline, closed).await
+    }
+}
+
+/// Half-closes the stream with a FIN (`rpc.md` §9.2: no RST), within `deadline`. A FIN that
+/// does not go out in time is reported as [`StreamClosed::WriteDeadline`], whatever ended the
+/// stream; the stream is then dropped, a reset (ruling: M4d-Q5).
+async fn fin(
+    io: &mut (impl AsyncWrite + Unpin),
+    deadline: Option<Duration>,
+    closed: Option<StreamClosed>,
+) -> Option<StreamClosed> {
+    match within(deadline, io.shutdown()).await {
+        Some(_) => closed,
+        None => Some(StreamClosed::WriteDeadline),
     }
 }
 
@@ -779,5 +788,63 @@ async fn watch<T>(
                 _ => reading = false,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Accepts nothing: every write, flush and shutdown waits.
+    struct Stuck;
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    // req: ARC-6
+    #[tokio::test(start_paused = true)]
+    async fn fin_that_times_out_is_a_write_deadline_on_every_path() {
+        let deadline = Some(Duration::from_secs(5));
+        // The paths: a wrong stream byte, an ending error reply, and an end between calls.
+        for closed in [
+            Some(StreamClosed::StreamByte(0x82)),
+            Some(StreamClosed::Ended("x".to_owned())),
+            None,
+        ] {
+            let start = tokio::time::Instant::now();
+            let got = fin(&mut Stuck, deadline, closed).await;
+            assert!(matches!(got, Some(StreamClosed::WriteDeadline)), "{got:?}");
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+        }
+        // A FIN that goes out keeps the stream's own report.
+        let got = fin(
+            &mut Vec::new(),
+            deadline,
+            Some(StreamClosed::StreamByte(0x82)),
+        )
+        .await;
+        assert!(
+            matches!(got, Some(StreamClosed::StreamByte(0x82))),
+            "{got:?}"
+        );
     }
 }

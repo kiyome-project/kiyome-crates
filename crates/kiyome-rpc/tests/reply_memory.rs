@@ -88,14 +88,23 @@ fn reply_is_held_once_while_it_is_written() {
         drop(request);
         // The write stalls once the yamux window is full.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let during = dhat::HeapStats::get().curr_bytes;
+        let stats = dhat::HeapStats::get();
         assert!(
-            during >= before + 8 * MIB,
-            "the reply is held: {before} -> {during}"
+            stats.curr_bytes >= before + 8 * MIB,
+            "the reply is held: {before} -> {}",
+            stats.curr_bytes
         );
+        // The peak, so a copy freed before now counts too: the body once, its header and first
+        // 64 KiB copied for the first write (ruling: M4d-Q6), two 256 KiB yamux windows of the
+        // reply in transit (sent, and in the client's receive buffer), and a 64 KiB margin.
+        // Measured: 8 MiB + 587.5 KiB.
+        let header = 64;
+        let window = yamux::DEFAULT_CREDIT as usize;
+        let bound = before + 8 * MIB + (64 << 10) + header + 2 * window + (64 << 10);
         assert!(
-            during <= before + 8 * MIB + 2 * MIB,
-            "held once: {before} -> {during}"
+            stats.max_bytes <= bound,
+            "held once: {before} -> peak {} (bound {bound})",
+            stats.max_bytes
         );
     });
 }
