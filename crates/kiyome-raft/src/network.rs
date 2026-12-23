@@ -7,8 +7,9 @@
 //! `kiyome-rpc` stream.
 //!
 //! The request frame changed in 0.10: it was a bare [`Request`] and is now an
-//! [`Envelope`]. There is no fallback for bare frames, so every node of a
-//! cluster must run the same frame format and upgrade together.
+//! [`Envelope`], whose first byte is [`ENVELOPE_TAG`]. A bare frame starts with
+//! a variant index of 0, 1 or 2 and is always refused; there is no fallback, so
+//! every node of a cluster must upgrade together. Responses are unchanged.
 
 use std::future::Future;
 use std::io;
@@ -23,8 +24,8 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, LogId, Raft, RaftLogId, RaftTypeConfig};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest accepted frame (snapshots are sent in chunks below this).
@@ -166,18 +167,55 @@ pub enum Request<C: RaftTypeConfig> {
     Snapshot(InstallSnapshotRequest<C>),
 }
 
+/// The first byte of every [`Envelope`] frame, counted in its length (ruling: M4d-Q74).
+///
+/// A 0.9 bare [`Request`] frame starts with its variant index, 0, 1 or 2, so it never decodes
+/// as an `Envelope`.
+pub const ENVELOPE_TAG: u8 = 16;
+
 /// A request frame: the request and the id of the node it is for (ruling: M4d-Q70).
 ///
-/// New in 0.10, replacing the bare [`Request`] frame. [`serve`] has no fallback for bare
-/// frames: one is refused unless its bytes happen to decode exactly as an `Envelope` for the
-/// serving node, so all nodes of a cluster must upgrade together.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(bound = "")]
+/// New in 0.10, replacing the bare [`Request`] frame. It encodes as [`ENVELOPE_TAG`], then
+/// `target`, then `request`; decoding fails on any other first byte. [`serve`] has no fallback
+/// for bare frames, so all nodes of a cluster must upgrade together.
+#[derive(Debug)]
 pub struct Envelope<C: RaftTypeConfig> {
     /// The node the request is for.
     pub target: C::NodeId,
     /// The request.
     pub request: Request<C>,
+}
+
+/// [`ENVELOPE_TAG`] on the wire; decoding checks it before reading the rest of the frame.
+struct Tag;
+
+impl Serialize for Tag {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ENVELOPE_TAG.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Tag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if u8::deserialize(deserializer)? == ENVELOPE_TAG {
+            Ok(Self)
+        } else {
+            Err(D::Error::custom("not an envelope frame"))
+        }
+    }
+}
+
+impl<C: RaftTypeConfig> Serialize for Envelope<C> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (Tag, &self.target, &self.request).serialize(serializer)
+    }
+}
+
+impl<'de, C: RaftTypeConfig> Deserialize<'de> for Envelope<C> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (Tag, target, request) = <(Tag, C::NodeId, Request<C>)>::deserialize(deserializer)?;
+        Ok(Self { target, request })
+    }
 }
 
 /// A Raft RPC response.
@@ -381,8 +419,9 @@ where
                 entries: Vec::new(),
             }),
         };
-        // postcard writes fields back to back: a part's frame is `header` with the empty list's
-        // length and the `None` commit swapped for the part's. Exact for any leader and target id.
+        // postcard writes fields back to back: a part's frame is `header` (tag and target
+        // included) with the empty list's length and the `None` commit swapped for the part's.
+        // Exact for any leader and target id.
         let fixed = frame_len(&header)?
             .saturating_sub(frame_len(&0_usize)?)
             .saturating_sub(frame_len(&None::<LogId<C::NodeId>>)?);
@@ -727,7 +766,9 @@ mod tests {
         let err = read_frame::<_, String>(&mut b).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // A frame with bytes after the value is refused.
+        // A frame is read exactly: one with bytes after the value is refused.
+        write_frame(&mut a, &7_u8).await.unwrap();
+        assert_eq!(read_frame::<_, u8>(&mut b).await.unwrap(), 7);
         write_frame(&mut a, &(7_u8, 8_u8)).await.unwrap();
         let err = read_frame::<_, u8>(&mut b).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
