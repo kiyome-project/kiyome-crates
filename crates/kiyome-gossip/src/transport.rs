@@ -151,6 +151,8 @@ impl Transport for TokioTransport {
 /// Bind the sockets on `0.0.0.0` (turmoil binds no other address) and advertise
 /// `turmoil::lookup(host)`. `resolve` is `turmoil::lookup`, which gives an unknown name a fresh
 /// address instead of failing.
+///
+/// Use it inside a turmoil simulation only: outside one, `resolve` and turmoil's sockets panic.
 #[cfg(feature = "turmoil")]
 #[derive(Clone, Debug, Default)]
 pub struct TurmoilTransport;

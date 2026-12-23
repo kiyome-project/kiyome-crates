@@ -1899,9 +1899,11 @@ async fn wrong_stream_byte_closes_without_a_reply() {
 async fn peeked_byte_goes_to_its_handler() {
     let (tx, rx) = oneshot::channel();
     let tx = Mutex::new(Some(tx));
-    let handler: StreamHandler = Arc::new(move |byte, mut io: BoxIo, _peer| {
+    let handler: StreamHandler = Arc::new(move |byte, mut io: BoxIo, _peer, drain| {
         let tx = tx.lock().unwrap().take().unwrap();
         Box::pin(async move {
+            // ruling: M4d-Q39: a session without `draining` passes a token never cancelled.
+            assert!(!drain.is_cancelled());
             let mut got = [0; 3];
             io.read_exact(&mut got).await.unwrap();
             tx.send((byte, got)).unwrap();
@@ -1926,6 +1928,40 @@ async fn peeked_byte_goes_to_its_handler() {
         rpc.call(1, "Test.Echo", &[0xc3]).await,
         (ok(1, "Test.Echo"), vec![0xc3])
     );
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn peeked_handler_ends_when_the_session_drains() {
+    // ruling: M4d-Q39: the handler gets the session's drain token.
+    let (started, wait_started) = oneshot::channel();
+    let started = Mutex::new(Some(started));
+    let ended_on_drain = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ended_on_drain);
+    let handler: StreamHandler = Arc::new(move |_byte, _io: BoxIo, _peer, drain| {
+        let started = started.lock().unwrap().take().unwrap();
+        let seen = Arc::clone(&seen);
+        Box::pin(async move {
+            started.send(()).unwrap();
+            drain.cancelled().await;
+            seen.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let draining = CancellationToken::new();
+    let (cfg, reports) = reporting(SessionConfig {
+        stream_byte: StreamByte::Peek(BTreeMap::from([(0x06, handler)])),
+        draining: Some(draining.clone()),
+        ..CFG
+    });
+    let (client, server) = session(TestRouter::default(), cfg);
+    let mut raw = client.stream().await;
+    raw.send_raw(b"\x06").await;
+    timeout(LONG, wait_started).await.unwrap().unwrap();
+    draining.cancel();
+    // The handler ends, so the draining session ends too, without a cut.
+    ended(server).await.unwrap();
+    assert_eq!(ended_on_drain.load(Ordering::SeqCst), 1);
+    assert_eq!(closes(&reports, 1).await, [None]);
 }
 
 // req: ARC-6
