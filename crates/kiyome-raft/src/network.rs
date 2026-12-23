@@ -171,10 +171,26 @@ pub enum Response<C: RaftTypeConfig> {
 ///
 /// # Errors
 /// Fails on I/O errors; Raft errors are sent to the peer.
-pub async fn serve<C, S>(raft: &Raft<C>, mut stream: S) -> io::Result<()>
+pub async fn serve<C, S>(raft: &Raft<C>, stream: S) -> io::Result<()>
 where
     C: RaftTypeConfig,
     S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_with(raft, stream, |_| {}).await
+}
+
+/// [`serve`], calling `on_reply` with the response before it is written (ruling: M4d-Q81).
+///
+/// `on_reply` runs after the request's Raft method; the response's variant names the request's
+/// kind. A peer that has its answer can rely on `on_reply` having run.
+///
+/// # Errors
+/// As [`serve`].
+pub async fn serve_with<C, S, F>(raft: &Raft<C>, mut stream: S, on_reply: F) -> io::Result<()>
+where
+    C: RaftTypeConfig,
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&Response<C>),
 {
     let request: Request<C> = read_frame(&mut stream).await?;
     let response: Response<C> = match request {
@@ -182,6 +198,7 @@ where
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
         Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
     };
+    on_reply(&response);
     write_frame(&mut stream, &response).await
 }
 
