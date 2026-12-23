@@ -22,6 +22,7 @@ kiyome-xtask = { path = "crates/kiyome-xtask" }
 kiyome-state = { path = "crates/kiyome-state" }
 kiyome-snapshot = { path = "crates/kiyome-snapshot" }
 kiyome-rpc = { path = "crates/kiyome-rpc" }
+kiyome-gossip = { path = "crates/kiyome-gossip" }
 
 # runtime
 anyhow = "1.0.104"

@@ -215,6 +215,8 @@ pub use serf::{
     SerfConfigError, SerfError, SerfEvent, SerfLimits, SerfMember, SerfTimings, TagsError,
     UserEventInfo,
 };
+#[cfg(feature = "turmoil")]
+pub use transport::TurmoilTransport;
 pub use transport::{TokioTransport, Transport};
 pub use wire::{MemberState, Vsn};
 

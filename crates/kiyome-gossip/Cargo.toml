@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# A turmoil `Transport` for deterministic tests (M4d-Q9); enable it in `[dev-dependencies]` only.
+turmoil = ["dep:turmoil"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 base64.workspace = true
@@ -24,9 +28,12 @@ socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-util.workspace = true
+turmoil = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+# The crate's own tests run on its turmoil `Transport`.
+kiyome-gossip = { workspace = true, features = ["turmoil"] }
 kiyome-testkit.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
