@@ -454,3 +454,135 @@ fn verify_sums(sums: &[u8], meta_json: &[u8], state: &[u8]) -> Result<(), Archiv
     }
     Ok(())
 }
+
+/// Why [`check_archive_end`] refused an archive.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EndError {
+    /// The decompressed stream is longer than `bound` plus 1 MiB.
+    #[error("snapshot archive decompresses to more than {limit} bytes")]
+    TooLarge {
+        /// `bound` plus 1 MiB.
+        limit: u64,
+    },
+    /// A tar entry that is not the next member as a regular file without a prefix.
+    #[error(
+        "snapshot archive member {found:?} of tar type {:?} is not the regular file {expected}",
+        char::from(*kind)
+    )]
+    Member {
+        /// The member due at this place.
+        expected: &'static str,
+        /// The entry's name field.
+        found: String,
+        /// The entry's tar type byte.
+        kind: u8,
+    },
+    /// A member's tar size field does not read.
+    #[error("snapshot archive member {0} has an invalid tar size")]
+    Size(&'static str),
+    /// A non-zero block where the tar's first end block belongs.
+    #[error("snapshot archive has a member after meta.json, state.bin and SHA256SUMS")]
+    AfterMembers,
+    /// Decompressed bytes after the tar's two end blocks.
+    #[error("snapshot archive has {0} bytes after its tar end blocks")]
+    Unread(u64),
+    /// Bytes after the gzip stream.
+    #[error("snapshot archive has {0} bytes after its gzip stream")]
+    AfterGzip(u64),
+    /// The input is not gzip, or the gzip or the tar is cut or corrupt.
+    #[error("snapshot archive: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Refuses an `archive` unless its tar is exactly `meta.json`, `state.bin` and `SHA256SUMS` as
+/// regular files in that order, and nothing follows the tar's end blocks or its gzip stream
+/// (unsu M4c-Q115, Q116). Everything decompressed is capped at `bound` (the members and the
+/// tar's overhead) plus 1 MiB. It checks the layout only: [`read_archive_with_limits`] checks
+/// the members.
+///
+/// # Errors
+/// An [`EndError`] naming the first thing that does not hold.
+pub fn check_archive_end(archive: &[u8], bound: u64) -> Result<(), EndError> {
+    use std::io::{self, Read as _};
+    let cap = bound.saturating_add(1 << 20);
+    let mut gz = flate2::bufread::GzDecoder::new(archive);
+    let mut tar = (&mut gz).take(cap.saturating_add(1));
+    // An error once the cap is used up is the cap's.
+    let fail = |left: u64, e: io::Error| {
+        if left == 0 {
+            EndError::TooLarge { limit: cap }
+        } else {
+            EndError::Io(e)
+        }
+    };
+    let mut block = [0_u8; 512];
+    for name in [META, STATE, SUMS] {
+        let read = tar.read_exact(&mut block);
+        read.map_err(|e| fail(tar.limit(), e))?;
+        let found = field(&block, 0..100);
+        let kind = block.get(156).copied().unwrap_or(0);
+        // No PAX (`x`, `g`) or GNU (`L`, `K`, `S`) entries, which a reader may apply to the
+        // next member; `0` and NUL are regular files.
+        if !matches!(kind, b'0' | 0) || found != name || !field(&block, 345..500).is_empty() {
+            return Err(EndError::Member {
+                expected: name,
+                found,
+                kind,
+            });
+        }
+        let padded = tar_size(&block)
+            .and_then(|size| size.checked_next_multiple_of(512))
+            .ok_or(EndError::Size(name))?;
+        let copied = io::copy(&mut (&mut tar).take(padded), &mut io::sink());
+        if copied.map_err(|e| fail(tar.limit(), e))? != padded {
+            return Err(fail(tar.limit(), io::ErrorKind::UnexpectedEof.into()));
+        }
+    }
+    // A tar ends at two zero blocks.
+    let mut end = Vec::new();
+    let read = (&mut tar).take(1024).read_to_end(&mut end);
+    read.map_err(|e| fail(tar.limit(), e))?;
+    let (first, second) = end.split_at(end.len().min(512));
+    if first.iter().any(|&b| b != 0) {
+        return Err(EndError::AfterMembers);
+    }
+    let rest = io::copy(&mut tar, &mut io::sink());
+    let mut unread = rest.map_err(|e| fail(tar.limit(), e))?;
+    if tar.limit() == 0 {
+        return Err(EndError::TooLarge { limit: cap });
+    }
+    if second.iter().any(|&b| b != 0) {
+        unread = unread.saturating_add(len(second));
+    }
+    if unread > 0 {
+        return Err(EndError::Unread(unread));
+    }
+    match gz.into_inner().len() {
+        0 => Ok(()),
+        n => Err(EndError::AfterGzip(u64::try_from(n).unwrap_or(u64::MAX))),
+    }
+}
+
+/// A NUL-terminated tar header field.
+fn field(header: &[u8; 512], at: std::ops::Range<usize>) -> String {
+    let field = header.get(at).unwrap_or_default();
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(field.get(..end).unwrap_or_default()).into_owned()
+}
+
+/// The data size in a tar header: octal, or base-256 when the first byte has its high bit.
+fn tar_size(header: &[u8; 512]) -> Option<u64> {
+    let field = header.get(124..136)?;
+    let (&first, rest) = field.split_first()?;
+    if first & 0x80 != 0 {
+        return rest.iter().try_fold(u64::from(first & 0x7f), |n, &b| {
+            n.checked_mul(256)?.checked_add(u64::from(b))
+        });
+    }
+    let text = std::str::from_utf8(field).ok()?.trim_matches(['\0', ' ']);
+    if text.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(text, 8).ok()
+}
