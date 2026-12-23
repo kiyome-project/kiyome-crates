@@ -15,8 +15,8 @@ use std::time::Duration;
 use kiyome_raft::kv::{KvConfig, KvRequest, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{
-    Connector, MAX_FRAME, Request, Response, StreamNetworkFactory, frame_len, read_frame, serve,
-    write_frame,
+    Connector, Envelope, MAX_FRAME, Request, Response, StreamNetworkFactory, frame_len, read_frame,
+    serve, write_frame,
 };
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 
@@ -153,13 +153,13 @@ async fn serve_counted(
     mut stream: turmoil::net::TcpStream,
     frames: &Frames,
 ) -> std::io::Result<()> {
-    let request: Request<KvConfig> = read_frame(&mut stream).await?;
-    if let Request::Append(rpc) = &request
+    let envelope: Envelope<KvConfig> = read_frame(&mut stream).await?;
+    if let Request::Append(rpc) = &envelope.request
         && !rpc.entries.is_empty()
     {
-        frames.lock().unwrap().push(frame_len(&request)?);
+        frames.lock().unwrap().push(frame_len(&envelope)?);
     }
-    let response: Response<KvConfig> = match request {
+    let response: Response<KvConfig> = match envelope.request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
         Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
