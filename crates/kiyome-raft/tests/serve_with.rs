@@ -9,7 +9,8 @@ use std::task::{Context, Waker};
 use kiyome_raft::kv::{KvConfig, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{
-    Request, Response, StreamNetworkFactory, TcpConnector, read_frame, serve_with, write_frame,
+    Envelope, Request, Response, StreamNetworkFactory, TcpConnector, read_frame, serve_with,
+    write_frame,
 };
 use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse};
 use openraft::{CommittedLeaderId, Config, Entry, EntryPayload, LogId, Raft, Vote};
@@ -28,9 +29,9 @@ async fn node() -> (TempDir, Raft<KvConfig>) {
     (dir, raft)
 }
 
-/// Leader 1 of term 5 appends the first log entry.
-fn append() -> Request<KvConfig> {
-    Request::Append(AppendEntriesRequest {
+/// Leader 1 of term 5 appends the first log entry of node 3.
+fn append() -> Envelope<KvConfig> {
+    let request = Request::Append(AppendEntriesRequest {
         vote: Vote::new_committed(5, 1),
         prev_log_id: None,
         entries: vec![Entry {
@@ -38,7 +39,8 @@ fn append() -> Request<KvConfig> {
             payload: EntryPayload::Blank,
         }],
         leader_commit: None,
-    })
+    });
+    Envelope { target: 3, request }
 }
 
 fn accepted(response: &Response<KvConfig>) -> bool {

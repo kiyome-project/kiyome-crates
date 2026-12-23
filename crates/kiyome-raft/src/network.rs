@@ -1,9 +1,10 @@
 //! Raft RPC over byte streams (RFT-002).
 //!
-//! Each RPC opens a connection, sends one length-prefixed postcard frame and
-//! reads one response frame. The stream type is abstracted by [`Connector`], so
-//! the same code runs over tokio TCP, over turmoil's simulated network in tests,
-//! and later over an `kiyome-rpc` stream.
+//! Each RPC opens a connection, sends one length-prefixed postcard frame (an
+//! [`Envelope`]: the request and the node it is for) and reads one response
+//! frame. The stream type is abstracted by [`Connector`], so the same code runs
+//! over tokio TCP, over turmoil's simulated network in tests, and later over an
+//! `kiyome-rpc` stream.
 
 use std::future::Future;
 use std::io;
@@ -153,6 +154,16 @@ pub enum Request<C: RaftTypeConfig> {
     Snapshot(InstallSnapshotRequest<C>),
 }
 
+/// A request frame: the request and the id of the node it is for (ruling: M4d-Q70).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct Envelope<C: RaftTypeConfig> {
+    /// The node the request is for.
+    pub target: C::NodeId,
+    /// The request.
+    pub request: Request<C>,
+}
+
 /// A Raft RPC response.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
@@ -170,7 +181,8 @@ pub enum Response<C: RaftTypeConfig> {
 /// Serves one connection: reads a request, hands it to `raft`, writes the response.
 ///
 /// # Errors
-/// Fails on I/O errors; Raft errors are sent to the peer.
+/// Fails on I/O errors; Raft errors are sent to the peer. A frame for another node is
+/// answered with nothing and fails with [`io::ErrorKind::InvalidData`] (ruling: M4d-Q70).
 pub async fn serve<C, S>(raft: &Raft<C>, stream: S) -> io::Result<()>
 where
     C: RaftTypeConfig,
@@ -192,7 +204,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&Response<C>),
 {
-    let request: Request<C> = read_frame(&mut stream).await?;
+    let Envelope { target, request } = read_frame::<_, Envelope<C>>(&mut stream).await?;
+    if target != raft.metrics().borrow().id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame for another node",
+        ));
+    }
     let response: Response<C> = match request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
@@ -290,7 +308,11 @@ where
                 .connect(&self.addr)
                 .await
                 .map_err(CallError::Unreachable)?;
-            write_frame(&mut stream, &request)
+            let envelope = Envelope {
+                target: self.target.clone(),
+                request,
+            };
+            write_frame(&mut stream, &envelope)
                 .await
                 .map_err(CallError::Network)?;
             read_frame(&mut stream).await.map_err(CallError::Network)
@@ -321,14 +343,17 @@ where
     /// # Errors
     /// Fails when not even the first entry fits.
     fn fit(&self, rpc: &mut AppendEntriesRequest<C>) -> io::Result<Option<LogId<C::NodeId>>> {
-        let header = Request::<C>::Append(AppendEntriesRequest {
-            vote: rpc.vote.clone(),
-            prev_log_id: rpc.prev_log_id.clone(),
-            leader_commit: None,
-            entries: Vec::new(),
-        });
+        let header = Envelope::<C> {
+            target: self.target.clone(),
+            request: Request::Append(AppendEntriesRequest {
+                vote: rpc.vote.clone(),
+                prev_log_id: rpc.prev_log_id.clone(),
+                leader_commit: None,
+                entries: Vec::new(),
+            }),
+        };
         // postcard writes fields back to back: a part's frame is `header` with the empty list's
-        // length and the `None` commit swapped for the part's. Exact for any leader id.
+        // length and the `None` commit swapped for the part's. Exact for any leader and target id.
         let fixed = frame_len(&header)?
             .saturating_sub(frame_len(&0_usize)?)
             .saturating_sub(frame_len(&None::<LogId<C::NodeId>>)?);
@@ -451,7 +476,7 @@ mod tests {
     use super::*;
     use crate::kv::{KvConfig, KvRequest};
 
-    type Responder = Arc<dyn Fn(Request<KvConfig>) -> Option<Response<KvConfig>> + Send + Sync>;
+    type Responder = Arc<dyn Fn(Envelope<KvConfig>) -> Option<Response<KvConfig>> + Send + Sync>;
 
     /// Connects to an in-process peer that answers with `respond` (or hangs on `None`).
     #[derive(Clone)]
@@ -471,8 +496,8 @@ mod tests {
                 }
                 let (client, mut server) = tokio::io::duplex(1 << 16);
                 tokio::spawn(async move {
-                    let request: Request<KvConfig> = read_frame(&mut server).await.unwrap();
-                    match (fake.respond)(request) {
+                    let envelope: Envelope<KvConfig> = read_frame(&mut server).await.unwrap();
+                    match (fake.respond)(envelope) {
                         Some(response) => write_frame(&mut server, &response).await.unwrap(),
                         None => std::future::pending().await,
                     }
@@ -518,7 +543,7 @@ mod tests {
     async fn successful_responses_are_returned() {
         let mut net = network(
             Arc::new(|req| {
-                Some(match req {
+                Some(match req.request {
                     Request::Append(_) => Response::Append(Ok(AppendEntriesResponse::Success)),
                     Request::Vote(_) => {
                         Response::Vote(Ok(VoteResponse::new(Vote::new(1, 2), None, true)))
@@ -550,11 +575,33 @@ mod tests {
         );
     }
 
+    // req: RFT-002
+    #[tokio::test]
+    async fn frames_name_the_target() {
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&targets);
+        let fake = Fake {
+            respond: Arc::new(move |req| {
+                seen.lock().unwrap().push(req.target);
+                Some(Response::Vote(Err(fatal())))
+            }),
+            refuse: false,
+        };
+        let mut factory = StreamNetworkFactory::<KvConfig, _>::new(fake);
+        let mut net = factory.new_client(u64::MAX, &BasicNode::new("peer")).await;
+        let _ = net.append_entries(append(), option()).await;
+        let _ = net
+            .vote(VoteRequest::new(Vote::new(1, 1), None), option())
+            .await;
+        let _ = net.install_snapshot(snapshot(), option()).await;
+        assert_eq!(*targets.lock().unwrap(), [u64::MAX; 3]);
+    }
+
     #[tokio::test]
     async fn remote_errors_carry_the_target() {
         let mut net = network(
             Arc::new(|req| {
-                Some(match req {
+                Some(match req.request {
                     Request::Append(_) => Response::Append(Err(fatal())),
                     Request::Vote(_) => Response::Vote(Err(fatal())),
                     Request::Snapshot(_) => Response::Snapshot(Err(fatal())),
@@ -583,7 +630,7 @@ mod tests {
     async fn mismatched_responses_are_network_errors() {
         let mut net = network(
             Arc::new(|req| {
-                Some(match req {
+                Some(match req.request {
                     Request::Vote(_) => Response::Append(Ok(AppendEntriesResponse::Success)),
                     _ => Response::Vote(Err(fatal())),
                 })
@@ -721,7 +768,7 @@ mod tests {
         let log = Arc::clone(&sent);
         let respond: Responder = Arc::new(move |req| {
             let len = postcard::to_stdvec(&req).unwrap().len();
-            match req {
+            match req.request {
                 Request::Append(rpc) => log.lock().unwrap().push((len, rpc)),
                 _ => unreachable!("only AppendEntries is sent"),
             }
@@ -849,9 +896,11 @@ mod tests {
         if k < rpc.entries.len() {
             part.leader_commit = part.leader_commit.min(Some(part.entries[k - 1].log_id));
         }
-        postcard::to_stdvec(&Request::<KvConfig>::Append(part))
-            .unwrap()
-            .len()
+        let envelope = Envelope::<KvConfig> {
+            target: 2,
+            request: Request::Append(part),
+        };
+        postcard::to_stdvec(&envelope).unwrap().len()
     }
 
     /// Sends `rpc` under `max`: the response, and each written frame's (size, entry count).
