@@ -162,6 +162,12 @@ impl<R: AsyncRead + Unpin> ValueReader<R> {
         self
     }
 
+    /// Starts the buffer with `bytes` already read from the stream, counted at the next read.
+    pub(crate) fn with_prefix(mut self, bytes: &[u8]) -> Self {
+        self.buf.extend_from_slice(bytes);
+        self
+    }
+
     /// The stream, for writing replies.
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.io

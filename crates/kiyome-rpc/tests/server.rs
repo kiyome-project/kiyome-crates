@@ -22,9 +22,9 @@ mod support;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    Body, BodyDeadline, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError, Reply,
-    RequestHeader, ResponseHeader, Router, SessionConfig, SessionError, StreamClosed, StreamReport,
-    ValueReader, serve, serve_session,
+    Body, BodyDeadline, BoxIo, Conn, EMPTY_MAP, ErrorReply, Handler, ListenerConfig, ReadError,
+    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, SessionError, StreamByte,
+    StreamClosed, StreamHandler, StreamReport, ValueReader, serve, serve_session,
 };
 use proptest::prelude::*;
 use support::TICK;
@@ -47,6 +47,7 @@ const CFG: SessionConfig = SessionConfig {
     draining: None,
     header_options: kiyome_codec::Options::consul(),
     report: None,
+    stream_byte: StreamByte::None,
 };
 
 type Reports = Arc<Mutex<Vec<StreamReport>>>;
@@ -1544,6 +1545,137 @@ async fn reset_reads_as_eof_with_the_stream_closed() {
         assert_eq!(t.read(&mut byte).await.unwrap(), 0, "reset: {reset}");
         assert_eq!(t.get_ref().is_closed(), reset);
     }
+}
+
+/// [`CFG`] where every stream starts with `0x01`.
+const REQUIRED: SessionConfig = SessionConfig {
+    stream_byte: StreamByte::Required(0x01),
+    ..CFG
+};
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn required_stream_byte_is_consumed() {
+    assert_eq!(format!("{:?}", REQUIRED.stream_byte), "Required(1)");
+    let (client, _server) = session(TestRouter::default(), REQUIRED);
+    let mut s = client.stream().await;
+    s.send_raw(&[&[0x01][..], &request(1, "Test.Echo", &[0xc3])].concat())
+        .await;
+    assert_eq!(s.recv().await, (ok(1, "Test.Echo"), vec![0xc3]));
+    // The byte starts the stream, not each call.
+    assert_eq!(
+        s.call(2, "Test.Echo", &[0xc2]).await,
+        (ok(2, "Test.Echo"), vec![0xc2])
+    );
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn wrong_stream_byte_closes_without_a_reply() {
+    let (cfg, reports) = reporting(REQUIRED);
+    let (client, _server) = session(TestRouter::default(), cfg);
+    let mut bad = client.stream().await;
+    let call = request(1, "Test.Echo", &[0xc3]);
+    assert_eq!(call[0], 0x82, "a header map of two");
+    bad.send_raw(&call).await;
+    let mut got = Vec::new();
+    let n = timeout(LONG, bad.0.get_mut().read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "{got:?}");
+    closes(&reports, 1).await;
+    let closed = reports.lock().unwrap()[0].closed.take();
+    assert!(
+        matches!(closed, Some(StreamClosed::StreamByte(0x82))),
+        "{closed:?}"
+    );
+    assert_eq!(closed.unwrap().to_string(), "unexpected stream byte 0x82");
+    let mut good = client.stream().await;
+    good.send_raw(&[0x01]).await;
+    assert_eq!(
+        good.call(2, "Test.Echo", &[0xc3]).await,
+        (ok(2, "Test.Echo"), vec![0xc3])
+    );
+    // Closed before its byte: a stream that ended between calls.
+    let mut empty = client.stream().await;
+    // An empty data frame carries the SYN.
+    assert_eq!(empty.0.get_mut().write(&[]).await.unwrap(), 0);
+    empty.0.get_mut().shutdown().await.unwrap();
+    empty.fin().await;
+    assert_eq!(closes(&reports, 2).await[1], None);
+}
+
+// req: WIRE-004
+#[tokio::test(start_paused = true)]
+async fn peeked_byte_goes_to_its_handler() {
+    let (tx, rx) = oneshot::channel();
+    let tx = Mutex::new(Some(tx));
+    let handler: StreamHandler = Arc::new(move |byte, mut io: BoxIo, _peer| {
+        let tx = tx.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            let mut got = [0; 3];
+            io.read_exact(&mut got).await.unwrap();
+            tx.send((byte, got)).unwrap();
+        })
+    });
+    let stream_byte = StreamByte::Peek(BTreeMap::from([(0x06, handler)]));
+    assert_eq!(format!("{stream_byte:?}"), "Peek([6])");
+    let (cfg, reports) = reporting(SessionConfig { stream_byte, ..CFG });
+    assert!(
+        format!("{cfg:?}").contains("stream_byte: Peek([6])"),
+        "{cfg:?}"
+    );
+    let (client, _server) = session(TestRouter::default(), cfg);
+    let mut raw = client.stream().await;
+    raw.send_raw(b"\x06abc").await;
+    assert_eq!(timeout(LONG, rx).await.unwrap().unwrap(), (0x06, *b"abc"));
+    // The handler's end is a stream's end between calls.
+    assert_eq!(closes(&reports, 1).await, [None]);
+    // Any other first byte is the first of a request header.
+    let mut rpc = client.stream().await;
+    assert_eq!(
+        rpc.call(1, "Test.Echo", &[0xc3]).await,
+        (ok(1, "Test.Echo"), vec![0xc3])
+    );
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn draining_half_closes_a_stream_waiting_for_its_byte() {
+    let draining = CancellationToken::new();
+    let cfg = SessionConfig {
+        draining: Some(draining.clone()),
+        ..REQUIRED
+    };
+    let router = TestRouter::default();
+    let (client, server) = session(router.clone(), cfg);
+    // A call in progress keeps the session up after the drain starts.
+    let mut busy = client.stream().await;
+    busy.send_raw(&[&[0x01][..], &request(1, "Test.Sleep1", &EMPTY_MAP)].concat())
+        .await;
+    router.wait_calls(1).await;
+    // An empty data frame carries the SYN: the server sees the stream, no byte.
+    let mut waiting = client.stream().await;
+    assert_eq!(waiting.0.get_mut().write(&[]).await.unwrap(), 0);
+    waiting.0.get_mut().flush().await.unwrap();
+    sleep(Duration::from_millis(10)).await;
+    draining.cancel();
+    let mut byte = [0];
+    let n = timeout(LONG, waiting.0.get_mut().read(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(
+        !waiting.0.get_mut().get_ref().is_closed(),
+        "a FIN, not a reset"
+    );
+    assert_eq!(
+        busy.recv().await,
+        (ok(1, "Test.Sleep1"), EMPTY_MAP.to_vec())
+    );
+    ended(server).await.unwrap();
 }
 
 /// Serves each connection as a session that drains with the listener.

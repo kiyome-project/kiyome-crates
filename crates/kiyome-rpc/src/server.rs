@@ -9,17 +9,17 @@
 //! - A body that does not arrive within [`SessionConfig::body_deadline`] is answered with the
 //!   deadline's text, then the stream is half-closed (kind 1).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -189,6 +189,48 @@ pub trait Router: Clone + Send + Sync + 'static {
     }
 }
 
+/// Serves a stream that [`StreamByte::Peek`] maps its first byte to; gets that byte, the
+/// stream after it and the session's peer.
+///
+/// The stream counts toward [`SessionConfig::max_streams`] until the future ends, and keeps a
+/// draining session up like a call in progress (the listener's drain cuts it). Its reads are
+/// outside the session's budget, and no `body_deadline` applies: the handler sets its own
+/// limits. When the future ends, the stream is reported with `closed: None` and dropped (a
+/// yamux reset unless the handler closed it); a panic is reported as
+/// [`StreamClosed::Panicked`].
+pub type StreamHandler =
+    Arc<dyn Fn(u8, BoxIo, SocketAddr) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// How each stream of a session starts (ruling: M4d-Q2). The first byte is awaited like a
+/// request header: an idle stream is never cut, and a draining session half-closes it.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub enum StreamByte {
+    /// The stream starts with its first request header (`rpc.md` §2).
+    #[default]
+    None,
+    /// Every stream starts with this byte, read and dropped. Another first byte closes the
+    /// stream with a FIN and no reply ([`StreamClosed::StreamByte`]).
+    Required(u8),
+    /// A first byte in the map hands the stream, with that byte, to its [`StreamHandler`]. Any
+    /// other byte starts a msgpack-RPC stream, as the first byte of its request header.
+    Peek(BTreeMap<u8, StreamHandler>),
+}
+
+/// The bytes, not the handlers.
+impl fmt::Debug for StreamByte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Required(b) => f.debug_tuple("Required").field(b).finish(),
+            Self::Peek(handlers) => f
+                .debug_tuple("Peek")
+                .field(&handlers.keys().collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
 /// The most streams a session may allow at once: 65536, or fewer where a window of
 /// `streams × 256 KiB` would not fit a `usize` (16383 on 32-bit).
 const SESSION_MAX_STREAMS: usize = {
@@ -269,6 +311,9 @@ pub struct SessionConfig {
     /// cheap, must not block and must not panic: a panic ends the
     /// session (it unwinds out of [`serve_session`]). Default: none.
     pub report: Option<Arc<dyn Fn(StreamReport) + Send + Sync>>,
+    /// How each stream starts: with its request header, a required byte, or a byte that may
+    /// pick a [`StreamHandler`] (ruling: M4d-Q2). Default: [`StreamByte::None`].
+    pub stream_byte: StreamByte,
 }
 
 impl Default for SessionConfig {
@@ -284,6 +329,7 @@ impl Default for SessionConfig {
             draining: None,
             header_options: kiyome_codec::Options::default(),
             report: None,
+            stream_byte: StreamByte::None,
         }
     }
 }
@@ -301,6 +347,7 @@ impl fmt::Debug for SessionConfig {
             .field("draining", &self.draining)
             .field("header_options", &self.header_options)
             .field("report", &self.report.is_some())
+            .field("stream_byte", &self.stream_byte)
             .finish()
     }
 }
@@ -347,6 +394,10 @@ pub enum StreamClosed {
     /// The router panicked: the payload when it is a string, else "non-string panic payload".
     #[error("router panicked: {0}")]
     Panicked(String),
+    /// Under [`StreamByte::Required`], the stream started with this other byte. No reply was
+    /// sent; the stream was half-closed.
+    #[error("unexpected stream byte {0:#04x}")]
+    StreamByte(u8),
 }
 
 /// Why a session ended other than by the client closing it.
@@ -364,8 +415,8 @@ pub enum SessionError {
 /// Serves one yamux session of msgpack-RPC streams, after the listener consumed the session's
 /// type byte (`rpc.md` §1, §2).
 ///
-/// Each inbound stream is a msgpack-RPC stream with no stream-type byte (`rpc.md` §1; Nomad's
-/// comes when ronin adopts this crate, M4-Q2). A stream answers its calls in order, one at a
+/// Each inbound stream is a msgpack-RPC stream, after the stream byte that
+/// [`SessionConfig::stream_byte`] asks for, or handed to a [`StreamHandler`]. A stream answers its calls in order, one at a
 /// time; concurrency comes from streams (M4-Q3). An error closes only its stream, by the rules
 /// of the [module docs](self). A client's reset during a call drops the router's future at its
 /// current `.await` and ends the stream with [`StreamClosed::Cancelled`]; a FIN does not, and the
@@ -499,8 +550,23 @@ fn serve_stream<R: Router>(
     let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
     let deadline = cfg.body_deadline.clone();
     let draining = cfg.draining.clone().unwrap_or_default();
+    let kind = cfg.stream_byte.clone();
     async move {
-        let mut values = ValueReader::new(io, max_value).with_budget(budget);
+        let mut io = io;
+        let prefix = match stream_byte(&mut io, &kind, &draining).await {
+            Ok(First::Rpc(prefix)) => prefix,
+            Ok(First::Handler(byte, handler)) => {
+                handler(byte, Box::new(io), peer).await;
+                return None;
+            }
+            Err(closed) => {
+                let _ = io.shutdown().await;
+                return closed;
+            }
+        };
+        let mut values = ValueReader::new(io, max_value)
+            .with_budget(budget)
+            .with_prefix(prefix.as_slice());
         let closed = loop {
             // ruling: M4c-Q5: a stream waiting for a header has no call in progress.
             let next = tokio::select! {
@@ -574,6 +640,43 @@ fn serve_stream<R: Router>(
         // rpc.md §9.2: the server half-closes the stream with a FIN, no RST.
         let _ = values.get_mut().shutdown().await;
         closed
+    }
+}
+
+/// How a stream goes on after its stream byte.
+enum First {
+    /// msgpack-RPC; the byte read, if it is the header's first.
+    Rpc(Option<u8>),
+    /// To this handler, with the byte.
+    Handler(u8, StreamHandler),
+}
+
+/// Reads the stream byte `kind` asks for; `Err` ends the stream with that report.
+async fn stream_byte(
+    io: &mut Compat<yamux::Stream>,
+    kind: &StreamByte,
+    draining: &CancellationToken,
+) -> Result<First, Option<StreamClosed>> {
+    if matches!(kind, StreamByte::None) {
+        return Ok(First::Rpc(None));
+    }
+    // ruling: M4d-Q2: awaited like a header: no deadline, and a drain half-closes the stream.
+    let read = tokio::select! {
+        read = io.read_u8() => read,
+        () = draining.cancelled() => return Err(None),
+    };
+    let byte = match read {
+        Ok(byte) => byte,
+        // Closed (or reset) before its first byte: ended between calls.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(None),
+        Err(e) => return Err(Some(StreamClosed::Read(e.into()))),
+    };
+    match kind {
+        StreamByte::Peek(handlers) => Ok(handlers.get(&byte).map_or(First::Rpc(Some(byte)), |h| {
+            First::Handler(byte, Arc::clone(h))
+        })),
+        StreamByte::Required(b) if *b == byte => Ok(First::Rpc(None)),
+        _ => Err(Some(StreamClosed::StreamByte(byte))),
     }
 }
 
