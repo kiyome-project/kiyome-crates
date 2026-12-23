@@ -8,7 +8,8 @@
 //!   [`SessionConfig::max_header`] gets no reply and a FIN (kind 2).
 //! - A body that does not arrive within [`SessionConfig::body_deadline`] is answered with the
 //!   deadline's text, then the stream is half-closed (kind 1).
-//! - A reply not written within [`SessionConfig::write_deadline`] is cut: the stream is reset.
+//! - A reply not written within [`SessionConfig::write_deadline`] is cut: the stream is
+//!   dropped, a reset (or a FIN if the client had already half-closed).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -119,7 +120,10 @@ impl Body {
     }
 
     /// Adds `permit` to the charge, released with the others. Permits of any semaphore may be
-    /// held: a product may hold slot permits (1 each) beside byte permits.
+    /// held: a product may hold slot permits (1 each) beside byte permits. Hold a semaphore of
+    /// your own, not the read [`budget`](SessionConfig::budget): a read the budget cannot cover
+    /// fails at once with [`ReadError::OverBudget`], so a waiting reply that holds budget permits
+    /// makes the reads of every stream that shares the budget fail until it is written.
     pub fn hold(&mut self, permit: OwnedSemaphorePermit) {
         self.charge.push(permit);
     }
@@ -228,16 +232,21 @@ pub trait Router: Clone + Send + Sync + 'static {
 }
 
 /// Serves a stream that [`StreamByte::Peek`] maps its first byte to; gets that byte, the
-/// stream after it and the session's peer.
+/// stream after it, the session's peer and the session's drain token: a clone of
+/// [`SessionConfig::draining`], or a token never cancelled when the session has none (ruling:
+/// M4d-Q39).
 ///
 /// The stream counts toward [`SessionConfig::max_streams`] until the future ends, and keeps a
-/// draining session up like a call in progress (the listener's drain cuts it). Its reads are
-/// outside the session's budget, and no `body_deadline` applies: the handler sets its own
-/// limits. When the future ends, the stream is reported with `closed: None` and dropped (a
-/// yamux reset unless the handler closed it); a panic is reported as
-/// [`StreamClosed::Panicked`].
-pub type StreamHandler =
-    Arc<dyn Fn(u8, BoxIo, SocketAddr) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+/// draining session up like a call in progress: end the future once the token is cancelled, or
+/// the listener's drain cuts it. Its reads are outside the session's budget, and no
+/// `body_deadline` applies: the handler sets its own limits. When the future ends, the stream is
+/// reported with `closed: None` and dropped (a yamux reset unless the handler closed it); a
+/// panic is reported as [`StreamClosed::Panicked`].
+pub type StreamHandler = Arc<
+    dyn Fn(u8, BoxIo, SocketAddr, CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// How each stream of a session starts (ruling: M4d-Q2). The first byte is awaited like a
 /// request header: an idle stream is never cut, and a draining session half-closes it.
@@ -289,9 +298,11 @@ const SESSION_MAX_STREAMS: usize = {
 /// `max_session_bytes` caps the readers' part for the whole session, so a session buffers at most
 /// about `max_session_bytes + max_streams × (256 KiB + 8 KiB + 3 × max_header)`, plus the replies
 /// being written. A reply is held once while it is written, with the charge its router gave it, for
-/// at most [`write_deadline`](SessionConfig::write_deadline). Its header and up to the first 64 KiB
-/// of its body are also copied, outside any charge, for the write: up to
-/// `max_streams × (64 KiB + max_header)` per session. With a shared `budget` of B bytes, sessions
+/// at most [`write_deadline`](SessionConfig::write_deadline). With `write_deadline: None` a reply
+/// waits for its reader without limit, and replies of [`Router::call`] and [`Router::call_body`]
+/// hold no charge, so no budget bounds them: set it wherever clients are not trusted. Its header
+/// and up to the first 64 KiB of its body are also copied, outside any charge, for the write: up
+/// to `max_streams × (64 KiB + max_header)` per session. With a shared `budget` of B bytes, sessions
 /// together buffer at most about `B + sessions × max_streams × (256 KiB + 8 KiB + 3 × max_header)`
 /// plus those replies. A budget counts the buffers' lengths, not their capacity: the memory
 /// allocated may be up to about twice the budget.
@@ -354,12 +365,15 @@ pub struct SessionConfig {
     /// How each stream starts: with its request header, a required byte, or a byte that may
     /// pick a [`StreamHandler`] (ruling: M4d-Q2). Default: [`StreamByte::None`].
     pub stream_byte: StreamByte,
-    /// Bounds the write and flush of each reply, each anew, and the stream's final half-close,
-    /// so a client that does not read cannot hold a reply and its charge for ever. When it
-    /// passes, the stream is dropped, which yamux sends as a reset, and reported as
-    /// [`StreamClosed::WriteDeadline`]; the session's other streams go on. A client that reads
-    /// the reply slowly, but within it, gets the whole reply. Default: `None`, no bound (ruling:
-    /// M4d-Q5).
+    /// Bounds each reply as a whole (all its writes and the flush, one deadline per reply, not
+    /// per write), and the FIN that ends the stream, so a client that does not read cannot hold
+    /// a reply and its charge for ever. A reply larger than the deadline times the client's read
+    /// rate is cut. When it passes, the stream is dropped and reported as
+    /// [`StreamClosed::WriteDeadline`]: yamux sends a reset, or a FIN if the client had already
+    /// half-closed; the client gets a cut reply either way. The session's other streams go on.
+    /// Default: `None`, no bound (ruling: M4d-Q5). With `None` a reply waits for its reader
+    /// without limit, and replies of [`Router::call`] and [`Router::call_body`] hold no charge,
+    /// so no budget bounds them: set it wherever clients are not trusted.
     pub write_deadline: Option<Duration>,
 }
 
@@ -448,7 +462,8 @@ pub enum StreamClosed {
     #[error("unexpected stream byte {0:#04x}")]
     StreamByte(u8),
     /// A reply, or the FIN that ends a stream on any path, was not written within
-    /// [`SessionConfig::write_deadline`]; the stream was dropped, a reset.
+    /// [`SessionConfig::write_deadline`]. The stream was dropped: a reset, or a FIN if the client
+    /// had already half-closed; the reply is cut either way.
     #[error("the reply was not written within the write deadline")]
     WriteDeadline,
 }
@@ -611,7 +626,7 @@ fn serve_stream<R: Router>(
         let prefix = match stream_byte(&mut io, &kind, &draining).await {
             Ok(First::Rpc(prefix)) => prefix,
             Ok(First::Handler(byte, handler)) => {
-                handler(byte, Box::new(io), peer).await;
+                handler(byte, Box::new(io), peer, draining).await;
                 return None;
             }
             Err(closed) => return fin(&mut io, write_deadline, closed).await,
@@ -696,7 +711,8 @@ fn serve_stream<R: Router>(
                 break None;
             }
         };
-        // F1: a stream cut by the write deadline is dropped, which resets it.
+        // F1: a stream cut by the write deadline is dropped: a reset, or a FIN if the client
+        // had already half-closed; the reply is cut either way.
         if matches!(closed, Some(StreamClosed::WriteDeadline)) {
             return closed;
         }
@@ -706,7 +722,7 @@ fn serve_stream<R: Router>(
 
 /// Half-closes the stream with a FIN (`rpc.md` §9.2: no RST), within `deadline`. A FIN that
 /// does not go out in time is reported as [`StreamClosed::WriteDeadline`], whatever ended the
-/// stream; the stream is then dropped, a reset (ruling: M4d-Q5).
+/// stream; the stream is then dropped, and the client sees it end mid-reply (ruling: M4d-Q5).
 async fn fin(
     io: &mut (impl AsyncWrite + Unpin),
     deadline: Option<Duration>,
@@ -793,8 +809,6 @@ async fn watch<T>(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use std::task::{Context, Poll};
 
     use super::*;
