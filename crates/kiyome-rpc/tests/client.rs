@@ -22,8 +22,8 @@ use std::time::Duration;
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
     BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
-    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, ValueReader, dial, serve,
-    serve_session,
+    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, StreamByte, ValueReader, dial,
+    serve, serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, config, table, tls_config};
@@ -93,9 +93,10 @@ struct Seen {
 
 type Conns = Arc<Mutex<Vec<Seen>>>;
 
-/// Route A serves msgpack-RPC over yamux, route B records the raw bytes.
+/// Route A serves msgpack-RPC over yamux with the given stream byte, route B records the raw
+/// bytes.
 #[derive(Clone)]
-struct Rpc(Conns);
+struct Rpc(Conns, StreamByte);
 
 impl Handler<R> for Rpc {
     async fn handle(&self, mut conn: Conn<R>) {
@@ -129,6 +130,7 @@ impl Handler<R> for Rpc {
             max_value: 1 << 20,
             max_streams: 64,
             header_options: kiyome_codec::Options::consul(),
+            stream_byte: self.1.clone(),
             ..SessionConfig::default()
         };
         let _ = serve_session(Box::new(io), conn.peer, TestRouter, cfg).await;
@@ -213,7 +215,7 @@ impl AsyncWrite for Sniff {
 /// Starts host `server` with the test table, TLS from `pki` if given; returns its record.
 fn server(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>) -> Conns {
     let conns = Conns::default();
-    server_with(sim, pki, Rpc(Arc::clone(&conns)));
+    server_with(sim, pki, Rpc(Arc::clone(&conns), StreamByte::None));
     conns
 }
 
@@ -378,6 +380,7 @@ fn pool_config_new_has_the_defaults() {
     );
     assert_eq!(c.header_options, kiyome_codec::Options::default());
     assert!(c.reply_budget.is_none());
+    assert!(c.stream_byte.is_none());
     // ruling: M4c-Q106: the server's default request header limit.
     assert_eq!(c.max_header, 64 << 10);
     let pool = format!("{:?}", Pool::new(TurmoilNet, c));
@@ -468,6 +471,44 @@ fn sequential_calls_reuse_one_stream() {
     });
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0].syn, [1]);
+}
+
+// req: WIRE-004
+#[test]
+fn pool_writes_the_stream_byte_once_per_stream() {
+    let mut sim = sim();
+    let conns = Conns::default();
+    server_with(
+        &mut sim,
+        None,
+        Rpc(Arc::clone(&conns), StreamByte::Required(0x01)),
+    );
+    sim.client("client", async move {
+        sleep(START).await;
+        let typed = || PoolConfig {
+            stream_byte: Some(0x01),
+            ..cfg(plain())
+        };
+        // A missing byte, or one more, would close the stream with no reply.
+        let pool = Pool::new(TurmoilNet, typed());
+        for _ in 0..5 {
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+        // A second session, so both concurrent calls open a stream.
+        let pool = Pool::new(TurmoilNet, typed());
+        let (a, b) = tokio::join!(
+            pool.call(ADDR, "Test.Slow", &BODY),
+            pool.call(ADDR, "Test.Slow", &[0x80])
+        );
+        assert_eq!((a.unwrap(), b.unwrap()), (BODY.to_vec(), vec![0x80]));
+        Ok(())
+    });
+    sim.run().unwrap();
+    let conns = seen(&conns);
+    assert_eq!(conns.len(), 2);
+    assert_eq!(conns[0].syn, [1], "the five calls share one stream");
+    assert_eq!(sorted(&conns[1].syn), [1, 3]);
+    assert!(conns.iter().all(|c| c.rst.is_empty()), "{conns:?}");
 }
 
 // req: WIRE-004

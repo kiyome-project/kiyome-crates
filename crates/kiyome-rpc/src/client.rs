@@ -130,6 +130,10 @@ pub struct PoolConfig {
     /// streams (ruling: M4c-Q106). The yamux window of each stream (up to 256 KiB of received
     /// bytes) sits outside the budget. `None`: no bound.
     pub reply_budget: Option<Arc<Semaphore>>,
+    /// Written once as the first byte of each stream the pool opens, for a server whose
+    /// [`SessionConfig::stream_byte`](crate::SessionConfig::stream_byte) asks for it (ruling:
+    /// M4d-Q2). `None`: the stream starts with its first request header.
+    pub stream_byte: Option<u8>,
 }
 
 /// Why a call failed.
@@ -191,7 +195,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
 
 impl PoolConfig {
     /// A config with `preamble` and the defaults: 4 MiB values, 256 streams, a 5 s connect, a
-    /// 30 s call, a 60 s idle timeout and [`kiyome_codec::Options::default`] headers.
+    /// 30 s call, a 60 s idle timeout, [`kiyome_codec::Options::default`] headers and no stream
+    /// byte.
     // ruling: the defaults are this crate's; a product sets its own (unsu: 64 MiB values, M4-Q4).
     #[must_use]
     pub fn new(preamble: Preamble) -> Self {
@@ -206,6 +211,7 @@ impl PoolConfig {
             idle_timeout: Duration::from_secs(60),
             header_options: kiyome_codec::Options::default(),
             reply_budget: None,
+            stream_byte: None,
         }
     }
 }
@@ -497,8 +503,12 @@ impl Session {
         let (tx, rx) = oneshot::channel();
         let closed = || io::Error::new(io::ErrorKind::ConnectionAborted, "RPC session closed");
         self.opens.send(tx).map_err(|_| closed())?;
-        let stream = rx.await.map_err(|_| closed())?;
-        let reader = ValueReader::new(stream.compat(), cfg.max_value);
+        let mut stream = rx.await.map_err(|_| closed())?.compat();
+        if let Some(byte) = cfg.stream_byte {
+            // Queued, not flushed: it leaves with the stream's first request.
+            stream.write_all(&[byte]).await?;
+        }
+        let reader = ValueReader::new(stream, cfg.max_value);
         Ok(match &cfg.reply_budget {
             Some(budget) => reader.with_budget(Arc::clone(budget)),
             None => reader,
