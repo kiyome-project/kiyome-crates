@@ -14,17 +14,18 @@
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
+use std::pin::pin;
 use std::time::Duration;
 
 use openraft::error::{
-    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+    Fatal, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
 };
 use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, LogId, Raft, RaftLogId, RaftTypeConfig};
+use openraft::{AsyncRuntime, BasicNode, LogId, Raft, RaftLogId, RaftTypeConfig, Vote};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -292,23 +293,74 @@ where
 /// while a snapshot to it is in flight, and only the last chunk refreshes the node's election
 /// timer: without the append, a voter calls an election once a transfer outlasts its timer. The
 /// append changes the node's vote, as the last chunk does, and nothing else. A chunk of a leader
-/// that was replaced is refused by its vote, with the higher vote in the answer.
+/// that was replaced is refused by its vote, with the higher vote in the answer. The next chunk
+/// must arrive within the shortest election wait.
+///
+/// # The install after the last chunk
+///
+/// It may outlast that timer too, so the node calls no election from the last chunk until the
+/// install has ended, also if this future is dropped before. Then another such append starts the
+/// timer anew: a node whose leader died meanwhile calls its election within its normal wait. A vote
+/// request or an append that arrives during the install is answered after it, by openraft itself.
+///
+/// This uses openraft's switch `Raft::runtime_config().elect()`, which cannot be read or counted.
+/// So nothing else may set it on a node that uses `respond`: at the end it is what
+/// [`Config::enable_elect`](openraft::Config::enable_elect) says. `Raft::trigger().elect()` ignores
+/// the switch and calls an election at any time.
 pub async fn respond<C: RaftTypeConfig>(raft: &Raft<C>, request: Request<C>) -> Response<C> {
     match request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
         Request::Snapshot(rpc) => {
-            let heartbeat = AppendEntriesRequest {
-                vote: rpc.vote.clone(),
-                prev_log_id: None,
-                entries: Vec::new(),
-                leader_commit: None,
-            };
-            // Its result is not needed: what refuses it refuses the chunk too.
-            let _ = raft.append_entries(heartbeat).await;
-            Response::Snapshot(raft.install_snapshot(rpc).await)
+            hear(raft, rpc.vote.clone()).await;
+            if !rpc.done {
+                return Response::Snapshot(raft.install_snapshot(rpc).await);
+            }
+            // openraft goes on with the install when this future is dropped; so must this.
+            let installed = C::AsyncRuntime::spawn(install(raft.clone(), rpc)).await;
+            installed.unwrap_or(Response::Snapshot(Err(RaftError::Fatal(Fatal::Panicked))))
         }
     }
+}
+
+/// An empty append with the `vote` of a snapshot chunk: it refreshes the election timer.
+async fn hear<C: RaftTypeConfig>(raft: &Raft<C>, vote: Vote<C::NodeId>) {
+    let heartbeat = AppendEntriesRequest {
+        vote,
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    // Its result is not needed: what refuses it refuses the chunk too.
+    let _ = raft.append_entries(heartbeat).await;
+}
+
+/// Lets a node call elections again when it is dropped, so also after a panic.
+struct NoElections<'a, C: RaftTypeConfig>(&'a Raft<C>);
+
+impl<C: RaftTypeConfig> Drop for NoElections<'_, C> {
+    fn drop(&mut self) {
+        let configured = self.0.config().enable_elect;
+        self.0.runtime_config().elect(configured);
+    }
+}
+
+/// Takes the last chunk and installs the snapshot, without an election meanwhile.
+async fn install<C: RaftTypeConfig>(raft: Raft<C>, rpc: InstallSnapshotRequest<C>) -> Response<C> {
+    let vote = rpc.vote.clone();
+    let _guard = NoElections(&raft);
+    let again = Duration::from_millis(raft.config().heartbeat_interval);
+    let mut install = pin!(raft.install_snapshot(rpc));
+    let result = loop {
+        // Again and again: an install that ended just before this one began switches them on. The
+        // interval is shorter than any election wait.
+        raft.runtime_config().elect(false);
+        if let Ok(result) = C::AsyncRuntime::timeout(again, install.as_mut()).await {
+            break result;
+        }
+    };
+    hear(&raft, vote).await;
+    Response::Snapshot(result)
 }
 
 /// Creates per-peer [`StreamNetwork`] clients.
@@ -580,9 +632,8 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use openraft::error::Fatal;
     use openraft::storage::SnapshotMeta;
-    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Vote};
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId};
 
     use super::*;
     use crate::kv::{KvConfig, KvRequest};
