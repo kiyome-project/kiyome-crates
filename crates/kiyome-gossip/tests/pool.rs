@@ -273,6 +273,32 @@ fn merge_check_rejects_a_join() {
 
 // req: WIRE-002
 #[test]
+fn merge_check_sees_who_left() {
+    // gossip.md §13.8 join set and §2: a product can refuse two members with one ID, unless one of
+    // them has left. n2 leaves n0's pool, then n1 joins it.
+    let seen: Arc<Mutex<Vec<SerfMember>>> = Arc::default();
+    let record = seen.clone();
+    let mut c = PoolCluster::with(3, TICK, |s| {
+        if s.name == "n1" {
+            let record = record.clone();
+            s.merge_check = Some(Arc::new(move |peers: &[SerfMember]| {
+                record.lock().unwrap().extend_from_slice(peers);
+                Ok(())
+            }));
+        }
+    });
+    c.join(2, &["n0"]).unwrap();
+    c.call(2, |p| async move { p.leave().await }).unwrap();
+    seen.lock().unwrap().clear();
+    c.join(1, &["n0"]).unwrap();
+    let seen = seen.lock().unwrap();
+    let status = |name| seen.iter().find(|m| m.name == name).map(|m| m.status);
+    assert_eq!(status("n0"), Some(MemberStatus::Alive));
+    assert_eq!(status("n2"), Some(MemberStatus::Left));
+}
+
+// req: WIRE-002
+#[test]
 fn merge_check_keeps_out_gossiped_alive() {
     // gossip.md §13.8 single alive: a member the check refuses at join is also kept out when
     // its alive arrives by gossip or a periodic push/pull. n0 (A) admits only servers; n1 (B)

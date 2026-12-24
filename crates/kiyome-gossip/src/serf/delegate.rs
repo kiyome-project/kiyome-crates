@@ -12,8 +12,12 @@ use crate::memberlist::Delegate;
 use crate::members::{Member, MemberEvent};
 
 /// The product's check of the members a join would merge (gossip.md §10.10 merge step 2) and
-/// of every remote `alive` (§10.6 alive hook, §13.8): each peer as a [`SerfMember`], alive, tags
+/// of every remote `alive` (§10.6 alive hook, §13.8): each peer as a [`SerfMember`], tags
 /// decoded. An `Err` refuses the join, or drops that one `alive`, with its reason.
+///
+/// In a join, a member that left has the status [`Left`](super::MemberStatus::Left): it may hold
+/// the ID of one that came back under a new name. Every other peer has the status
+/// [`Alive`](super::MemberStatus::Alive), also one that failed.
 ///
 /// It must not block: a slow check stalls the merge or the packet path. For an `alive` it runs
 /// under the memberlist core lock, so it must not call into the `Pool` or the `Memberlist`
