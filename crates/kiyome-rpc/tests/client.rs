@@ -93,47 +93,48 @@ struct Seen {
 
 type Conns = Arc<Mutex<Vec<Seen>>>;
 
-/// Route A serves msgpack-RPC over yamux with the given stream byte, route B records the raw
-/// bytes.
+/// Route A serves msgpack-RPC over yamux under the given config, route B records the raw bytes.
 #[derive(Clone)]
-struct Rpc(Conns, StreamByte);
+struct Rpc(Conns, SessionConfig);
+
+/// The listener's largest value.
+const MAX_VALUE: usize = 1 << 20;
+
+fn session() -> SessionConfig {
+    SessionConfig {
+        max_value: MAX_VALUE,
+        max_streams: 64,
+        header_options: kiyome_codec::Options::consul(),
+        ..SessionConfig::default()
+    }
+}
+
+/// Records a connection; its index.
+fn record(conns: &Conns, conn: &Conn<R>) -> usize {
+    let mut c = conns.lock().unwrap();
+    c.push(Seen {
+        route: conn.route,
+        tls: conn.tls.is_some(),
+        alpn: conn.tls.as_ref().and_then(|t| t.alpn.clone()),
+        syn: Vec::new(),
+        rst: Vec::new(),
+        raw: Vec::new(),
+    });
+    c.len() - 1
+}
 
 impl Handler<R> for Rpc {
     async fn handle(&self, mut conn: Conn<R>) {
         assert!(format!("{conn:?}").starts_with("Conn { route: "));
-        let i = {
-            let mut c = self.0.lock().unwrap();
-            c.push(Seen {
-                route: conn.route,
-                tls: conn.tls.is_some(),
-                alpn: conn.tls.as_ref().and_then(|t| t.alpn.clone()),
-                syn: Vec::new(),
-                rst: Vec::new(),
-                raw: Vec::new(),
-            });
-            c.len() - 1
-        };
+        let i = record(&self.0, &conn);
         if conn.route == R::B {
             let mut raw = Vec::new();
             let _ = conn.io.read_to_end(&mut raw).await;
             self.0.lock().unwrap()[i].raw = raw;
             return;
         }
-        let io = Sniff {
-            io: conn.io,
-            conns: Arc::clone(&self.0),
-            i,
-            head: Vec::new(),
-            skip: 0,
-        };
-        let cfg = SessionConfig {
-            max_value: 1 << 20,
-            max_streams: 64,
-            header_options: kiyome_codec::Options::consul(),
-            stream_byte: self.1.clone(),
-            ..SessionConfig::default()
-        };
-        let _ = serve_session(Box::new(io), conn.peer, TestRouter, cfg).await;
+        let io = Sniff::new(conn.io, &self.0, i);
+        let _ = serve_session(Box::new(io), conn.peer, TestRouter, self.1.clone()).await;
     }
 }
 
@@ -149,6 +150,16 @@ struct Sniff {
 }
 
 impl Sniff {
+    fn new(io: BoxIo, conns: &Conns, i: usize) -> Self {
+        Self {
+            io,
+            conns: Arc::clone(conns),
+            i,
+            head: Vec::new(),
+            skip: 0,
+        }
+    }
+
     fn feed(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if self.skip > 0 {
@@ -215,7 +226,7 @@ impl AsyncWrite for Sniff {
 /// Starts host `server` with the test table, TLS from `pki` if given; returns its record.
 fn server(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>) -> Conns {
     let conns = Conns::default();
-    server_with(sim, pki, Rpc(Arc::clone(&conns), StreamByte::None));
+    server_with(sim, pki, Rpc(Arc::clone(&conns), session()));
     conns
 }
 
@@ -235,14 +246,21 @@ fn server_with<H: Handler<R>>(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>, han
 /// A yamux server that answers each call wrongly: `Test.Seq` with the next call's `Seq`,
 /// `Test.Close` by closing the stream, `Test.Extra` with a reply and one byte more, `Test.Half`
 /// with a header and the first 4 KiB of a 16 KiB body, then nothing, anything else with a
-/// header that is not a map.
+/// header that is not a map. Before it reads the request's body, it answers
+/// - `Test.Early` as usual,
+/// - `Test.EarlyHeader` with the reply's header; the reply's body comes after the request's,
+/// - `Test.Refuse` with an error and a FIN, and reads no more,
+/// - `Test.RefuseReset` with an error and a reset,
+/// - `Test.Reset` with a reset,
+/// - `Test.Stall` not at all, and reads no more.
 #[derive(Clone)]
-struct Liar;
+struct Liar(Conns);
 
 impl Handler<R> for Liar {
     async fn handle(&self, conn: Conn<R>) {
+        let i = record(&self.0, &conn);
         let mut mux = yamux::Connection::new(
-            conn.io.compat(),
+            Sniff::new(conn.io, &self.0, i).compat(),
             yamux::Config::default(),
             yamux::Mode::Server,
         );
@@ -258,18 +276,38 @@ async fn lie(stream: yamux::Stream) {
     let mut r = ValueReader::new(stream.compat(), 1 << 20);
     while let Ok(Some(head)) = r.next().await {
         let head: RequestHeader = kiyome_codec::from_slice(&head).unwrap();
-        r.next().await.unwrap();
-        let reply_head = |seq| {
+        let error_head = |seq, error: &str| {
             kiyome_codec::to_vec(&ResponseHeader {
-                error: String::new(),
+                error: error.to_owned(),
                 seq,
                 service_method: head.service_method.clone(),
             })
             .unwrap()
         };
+        let reply_head = |seq| error_head(seq, "");
+        let early = match head.service_method.as_str() {
+            "Test.Early" => [reply_head(head.seq), vec![0x80]].concat(),
+            "Test.EarlyHeader" => reply_head(head.seq),
+            "Test.Refuse" | "Test.RefuseReset" => {
+                [error_head(head.seq, "refused"), vec![0x80]].concat()
+            }
+            _ => Vec::new(),
+        };
+        r.get_mut().write_all(&early).await.unwrap();
+        r.get_mut().flush().await.unwrap();
+        match head.service_method.as_str() {
+            "Test.Refuse" => break,
+            "Test.RefuseReset" | "Test.Reset" => return,
+            "Test.Stall" => std::future::pending().await,
+            _ => {}
+        }
+        // The client may reset the stream once it has its answer.
+        let Ok(Some(_)) = r.next().await else { return };
         let mut reply = match head.service_method.as_str() {
             "Test.Seq" => reply_head(head.seq + 1),
             "Test.Close" => break,
+            "Test.Early" => continue,
+            "Test.EarlyHeader" => Vec::new(),
             "Test.Extra" => {
                 let mut r = reply_head(head.seq);
                 r.push(0x80);
@@ -392,15 +430,24 @@ fn run_plain<F>(client: impl FnOnce() -> F + 'static) -> Vec<Seen>
 where
     F: Future<Output = ()> + 'static,
 {
+    let conns = Conns::default();
+    run_against(Rpc(Arc::clone(&conns), session()), client);
+    seen(&conns)
+}
+
+/// Runs `client` against a plain server with `handler`.
+fn run_against<F>(handler: impl Handler<R>, client: impl FnOnce() -> F + 'static)
+where
+    F: Future<Output = ()> + 'static,
+{
     let mut sim = sim();
-    let conns = server(&mut sim, None);
+    server_with(&mut sim, None, handler);
     sim.client("client", async move {
         sleep(START).await;
         client().await;
         Ok(())
     });
     sim.run().unwrap();
-    seen(&conns)
 }
 
 // req: WIRE-004
@@ -478,11 +525,11 @@ fn sequential_calls_reuse_one_stream() {
 fn pool_writes_the_stream_byte_once_per_stream() {
     let mut sim = sim();
     let conns = Conns::default();
-    server_with(
-        &mut sim,
-        None,
-        Rpc(Arc::clone(&conns), StreamByte::Required(0x01)),
-    );
+    let required = SessionConfig {
+        stream_byte: StreamByte::Required(0x01),
+        ..session()
+    };
+    server_with(&mut sim, None, Rpc(Arc::clone(&conns), required));
     sim.client("client", async move {
         sleep(START).await;
         let typed = || PoolConfig {
@@ -738,7 +785,7 @@ fn oversized_reply_is_a_protocol_error() {
 #[test]
 fn bad_replies_are_protocol_errors() {
     let mut sim = sim();
-    server_with(&mut sim, None, Liar);
+    server_with(&mut sim, None, Liar(Conns::default()));
     sim.client("client", async move {
         sleep(START).await;
         let pool = Pool::new(TurmoilNet, cfg(plain()));
@@ -917,19 +964,14 @@ fn dropped_held_reply_releases_its_charge() {
     });
 }
 
-/// Runs `client` against the [`Liar`] server.
-fn run_liar<F>(client: impl FnOnce() -> F + 'static)
+/// Runs `client` against the [`Liar`] server and returns what the server saw.
+fn run_liar<F>(client: impl FnOnce() -> F + 'static) -> Vec<Seen>
 where
     F: Future<Output = ()> + 'static,
 {
-    let mut sim = sim();
-    server_with(&mut sim, None, Liar);
-    sim.client("client", async move {
-        sleep(START).await;
-        client().await;
-        Ok(())
-    });
-    sim.run().unwrap();
+    let conns = Conns::default();
+    run_against(Liar(Arc::clone(&conns)), client);
+    seen(&conns)
 }
 
 // req: WIRE-004, ARC-6
@@ -1040,4 +1082,131 @@ fn timed_out_call_releases_the_reply_budget_with_its_session() {
         assert_eq!(budget.available_permits(), REPLY_BUDGET);
         turmoil::repair("client", "server");
     });
+}
+
+/// Runs a call within the time of a few round trips, long before its timeout.
+async fn at_once<T>(call: impl Future<Output = T>) -> T {
+    let start = Instant::now();
+    let reply = call.await;
+    assert!(start.elapsed() < 20 * TICK, "{:?}", start.elapsed());
+    reply
+}
+
+// rpc.md §9.2: a refusal ends with a FIN, and the server reads no further, so the client's
+// window never opens again (ruling: M4d-Q115).
+// req: WIRE-004, ARC-6
+#[test]
+fn a_refused_large_request_fails_at_once() {
+    let all = 2 * (MAX_VALUE + (8 << 10));
+    let budget = Arc::new(tokio::sync::Semaphore::new(all));
+    let shared = SessionConfig {
+        budget: Some(Arc::clone(&budget)),
+        ..session()
+    };
+    let conns = Conns::default();
+    run_against(Rpc(Arc::clone(&conns), shared), move || async move {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        // One byte over the listener's largest value; then a value it takes, but whose budget is
+        // used up but for 64 KiB.
+        for (len, left) in [(MAX_VALUE + 1, all), (MAX_VALUE, 64 << 10)] {
+            let used = u32::try_from(all - left).unwrap();
+            let _used = budget.try_acquire_many(used).unwrap();
+            match at_once(pool.call(ADDR, "Test.Echo", &bin(len))).await {
+                Err(CallError::Io(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+                    assert_eq!(e.to_string(), "stream closed before the reply");
+                }
+                other => panic!("{:?}", other.map(|r| r.len())),
+            }
+        }
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        sleep(START).await;
+    });
+    let conns = seen(&conns);
+    assert_eq!(conns.len(), 1, "the session stays");
+    assert_eq!(conns[0].syn, [1, 3, 5], "a refused stream is not reused");
+}
+
+// req: WIRE-004
+#[test]
+fn a_large_request_that_is_accepted_is_unchanged() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        for len in [MAX_VALUE, 300 << 10, MAX_VALUE] {
+            let body = bin(len);
+            let reply = pool.call(ADDR, "Test.Echo", &body).await.unwrap();
+            assert!(reply == body, "{} bytes of {len}", reply.len());
+        }
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        sleep(START).await;
+    });
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].syn, [1], "one stream carries every call");
+    assert_eq!(conns[0].rst, [] as [u32; 0]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn an_answer_before_the_request_is_written_is_the_calls_answer() {
+    let conns = run_liar(|| async {
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPLY_BUDGET));
+        let pool = budget_pool(&budget);
+        let body = bin(MAX_VALUE);
+        // The server's error, although a FIN or a reset follows it.
+        for method in ["Test.Refuse", "Test.RefuseReset"] {
+            match at_once(pool.call(ADDR, method, &body)).await {
+                Err(CallError::Remote(e)) => assert_eq!(e, "refused"),
+                other => panic!("{method}: {other:?}"),
+            }
+        }
+        // An answer from a server that goes on reading. Its stream is not reused: the rest of
+        // the first request would be missing.
+        for _ in 0..2 {
+            let reply = at_once(pool.call(ADDR, "Test.Early", &body)).await;
+            assert_eq!(reply.unwrap(), [0x80]);
+        }
+        // The reply's body comes only once the whole request is read. That stream is in step.
+        for _ in 0..2 {
+            let reply = pool.call(ADDR, "Test.EarlyHeader", &body).await;
+            assert_eq!(reply.unwrap(), [0x80]);
+        }
+        assert_eq!(budget.available_permits(), REPLY_BUDGET);
+        sleep(START).await;
+    });
+    assert_eq!(conns.len(), 1, "the session stays");
+    assert_eq!(conns[0].syn, [1, 3, 5, 7, 9]);
+    assert_eq!(conns[0].rst, [5, 7], "the half-written streams");
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn a_half_written_request_ends_with_its_stream() {
+    let conns = run_liar(|| async {
+        let config = PoolConfig {
+            call_timeout: Duration::from_secs(1),
+            ..cfg(plain())
+        };
+        let pool = Pool::new(TurmoilNet, config);
+        let body = bin(MAX_VALUE);
+        // Reset by the server without an answer.
+        match at_once(pool.call(ADDR, "Test.Reset", &body)).await {
+            Err(CallError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::WriteZero, "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // Dropped by the caller.
+        tokio::select! {
+            r = pool.call(ADDR, "Test.Stall", &body) => panic!("{r:?}"),
+            () = sleep(START) => {}
+        }
+        // Never answered, and not a byte arrives: the session ends too.
+        let cut = pool.call(ADDR, "Test.Stall", &body).await;
+        assert!(matches!(cut, Err(CallError::Timeout)), "{cut:?}");
+        let reply = pool.call(ADDR, "Test.EarlyHeader", &body).await;
+        assert_eq!(reply.unwrap(), [0x80]);
+        sleep(START).await;
+    });
+    assert_eq!(conns.len(), 2);
+    assert_eq!(conns[0].syn, [1, 3, 5]);
+    assert_eq!(conns[0].rst, [3], "the dropped call");
+    assert_eq!(conns[1].syn, [1]);
 }
