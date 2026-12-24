@@ -43,6 +43,7 @@ const CFG: SessionConfig = SessionConfig {
     max_session_bytes: 1 << 20,
     budget: None,
     idle_timeout: None,
+    header_deadline: None,
     body_deadline: None,
     draining: None,
     header_options: kiyome_codec::Options::consul(),
@@ -903,6 +904,96 @@ async fn body_deadline_replies_the_product_text() {
 }
 
 // req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn a_stalled_header_is_cut_and_frees_its_budget() {
+    let after = Duration::from_secs(5);
+    let tick = Duration::from_millis(1);
+    let head = request(1, "Test.Echo", &[]);
+    let peek = StreamByte::Peek(BTreeMap::new());
+    for (stream_byte, len) in [(StreamByte::None, 1), (StreamByte::None, 20), (peek, 1)] {
+        let budget = Arc::new(Semaphore::new(MIN_BUDGET));
+        let (cfg, reports) = reporting(SessionConfig {
+            header_deadline: Some(after),
+            budget: Some(Arc::clone(&budget)),
+            stream_byte,
+            ..CFG
+        });
+        let router = TestRouter::default();
+        let (client, _server) = session(router.clone(), cfg);
+        let mut s = client.stream().await;
+        // The clock starts at the first byte, and later bytes do not start it again.
+        s.send_raw(&head[..len]).await;
+        let start = Instant::now();
+        sleep(after / 2).await;
+        s.send_raw(&head[len..=len]).await;
+        sleep(tick).await;
+        assert_eq!(budget.available_permits(), MIN_BUDGET - len - 1);
+        // A FIN and no reply, as for a header that does not decode (rpc.md §9.2 kind 2).
+        s.fin().await;
+        let took = start.elapsed();
+        assert!(took + tick >= after && took <= after + tick, "{took:?}");
+        assert!(!s.0.get_mut().get_ref().is_closed(), "a FIN, not a reset");
+        assert_eq!(
+            closes(&reports, 1).await,
+            [Some(
+                "the request header did not arrive within the header deadline".to_owned()
+            )]
+        );
+        let closed = reports.lock().unwrap()[0].closed.take();
+        assert!(
+            matches!(closed, Some(StreamClosed::HeaderDeadline)),
+            "{closed:?}"
+        );
+        assert_eq!(budget.available_permits(), MIN_BUDGET);
+        assert_eq!(router.calls().len(), 0);
+        // The session goes on.
+        let mut next = client.stream().await;
+        assert_eq!(next.call(2, "Test.Echo", &[0x80]).await.0.seq, 2);
+    }
+}
+
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn an_idle_stream_is_not_cut_by_the_header_deadline() {
+    let after = Duration::from_secs(5);
+    for stream_byte in [StreamByte::None, StreamByte::Required(0x01)] {
+        let required = matches!(stream_byte, StreamByte::Required(_));
+        let (cfg, reports) = reporting(SessionConfig {
+            header_deadline: Some(after),
+            stream_byte,
+            ..CFG
+        });
+        let (client, _server) = session(TestRouter::default(), cfg);
+        let mut s = client.stream().await;
+        // Open without a header: an empty frame carries the SYN. A required byte is no header.
+        s.send_raw(if required { &[0x01] } else { &[] }).await;
+        sleep(2 * after).await;
+        for seq in 1..=2 {
+            // The header arrives in two parts, within the deadline from its first byte.
+            let call = request(seq, "Test.Echo", &[0x80]);
+            s.send_raw(&call[..3]).await;
+            sleep(after / 2).await;
+            s.send_raw(&call[3..]).await;
+            assert_eq!(s.recv().await, (ok(seq, "Test.Echo"), vec![0x80]));
+            // Between two calls.
+            sleep(2 * after).await;
+        }
+        // The next header's first part arrives during a call that outlasts the deadline.
+        let next = request(4, "Test.Echo", &[0x80]);
+        s.send_raw(&[&request(3, "Test.Slow", &[0x80]), &next[..3]].concat())
+            .await;
+        assert_eq!(s.recv().await, (ok(3, "Test.Slow"), vec![0x80]));
+        sleep(after / 2).await;
+        s.send_raw(&next[3..]).await;
+        assert_eq!(s.recv().await, (ok(4, "Test.Echo"), vec![0x80]));
+        assert_eq!(reports.lock().unwrap().len(), 0);
+        s.0.get_mut().shutdown().await.unwrap();
+        s.fin().await;
+        assert_eq!(closes(&reports, 1).await, [None]);
+    }
+}
+
+// req: ARC-6
 #[tokio::test(flavor = "current_thread")]
 async fn session_ends_when_the_client_closes() {
     let metrics = tokio::runtime::Handle::current().metrics();
@@ -1160,6 +1251,7 @@ async fn out_of_range_config_is_refused() {
         ),
         (4 << 20, 64 << 10, 256, 64 << 20)
     );
+    assert!(d.header_deadline.is_none());
     assert!(d.body_deadline.is_none());
     assert!(format!("{d:?}").contains("report: false"));
 }

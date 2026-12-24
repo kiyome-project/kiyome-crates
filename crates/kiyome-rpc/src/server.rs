@@ -5,7 +5,8 @@
 //! - An error of the RPC layer ([`ErrorReply::end`]) is answered, then the stream is
 //!   half-closed (kind 1).
 //! - A header that does not decode ([`RequestHeader`]) or is over
-//!   [`SessionConfig::max_header`] gets no reply and a FIN (kind 2).
+//!   [`SessionConfig::max_header`] gets no reply and a FIN (kind 2). One that is not complete
+//!   within [`SessionConfig::header_deadline`] ends the same way.
 //! - A body that does not arrive within [`SessionConfig::body_deadline`] is answered with the
 //!   deadline's text, then the stream is half-closed (kind 1).
 //! - A reply not written within [`SessionConfig::write_deadline`] is cut: the stream is
@@ -340,6 +341,13 @@ pub struct SessionConfig {
     /// timeout (such as [`PoolConfig::idle_timeout`](crate::PoolConfig::idle_timeout)): a call
     /// sent while the server ends the session fails. Default: `None`.
     pub idle_timeout: Option<Duration>,
+    /// The time from the first byte of a request header to its end. When it passes, the stream is
+    /// half-closed without a reply, as for a header that does not decode, and reported as
+    /// [`StreamClosed::HeaderDeadline`] (ruling: M4d-Q115). An idle stream is never cut by it,
+    /// not before its first header, nor after its [stream byte](StreamByte::Required), nor
+    /// between two calls. The clock of a header that began to arrive during the call before it
+    /// starts after that call's reply. Default: `None`, no bound.
+    pub header_deadline: Option<Duration>,
     /// The time a request body may take after its header. When it passes, the stream replies
     /// the deadline's text with the request's `Seq` and the empty map as the body, then is
     /// half-closed. A stream idle before a header is never cut by it. Default: `None`.
@@ -386,6 +394,7 @@ impl Default for SessionConfig {
             max_session_bytes: 64 << 20,
             budget: None,
             idle_timeout: None,
+            header_deadline: None,
             body_deadline: None,
             draining: None,
             header_options: kiyome_codec::Options::default(),
@@ -405,6 +414,7 @@ impl fmt::Debug for SessionConfig {
             .field("max_session_bytes", &self.max_session_bytes)
             .field("budget", &self.budget)
             .field("idle_timeout", &self.idle_timeout)
+            .field("header_deadline", &self.header_deadline)
             .field("body_deadline", &self.body_deadline)
             .field("draining", &self.draining)
             .field("header_options", &self.header_options)
@@ -439,6 +449,10 @@ pub enum StreamClosed {
     /// `ServiceMethod` of another type. No reply was sent (`rpc.md` §9.2 kind 2).
     #[error("request header: {0}")]
     Header(kiyome_codec::Error),
+    /// A request header was not complete within [`SessionConfig::header_deadline`]. No reply was
+    /// sent; the stream was half-closed.
+    #[error("the request header did not arrive within the header deadline")]
+    HeaderDeadline,
     /// An error reply that ends the stream was sent: [`ErrorReply::end`] or the
     /// [`BodyDeadline`]. Its text (`rpc.md` §9.2 kind 1).
     #[error("ended by the error reply: {0}")]
@@ -618,7 +632,7 @@ fn serve_stream<R: Router>(
     budget: Arc<Semaphore>,
 ) -> impl Future<Output = Option<StreamClosed>> + Send + 'static {
     let (max_value, max_header, options) = (cfg.max_value, cfg.max_header, cfg.header_options);
-    let deadline = cfg.body_deadline.clone();
+    let (header_deadline, deadline) = (cfg.header_deadline, cfg.body_deadline.clone());
     let draining = cfg.draining.clone().unwrap_or_default();
     let kind = cfg.stream_byte.clone();
     let write_deadline = cfg.write_deadline;
@@ -635,14 +649,23 @@ fn serve_stream<R: Router>(
             .with_budget(budget)
             .with_prefix(prefix.as_slice());
         let closed = loop {
+            let header = async {
+                if header_deadline.is_some() {
+                    // An idle stream has no deadline: it starts with the header's first byte.
+                    values.fill(1).await?;
+                }
+                let header = within(header_deadline, values.next_within(max_header));
+                header.await.transpose()
+            };
             // ruling: M4c-Q5: a stream waiting for a header has no call in progress.
             let next = tokio::select! {
-                next = values.next_within(max_header) => next,
+                next = header => next,
                 () = draining.cancelled() => break None,
             };
             let raw = match next {
-                Ok(Some(raw)) => raw,
-                Ok(None) => break None,
+                Ok(Some(Some(raw))) => raw,
+                Ok(Some(None)) => break None,
+                Ok(None) => break Some(StreamClosed::HeaderDeadline),
                 Err(e) => break Some(StreamClosed::Read(e)),
             };
             let head = match kiyome_codec::from_slice::<RequestHeader>(&raw) {
@@ -737,11 +760,11 @@ async fn fin(
 /// The most of a reply's body copied behind its header to leave in the same write.
 const ONE_WRITE: usize = 64 << 10;
 
-/// Runs a write within `deadline`, if any; `None` once it passes (ruling: M4d-Q5).
-async fn within<T>(deadline: Option<Duration>, write: impl Future<Output = T>) -> Option<T> {
+/// Runs a read or write within `deadline`, if any; `None` once it passes (ruling: M4d-Q5).
+async fn within<T>(deadline: Option<Duration>, io: impl Future<Output = T>) -> Option<T> {
     match deadline {
-        Some(d) => tokio::time::timeout(d, write).await.ok(),
-        None => Some(write.await),
+        Some(d) => tokio::time::timeout(d, io).await.ok(),
+        None => Some(io.await),
     }
 }
 
