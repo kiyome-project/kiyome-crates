@@ -18,14 +18,19 @@ use std::pin::pin;
 use std::time::Duration;
 
 use openraft::error::{
-    Fatal, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+    Fatal, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, ReplicationClosed,
+    StreamingError, Unreachable,
 };
+use openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
 use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{AsyncRuntime, BasicNode, LogId, Raft, RaftLogId, RaftTypeConfig, Vote};
+use openraft::storage::Snapshot;
+use openraft::{
+    AsyncRuntime, BasicNode, LogId, OptionalSend, Raft, RaftLogId, RaftTypeConfig, Vote,
+};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -323,16 +328,20 @@ pub async fn respond<C: RaftTypeConfig>(raft: &Raft<C>, request: Request<C>) -> 
     }
 }
 
-/// An empty append with the `vote` of a snapshot chunk: it refreshes the election timer.
-async fn hear<C: RaftTypeConfig>(raft: &Raft<C>, vote: Vote<C::NodeId>) {
-    let heartbeat = AppendEntriesRequest {
+/// An empty append of the leader with `vote`: it refreshes the election timer.
+fn heartbeat<C: RaftTypeConfig>(vote: Vote<C::NodeId>) -> AppendEntriesRequest<C> {
+    AppendEntriesRequest {
         vote,
         prev_log_id: None,
         entries: Vec::new(),
         leader_commit: None,
-    };
+    }
+}
+
+/// Lets `raft` hear the leader whose `vote` a snapshot chunk has.
+async fn hear<C: RaftTypeConfig>(raft: &Raft<C>, vote: Vote<C::NodeId>) {
     // Its result is not needed: what refuses it refuses the chunk too.
-    let _ = raft.append_entries(heartbeat).await;
+    let _ = raft.append_entries(heartbeat(vote)).await;
 }
 
 /// Lets a node call elections again when it is dropped, so also after a panic.
@@ -590,6 +599,36 @@ where
             Ok(_) => Err(Self::unexpected()),
             Err(e) => Err(Self::rpc_error(e)),
         }
+    }
+
+    /// Sends the snapshot in chunks, as openraft does by default.
+    ///
+    /// A snapshot that this node cannot read, or not to its end, makes only this peer
+    /// [`Unreachable`]; openraft would stop Raft. The transfer starts again from the first byte
+    /// after a pause of 550 ms, in which the peer hears its leader, until the snapshot is readable
+    /// or there is a newer one. A state machine whose `get_current_snapshot` fails still stops
+    /// Raft: openraft calls it before this.
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote<C::NodeId>,
+        snapshot: Snapshot<C>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<C::NodeId>, StreamingError<C, Fatal<C::NodeId>>> {
+        let sent =
+            Chunked::send_snapshot(self, vote.clone(), snapshot, cancel, option.clone()).await;
+        let Err(StreamingError::StorageError(e)) = sent else {
+            return sent;
+        };
+        // Each transfer starts openraft's own pauses anew, at the 50 ms of `backoff`. It sends no
+        // heartbeat between transfers, and the shortest election wait is 450 ms by default.
+        for _ in 0..2 {
+            let _ = self
+                .append_entries(heartbeat(vote.clone()), option.clone())
+                .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(StreamingError::Unreachable(Unreachable::new(&e)))
     }
 
     async fn install_snapshot(
