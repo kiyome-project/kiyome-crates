@@ -271,6 +271,17 @@ fn sim() -> turmoil::Sim<'static> {
         .build()
 }
 
+/// Like [`sim`], with a latency of 1 ms for each message.
+fn quick_sim() -> turmoil::Sim<'static> {
+    turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(300))
+        .tick_duration(Duration::from_millis(1))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(1))
+        .rng_seed(7)
+        .build()
+}
+
 // req: RFT-001, RFT-002, RFT-007
 #[test]
 fn replicates_to_all_nodes() {
@@ -492,6 +503,48 @@ fn a_peer_that_refuses_is_not_dialled_without_a_pause() {
     sim.run().unwrap();
 }
 
+/// openraft gives up on a transfer after 5 failed chunks, and fetches the snapshot again for the
+/// next one: from disk, in the products (ruling: M4d-Q116).
+// req: RFT-002, RFT-007
+#[test]
+fn a_peer_that_refuses_a_snapshot_costs_few_reads_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let received = NODES.map(|id| (id, Frames::default()));
+    let mut sim = quick_sim();
+    for (id, frames) in &received {
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir.path(),
+            *id,
+            config(Some(10)),
+            MAX_FRAME,
+            Some(frames),
+        );
+    }
+    let c = cluster.clone();
+    sim.client("test", async move {
+        let leader = initialize(&c).await?;
+        let (peer, frames) = received.iter().find(|(id, _)| *id != leader).unwrap();
+        frames.lock().unwrap().refuse = usize::MAX;
+        let rest: Vec<u64> = NODES.iter().copied().filter(|id| id != peer).collect();
+        for i in 0..40 {
+            write(&c, &rest, &format!("k{i}"), &format!("v{i}")).await?;
+        }
+        let reads = || c.0.lock().unwrap()[&leader].1.snapshot_reads();
+        let before = reads();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let reads = reads() - before;
+        // One each 1.6 s: pauses of 50, 500, 500 and 500 ms, then 50 ms before the next transfer.
+        assert!((1..=14).contains(&reads), "{reads} reads");
+
+        frames.lock().unwrap().refuse = 0;
+        converged(&c, &NODES, &expected(0..40)).await
+    });
+    sim.run().unwrap();
+}
+
 /// openraft pauses a follower's heartbeats too after a dropped connection. With its default timers
 /// the shortest election wait is 450 ms (ruling: M4d-Q116).
 // req: RFT-002, RFT-007
@@ -508,12 +561,7 @@ fn one_dropped_connection_for_each_follower() {
     let dir = tempfile::tempdir().unwrap();
     let cluster = Cluster::default();
     let received = NODES.map(|id| (id, Frames::default()));
-    let mut sim = turmoil::Builder::new()
-        .tick_duration(Duration::from_millis(1))
-        .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(1))
-        .rng_seed(7)
-        .build();
+    let mut sim = quick_sim();
     for (id, frames) in &received {
         add_node_with(
             &mut sim,

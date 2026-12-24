@@ -68,6 +68,7 @@ pub struct KvStateMachine {
     state: Arc<Mutex<KvState>>,
     snapshot: Arc<Mutex<Option<StoredSnapshot>>>,
     snapshot_seq: Arc<AtomicU64>,
+    snapshot_reads: Arc<AtomicU64>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,6 +92,12 @@ impl KvStateMachine {
     #[must_use]
     pub fn last_applied(&self) -> Option<LogId<u64>> {
         lock(&self.state).last_applied
+    }
+
+    /// How often openraft has fetched the current snapshot.
+    #[must_use]
+    pub fn snapshot_reads(&self) -> u64 {
+        self.snapshot_reads.load(Ordering::Relaxed)
     }
 
     fn apply_one(state: &mut KvState, entry: Entry<KvConfig>) -> KvResponse {
@@ -189,6 +196,7 @@ impl RaftStateMachine<KvConfig> for KvStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<KvConfig>>, StorageError<u64>> {
+        self.snapshot_reads.fetch_add(1, Ordering::Relaxed);
         Ok(lock(&self.snapshot).clone().map(|s| Snapshot {
             meta: s.meta,
             snapshot: Box::new(Cursor::new(s.data)),
