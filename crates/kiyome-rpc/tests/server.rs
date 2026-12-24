@@ -2094,6 +2094,42 @@ async fn draining_half_closes_a_stream_waiting_for_its_byte() {
     ended(server).await.unwrap();
 }
 
+// req: ARC-6
+#[tokio::test(start_paused = true)]
+async fn draining_half_closes_a_stream_under_a_header_deadline() {
+    let head = request(2, "Test.Echo", &[]);
+    // An idle stream, and one that waits for the rest of its header.
+    for part in [&[][..], &head[..head.len() / 2]] {
+        let draining = CancellationToken::new();
+        let (cfg, reports) = reporting(SessionConfig {
+            draining: Some(draining.clone()),
+            header_deadline: Some(LONG / 2),
+            ..CFG
+        });
+        let router = TestRouter::default();
+        let (client, server) = session(router.clone(), cfg);
+        // A call in progress keeps the session up after the drain starts.
+        let mut busy = client.stream().await;
+        busy.send(1, "Test.Sleep1", &EMPTY_MAP).await;
+        router.wait_calls(1).await;
+        let mut waiting = client.stream().await;
+        // An empty data frame carries the SYN.
+        assert_eq!(waiting.0.get_mut().write(part).await.unwrap(), part.len());
+        sleep(Duration::from_millis(10)).await;
+        draining.cancel();
+        let start = Instant::now();
+        waiting.fin().await;
+        assert!(start.elapsed() < Duration::from_millis(10), "at once");
+        assert!(
+            !waiting.0.get_mut().get_ref().is_closed(),
+            "a FIN, not a reset"
+        );
+        assert_eq!(closes(&reports, 1).await, [None], "{} bytes", part.len());
+        assert_eq!(busy.recv().await.0, ok(1, "Test.Sleep1"));
+        ended(server).await.unwrap();
+    }
+}
+
 /// Serves each connection as a session that drains with the listener.
 #[derive(Clone)]
 struct Draining(TestRouter);
