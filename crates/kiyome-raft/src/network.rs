@@ -378,7 +378,11 @@ fn capped<NID: openraft::NodeId>(
 
 /// Why a call failed before a response arrived.
 enum CallError {
+    /// The peer refused the connection, or closed it without an answer that can be read. openraft
+    /// 0.9.26 pauses before it dials again (500 ms by default) only after this kind, so any other
+    /// makes it dial a peer that refuses without a pause (ruling: M4d-Q116).
     Unreachable(io::Error),
+    /// The call timed out: it has waited already.
     Network(io::Error),
 }
 
@@ -393,28 +397,21 @@ where
         option: &RPCOption,
     ) -> Result<Response<C>, CallError> {
         let exchange = async {
-            let mut stream = self
-                .connector
-                .connect(&self.addr)
-                .await
-                .map_err(CallError::Unreachable)?;
+            let mut stream = self.connector.connect(&self.addr).await?;
             let envelope = Envelope {
                 target: self.target.clone(),
                 request,
             };
-            write_frame(&mut stream, &envelope)
-                .await
-                .map_err(CallError::Network)?;
-            read_frame(&mut stream).await.map_err(CallError::Network)
+            write_frame(&mut stream, &envelope).await?;
+            read_frame(&mut stream).await
         };
-        tokio::time::timeout(option.hard_ttl(), exchange)
-            .await
-            .unwrap_or_else(|_| {
-                Err(CallError::Network(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "rpc timed out",
-                )))
-            })
+        match tokio::time::timeout(option.hard_ttl(), exchange).await {
+            Ok(response) => response.map_err(CallError::Unreachable),
+            Err(_) => Err(CallError::Network(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "rpc timed out",
+            ))),
+        }
     }
 
     fn rpc_error<E>(e: CallError) -> RPCError<C::NodeId, C::Node, E>
@@ -761,6 +758,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+        // openraft need not pause: the call has waited already (ruling: M4d-Q116).
+        assert!(matches!(err, RPCError::Network(_)), "{err:?}");
+        assert!(matches!(
+            net.append_entries(append(), option()).await,
+            Err(RPCError::Network(_))
+        ));
+        assert!(matches!(
+            net.install_snapshot(snapshot(), option()).await,
+            Err(RPCError::Network(_))
+        ));
+    }
+
+    /// Connects to a peer that reads this many bytes of the request, then closes.
+    #[derive(Clone)]
+    struct Closes(usize);
+
+    impl Connector for Closes {
+        type Stream = tokio::io::DuplexStream;
+
+        async fn connect(&self, _addr: &str) -> io::Result<Self::Stream> {
+            // Smaller than any request, so the write waits for the reader.
+            let (client, mut server) = tokio::io::duplex(4);
+            let mut read = vec![0; self.0];
+            tokio::spawn(async move { server.read_exact(&mut read).await });
+            Ok(client)
+        }
+    }
+
+    // req: RFT-002
+    #[tokio::test]
+    async fn peers_that_close_without_an_answer_are_unreachable() {
+        let request = Envelope::<KvConfig> {
+            target: 2,
+            request: Request::Append(append()),
+        };
+        let frame = 4 + frame_len(&request).unwrap();
+        for (read, kind) in [
+            (5, io::ErrorKind::BrokenPipe),
+            (frame, io::ErrorKind::UnexpectedEof),
+        ] {
+            let mut factory = StreamNetworkFactory::<KvConfig, _>::new(Closes(read));
+            let mut net = factory.new_client(2, &BasicNode::new("peer")).await;
+            let err = net.append_entries(append(), option()).await.unwrap_err();
+            assert!(matches!(err, RPCError::Unreachable(_)), "{err:?}");
+            let kind = io::Error::from(kind).to_string();
+            assert!(err.to_string().contains(&kind), "{err}: not {kind}");
+        }
+        // The other two requests, cut while they are written.
+        let mut factory = StreamNetworkFactory::<KvConfig, _>::new(Closes(5));
+        let mut net = factory.new_client(2, &BasicNode::new("peer")).await;
+        let vote = VoteRequest::new(Vote::new(1, 1), None);
+        assert!(matches!(
+            net.vote(vote, option()).await,
+            Err(RPCError::Unreachable(_))
+        ));
+        assert!(matches!(
+            net.install_snapshot(snapshot(), option()).await,
+            Err(RPCError::Unreachable(_))
+        ));
     }
 
     #[tokio::test]

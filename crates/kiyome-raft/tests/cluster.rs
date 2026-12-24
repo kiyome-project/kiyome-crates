@@ -122,6 +122,9 @@ struct Received {
     appends: Vec<usize>,
     /// Snapshot chunks: when each arrived, and its offset.
     chunks: Vec<(Duration, u64)>,
+    /// Closes each connection unread while set, and counts them.
+    refuse: bool,
+    refused: usize,
 }
 
 type Frames = Arc<Mutex<Received>>;
@@ -152,6 +155,13 @@ fn add_node_with(
             let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
             loop {
                 let (stream, _) = listener.accept().await?;
+                if let Some(frames) = &frames {
+                    let mut received = frames.lock().unwrap();
+                    if received.refuse {
+                        received.refused += 1;
+                        continue;
+                    }
+                }
                 let raft = raft.clone();
                 let frames = frames.clone();
                 tokio::spawn(async move {
@@ -423,6 +433,54 @@ fn lagging_node_catches_up_via_snapshot() {
         Ok(())
     });
     run_with_restarts(&mut sim, &cluster, &crash, &restart);
+}
+
+/// openraft pauses only after an `Unreachable` error (ruling: M4d-Q116).
+// req: RFT-002, RFT-007
+#[test]
+fn a_peer_that_refuses_is_not_dialled_without_a_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let received = NODES.map(|id| (id, Frames::default()));
+    let mut sim = sim();
+    for (id, frames) in &received {
+        let (dir, frames) = (dir.path(), Some(frames));
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir,
+            *id,
+            config(None),
+            MAX_FRAME,
+            frames,
+        );
+    }
+    let c = cluster.clone();
+    sim.client("test", async move {
+        let leader = initialize(&c).await?;
+        write(&c, &NODES, "k0", "v0").await?;
+        converged(&c, &NODES, &expected(0..1)).await?;
+
+        let (peer, frames) = received.iter().find(|(id, _)| *id != leader).unwrap();
+        frames.lock().unwrap().refuse = true;
+        // Entries in flight are what openraft sends again at once.
+        let rest: Vec<u64> = NODES.iter().copied().filter(|id| id != peer).collect();
+        for i in 1..10 {
+            write(&c, &rest, &format!("k{i}"), &format!("v{i}")).await?;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let refused = {
+            let mut received = frames.lock().unwrap();
+            received.refuse = false;
+            received.refused
+        };
+        // About one each 500 ms, openraft's pause.
+        assert!((1..=20).contains(&refused), "{refused} connections");
+
+        // It serves again: it is caught up.
+        converged(&c, &NODES, &expected(0..10)).await
+    });
+    sim.run().unwrap();
 }
 
 /// openraft sends no heartbeat to a node while a snapshot to it is in flight (ruling: M4d-Q114).
