@@ -18,6 +18,7 @@ use kiyome_raft::network::{
     Connector, Envelope, MAX_FRAME, Request, Response, StreamNetworkFactory, frame_len, read_frame,
     serve, write_frame,
 };
+use kiyome_raft::respond;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 
 const PORT: u16 = 9000;
@@ -103,18 +104,34 @@ fn add_node(
     id: u64,
     snapshot_every: Option<u64>,
 ) {
-    add_node_with(sim, cluster, dir, id, snapshot_every, MAX_FRAME, None);
+    add_node_with(
+        sim,
+        cluster,
+        dir,
+        id,
+        config(snapshot_every),
+        MAX_FRAME,
+        None,
+    );
 }
 
-/// Encoded sizes of the `AppendEntries` frames with entries a node received.
-type Frames = Arc<Mutex<Vec<usize>>>;
+/// What a node received.
+#[derive(Default)]
+struct Received {
+    /// Encoded sizes of the `AppendEntries` frames with entries.
+    appends: Vec<usize>,
+    /// Snapshot chunks: when each arrived, and its offset.
+    chunks: Vec<(Duration, u64)>,
+}
+
+type Frames = Arc<Mutex<Received>>;
 
 fn add_node_with(
     sim: &mut turmoil::Sim<'_>,
     cluster: &Cluster,
     dir: &Path,
     id: u64,
-    snapshot_every: Option<u64>,
+    config: Arc<Config>,
     max_frame: u32,
     frames: Option<&Frames>,
 ) {
@@ -124,12 +141,13 @@ fn add_node_with(
     sim.host(host(id), move || {
         let cluster = cluster.clone();
         let frames = frames.clone();
+        let config = Arc::clone(&config);
         let path = path.clone();
         async move {
             let store = RedbLogStore::<KvConfig>::open(&path)?;
             let sm = KvStateMachine::default();
             let network = StreamNetworkFactory::new(TurmoilConnector).with_max_frame(max_frame);
-            let raft = Raft::new(id, config(snapshot_every), network, store, sm.clone()).await?;
+            let raft = Raft::new(id, config, network, store, sm.clone()).await?;
             cluster.0.lock().unwrap().insert(id, (raft.clone(), sm));
             let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
             loop {
@@ -147,23 +165,25 @@ fn add_node_with(
     });
 }
 
-/// [`serve`], recording the size of each `AppendEntries` frame that carries entries.
+/// [`serve`], recording what [`Received`] lists.
 async fn serve_counted(
     raft: &Raft<KvConfig>,
     mut stream: turmoil::net::TcpStream,
     frames: &Frames,
 ) -> std::io::Result<()> {
     let envelope: Envelope<KvConfig> = read_frame(&mut stream).await?;
-    if let Request::Append(rpc) = &envelope.request
-        && !rpc.entries.is_empty()
-    {
-        frames.lock().unwrap().push(frame_len(&envelope)?);
+    match &envelope.request {
+        Request::Append(rpc) if !rpc.entries.is_empty() => {
+            let len = frame_len(&envelope)?;
+            frames.lock().unwrap().appends.push(len);
+        }
+        Request::Snapshot(rpc) => {
+            let chunk = (turmoil::elapsed(), rpc.offset);
+            frames.lock().unwrap().chunks.push(chunk);
+        }
+        _ => {}
     }
-    let response: Response<KvConfig> = match envelope.request {
-        Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
-        Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
-        Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
-    };
+    let response: Response<KvConfig> = respond(raft, envelope.request).await;
     write_frame(&mut stream, &response).await
 }
 
@@ -405,6 +425,93 @@ fn lagging_node_catches_up_via_snapshot() {
     run_with_restarts(&mut sim, &cluster, &crash, &restart);
 }
 
+/// openraft sends no heartbeat to a node while a snapshot to it is in flight (ruling: M4d-Q114).
+// req: RFT-002, RFT-007
+#[test]
+fn a_voter_that_receives_a_long_snapshot_calls_no_election() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let crash = Arc::new(Mutex::new(None));
+    let restart = Arc::new(AtomicBool::new(false));
+    let received = NODES.map(|id| (id, Frames::default()));
+    // Many round trips of 10 ms, not many bytes, make the transfer long.
+    let config = Arc::new(Config {
+        snapshot_max_chunk_size: 256,
+        ..config(Some(10)).as_ref().clone()
+    });
+    // openraft's leader lease is the largest election timeout.
+    let timer = Duration::from_millis(2 * config.election_timeout_max);
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(120))
+        .tick_duration(Duration::from_millis(1))
+        .min_message_latency(Duration::from_millis(5))
+        .max_message_latency(Duration::from_millis(5))
+        .rng_seed(7)
+        .build();
+    for (id, frames) in &received {
+        let config = Arc::clone(&config);
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir.path(),
+            *id,
+            config,
+            MAX_FRAME,
+            Some(frames),
+        );
+    }
+    let (c, crash_req, restart_req) = (cluster.clone(), Arc::clone(&crash), Arc::clone(&restart));
+    sim.client("test", async move {
+        let leader = initialize(&c).await?;
+        let follower = NODES.iter().copied().find(|id| *id != leader).unwrap();
+        *crash_req.lock().unwrap() = Some(follower);
+        wait_until("crash", || !c.ids().contains(&follower)).await?;
+
+        let rest: Vec<u64> = NODES.iter().copied().filter(|id| *id != follower).collect();
+        let value = "x".repeat(1 << 10);
+        for i in 0..40 {
+            write(&c, &rest, &format!("k{i}"), &value).await?;
+        }
+        let leader_raft = c.raft(leader).unwrap();
+        wait_until("log purge", || {
+            leader_raft.metrics().borrow().purged.is_some()
+        })
+        .await?;
+        let state = |id| {
+            let raft = c.raft(id).unwrap();
+            let metrics = raft.metrics();
+            let m = metrics.borrow();
+            (m.current_term, m.current_leader)
+        };
+        let before = state(leader);
+        assert_eq!(before.1, Some(leader));
+
+        restart_req.store(true, Ordering::SeqCst);
+        wait_until("restart", || c.ids().contains(&follower)).await?;
+        let expected = (0..40).map(|i| (format!("k{i}"), value.clone())).collect();
+        wait_until("the install or an election", || {
+            c.data(follower).as_ref() == Some(&expected) || state(leader) != before
+        })
+        .await?;
+        for id in NODES {
+            assert_eq!(state(id), before, "term and leader of node {id}");
+        }
+        converged(&c, &NODES, &expected).await?;
+
+        let (_, received) = received.iter().find(|(id, _)| *id == follower).unwrap();
+        let chunks = &received.lock().unwrap().chunks;
+        // The last transfer: an older snapshot may have been under way when the node came back.
+        let first = chunks.iter().rposition(|(_, offset)| *offset == 0).unwrap();
+        let took = chunks.last().unwrap().0.checked_sub(chunks[first].0);
+        assert!(
+            took.unwrap() > timer,
+            "{took:?} is no longer than {timer:?}"
+        );
+        Ok(())
+    });
+    run_with_restarts(&mut sim, &cluster, &crash, &restart);
+}
+
 // req: RFT-002
 #[test]
 fn large_entries_replicate_under_the_frame_limit() {
@@ -415,7 +522,15 @@ fn large_entries_replicate_under_the_frame_limit() {
     let mut sim = sim();
     for id in NODES {
         let frames = (id == 3).then_some(&n3_frames);
-        add_node_with(&mut sim, &cluster, dir.path(), id, None, FRAME, frames);
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir.path(),
+            id,
+            config(None),
+            FRAME,
+            frames,
+        );
     }
     let (c, frames) = (cluster.clone(), Arc::clone(&n3_frames));
     sim.client("test", async move {
@@ -429,14 +544,14 @@ fn large_entries_replicate_under_the_frame_limit() {
             write(&c, &rest, &format!("k{i}"), &value).await?;
         }
 
-        frames.lock().unwrap().clear();
+        frames.lock().unwrap().appends.clear();
         for other in rest {
             turmoil::repair(host(3), host(other));
         }
         let expected = (0..50).map(|i| (format!("k{i}"), value.clone())).collect();
         converged(&c, &NODES, &expected).await?;
 
-        let frames = frames.lock().unwrap();
+        let frames = &frames.lock().unwrap().appends;
         assert!(frames.len() >= 8, "{} frames", frames.len());
         assert!(frames.iter().all(|n| *n <= FRAME as usize), "{frames:?}");
         Ok(())
