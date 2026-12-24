@@ -278,13 +278,36 @@ where
 {
     let envelope: Envelope<C> = read_frame(&mut stream).await?;
     check_target(&envelope, &raft.metrics().borrow().id)?;
-    let response: Response<C> = match envelope.request {
-        Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
-        Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
-        Request::Snapshot(rpc) => Response::Snapshot(raft.install_snapshot(rpc).await),
-    };
+    let response = respond(raft, envelope.request).await;
     on_reply(&response);
     write_frame(&mut stream, &response).await
+}
+
+/// Runs the Raft method of `request`; for a server that reads its frames itself, after
+/// [`check_target`].
+///
+/// Before each snapshot chunk Raft gets an empty append with the chunk's vote, which is what a
+/// leader's first heartbeat holds (ruling: M4d-Q114). openraft 0.9.26 sends a node no heartbeat
+/// while a snapshot to it is in flight, and only the last chunk refreshes the node's election
+/// timer: without the append, a voter calls an election once a transfer outlasts its timer. The
+/// append changes the node's vote, as the last chunk does, and nothing else. A chunk of a leader
+/// that was replaced is refused by its vote, with the higher vote in the answer.
+pub async fn respond<C: RaftTypeConfig>(raft: &Raft<C>, request: Request<C>) -> Response<C> {
+    match request {
+        Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
+        Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
+        Request::Snapshot(rpc) => {
+            let heartbeat = AppendEntriesRequest {
+                vote: rpc.vote.clone(),
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            };
+            // Its result is not needed: what refuses it refuses the chunk too.
+            let _ = raft.append_entries(heartbeat).await;
+            Response::Snapshot(raft.install_snapshot(rpc).await)
+        }
+    }
 }
 
 /// Creates per-peer [`StreamNetwork`] clients.

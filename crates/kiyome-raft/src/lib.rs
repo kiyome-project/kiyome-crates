@@ -17,4 +17,5 @@ pub mod kv;
 pub mod log_store;
 pub mod network;
 
+pub use network::respond;
 pub use openraft;
