@@ -175,10 +175,12 @@ pub enum CallError {
 /// request is out ends the call at once (ruling: M4d-Q115).
 ///
 /// A stream whose call failed or timed out, or whose request was not fully written, is dropped
-/// and never reused. A session is dialled
-/// again when its connection has ended, when it was idle for `idle_timeout`, or when a call
-/// timed out without a single byte arriving on the session since its request was sent (a dead
-/// peer or a broken path, which TCP may not report for minutes).
+/// and never reused; nor is an idle stream that the server has ended. A FIN that arrives only after
+/// a call took the stream still fails that call: the pool does not send a request twice.
+///
+/// A session is dialled again when its connection has ended, when it was idle for `idle_timeout`,
+/// or when a call timed out without a single byte arriving on the session since its request was
+/// sent (a dead peer or a broken path, which TCP may not report for minutes).
 pub struct Pool<N: Net> {
     net: N,
     cfg: PoolConfig,
@@ -328,7 +330,7 @@ impl<N: Net> Pool<N> {
         sent: &mut Option<(Arc<Session>, u64)>,
     ) -> Result<HeldReply, CallError> {
         let (session, permit) = self.checkout(addr).await?;
-        let idle = lock(&session.shared.idle).pop();
+        let idle = poll_fn(|cx| Poll::Ready(session.take_idle(cx))).await;
         let mut stream = match idle {
             Some(stream) => stream,
             None => session.open(&self.cfg).await?,
@@ -361,9 +363,10 @@ impl<N: Net> Pool<N> {
         // Moves the body's charge to the reply and releases the header's, so an idle stream
         // holds none.
         let charge = stream.take_charge(body.len());
-        // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too. One with
-        // bytes past its reply is not, and is reset (ruling: M4c-Q106), nor is one whose request
-        // was cut short by its answer (ruling: M4d-Q115).
+        // An endpoint's error leaves the stream in step (rpc.md §3.1), so it is reused too; behind
+        // an error of the RPC layer comes a FIN (§9.2 kind 1), which `take_idle` sees. A stream
+        // with bytes past its reply is not reused, and is reset (ruling: M4c-Q106), nor is one
+        // whose request was cut short by its answer (ruling: M4d-Q115).
         if stream.is_drained() && stream.get_mut().is_written() {
             session.put_back(stream, permit);
         }
@@ -591,6 +594,19 @@ impl Session {
             Some(budget) => reader.with_budget(Arc::clone(budget)),
             None => reader,
         })
+    }
+
+    /// Takes an idle stream that is still open and silent. One that the server ended, or that
+    /// received bytes no call asked for, is dropped.
+    fn take_idle(&self, cx: &mut Context<'_>) -> Option<Stream> {
+        let mut idle = lock(&self.shared.idle);
+        while let Some(mut stream) = idle.pop() {
+            let read = Pin::new(stream.get_mut()).poll_read(cx, &mut ReadBuf::new(&mut [0]));
+            if read.is_pending() {
+                return Some(stream);
+            }
+        }
+        None
     }
 
     /// Returns a stream after a complete call; the stream is idle before its permit is free.

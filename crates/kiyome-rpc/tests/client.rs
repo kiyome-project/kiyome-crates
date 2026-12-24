@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use kiyome_rpc::net::TurmoilNet;
 use kiyome_rpc::{
-    BoxIo, CallError, ClientTls, Conn, Handler, NoAlpn, Pool, PoolConfig, Preamble, ReadError,
-    Reply, RequestHeader, ResponseHeader, Router, SessionConfig, StreamByte, ValueReader, dial,
-    serve, serve_session,
+    BoxIo, CallError, ClientTls, Conn, ErrorReply, Handler, NoAlpn, Pool, PoolConfig, Preamble,
+    ReadError, Reply, RequestHeader, ResponseHeader, Router, SessionConfig, StreamByte,
+    ValueReader, dial, serve, serve_session,
 };
 use rustls::pki_types::ServerName;
 use support::{NATIVE, PORT, Pki, R, SERVER_NAME, TICK, TLS, config, table, tls_config};
@@ -66,6 +66,11 @@ impl Router for TestRouter {
             "Test.Slow" => {
                 sleep(Duration::from_secs(1)).await;
                 Ok(body)
+            }
+            // rpc.md §9.2 kind 1: a FIN follows the error.
+            "Test.End" => {
+                sleep(Duration::from_secs(2)).await;
+                Err(ErrorReply::end("ended"))
             }
             "Test.Hang" => std::future::pending().await,
             "Test.Guard" => {
@@ -245,7 +250,8 @@ fn server_with<H: Handler<R>>(sim: &mut turmoil::Sim<'_>, pki: Option<&Pki>, han
 
 /// A yamux server that answers each call wrongly: `Test.Seq` with the next call's `Seq`,
 /// `Test.Close` by closing the stream, `Test.Extra` with a reply and one byte more, `Test.Half`
-/// with a header and the first 4 KiB of a 16 KiB body, then nothing, anything else with a
+/// with a header and the first 4 KiB of a 16 KiB body, then nothing, `Test.Late` with a reply and
+/// 5 ms later one byte more, anything else with a
 /// header that is not a map. Before it reads the request's body, it answers
 /// - `Test.Early` as usual,
 /// - `Test.EarlyHeader` with the reply's header; the reply's body comes after the request's,
@@ -308,6 +314,7 @@ async fn lie(stream: yamux::Stream) {
             "Test.Close" => break,
             "Test.Early" => continue,
             "Test.EarlyHeader" => Vec::new(),
+            "Test.Late" => reply_head(head.seq),
             "Test.Extra" => {
                 let mut r = reply_head(head.seq);
                 r.push(0x80);
@@ -327,6 +334,11 @@ async fn lie(stream: yamux::Stream) {
         io.flush().await.unwrap();
         if head.service_method == "Test.Half" {
             std::future::pending::<()>().await;
+        }
+        if head.service_method == "Test.Late" {
+            sleep(5 * TICK).await;
+            io.write_all(&[0x80]).await.unwrap();
+            io.flush().await.unwrap();
         }
     }
     let _ = r.get_mut().shutdown().await;
@@ -1209,4 +1221,49 @@ fn a_half_written_request_ends_with_its_stream() {
     assert_eq!(conns[0].syn, [1, 3, 5]);
     assert_eq!(conns[0].rst, [3], "the dropped call");
     assert_eq!(conns[1].syn, [1]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn an_idle_stream_the_server_ended_is_not_reused() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        let (open, end) = tokio::join!(
+            pool.call(ADDR, "Test.Slow", &BODY),
+            pool.call(ADDR, "Test.End", &BODY)
+        );
+        assert_eq!(open.unwrap(), BODY);
+        assert!(
+            matches!(&end, Err(CallError::Remote(e)) if e == "ended"),
+            "{end:?}"
+        );
+        // Time for the FIN. The ended stream became idle last, so it would be taken first.
+        sleep(START).await;
+        for _ in 0..2 {
+            assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        }
+        // No idle stream left: the only one ends too, and the next call opens another.
+        assert!(pool.call(ADDR, "Test.End", &BODY).await.is_err());
+        sleep(START).await;
+        assert_eq!(pool.call(ADDR, "Test.Echo", &BODY).await.unwrap(), BODY);
+        sleep(START).await;
+    });
+    assert_eq!(conns.len(), 1, "the session stays");
+    // The stream that was still open carried the calls in between.
+    assert_eq!(sorted(&conns[0].syn), [1, 3, 5]);
+}
+
+// req: WIRE-004, ARC-6
+#[test]
+fn an_idle_stream_that_received_bytes_is_not_reused() {
+    let conns = run_liar(|| async {
+        let pool = Pool::new(TurmoilNet, cfg(plain()));
+        for _ in 0..2 {
+            assert_eq!(pool.call(ADDR, "Test.Late", &BODY).await.unwrap(), [0x80]);
+            sleep(START).await;
+        }
+    });
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].syn, [1, 3]);
+    assert_eq!(conns[0].rst, [1]);
 }
