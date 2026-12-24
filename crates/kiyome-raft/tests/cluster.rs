@@ -56,6 +56,14 @@ impl Cluster {
         self.0.lock().unwrap().get(&id).map(|(_, sm)| sm.data())
     }
 
+    /// The term and the leader that node `id` sees.
+    fn state(&self, id: u64) -> (u64, Option<u64>) {
+        let raft = self.raft(id).unwrap();
+        let metrics = raft.metrics();
+        let m = metrics.borrow();
+        (m.current_term, m.current_leader)
+    }
+
     fn remove(&self, id: u64) {
         self.0.lock().unwrap().remove(&id);
     }
@@ -122,8 +130,8 @@ struct Received {
     appends: Vec<usize>,
     /// Snapshot chunks: when each arrived, and its offset.
     chunks: Vec<(Duration, u64)>,
-    /// Closes each connection unread while set, and counts them.
-    refuse: bool,
+    /// How many of the next connections are closed unread, and how many were.
+    refuse: usize,
     refused: usize,
 }
 
@@ -157,7 +165,8 @@ fn add_node_with(
                 let (stream, _) = listener.accept().await?;
                 if let Some(frames) = &frames {
                     let mut received = frames.lock().unwrap();
-                    if received.refuse {
+                    if received.refuse > 0 {
+                        received.refuse -= 1;
                         received.refused += 1;
                         continue;
                     }
@@ -462,7 +471,7 @@ fn a_peer_that_refuses_is_not_dialled_without_a_pause() {
         converged(&c, &NODES, &expected(0..1)).await?;
 
         let (peer, frames) = received.iter().find(|(id, _)| *id != leader).unwrap();
-        frames.lock().unwrap().refuse = true;
+        frames.lock().unwrap().refuse = usize::MAX;
         // Entries in flight are what openraft sends again at once.
         let rest: Vec<u64> = NODES.iter().copied().filter(|id| id != peer).collect();
         for i in 1..10 {
@@ -471,14 +480,69 @@ fn a_peer_that_refuses_is_not_dialled_without_a_pause() {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let refused = {
             let mut received = frames.lock().unwrap();
-            received.refuse = false;
+            received.refuse = 0;
             received.refused
         };
-        // About one each 500 ms, openraft's pause.
+        // Pauses of 50, 100, 200 and 400 ms, then one dial each 500 ms: about 13.
         assert!((1..=20).contains(&refused), "{refused} connections");
 
         // It serves again: it is caught up.
         converged(&c, &NODES, &expected(0..10)).await
+    });
+    sim.run().unwrap();
+}
+
+/// openraft pauses a follower's heartbeats too after a dropped connection. With its default timers
+/// the shortest election wait is 450 ms (ruling: M4d-Q116).
+// req: RFT-002, RFT-007
+#[test]
+fn a_dropped_connection_calls_no_election() {
+    // openraft draws a node's election timeout at random when it starts: one cluster would often
+    // hide an election.
+    for _ in 0..20 {
+        one_dropped_connection_for_each_follower();
+    }
+}
+
+fn one_dropped_connection_for_each_follower() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let received = NODES.map(|id| (id, Frames::default()));
+    let mut sim = turmoil::Builder::new()
+        .tick_duration(Duration::from_millis(1))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(1))
+        .rng_seed(7)
+        .build();
+    for (id, frames) in &received {
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir.path(),
+            *id,
+            Arc::new(Config::default()),
+            MAX_FRAME,
+            Some(frames),
+        );
+    }
+    let c = cluster.clone();
+    sim.client("test", async move {
+        let leader = initialize(&c).await?;
+        write(&c, &NODES, "k0", "v0").await?;
+        converged(&c, &NODES, &expected(0..1)).await?;
+        let before = c.state(leader);
+
+        let followers = received.iter().filter(|(id, _)| *id != leader);
+        for (i, (follower, frames)) in (1..).zip(followers) {
+            frames.lock().unwrap().refuse = 1;
+            write(&c, &NODES, &format!("k{i}"), &format!("v{i}")).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(frames.lock().unwrap().refused, 1);
+            for id in NODES {
+                assert_eq!(c.state(id), before, "node {id}, dropped by {follower}");
+            }
+        }
+        converged(&c, &NODES, &expected(0..3)).await
     });
     sim.run().unwrap();
 }
@@ -535,24 +599,18 @@ fn a_voter_that_receives_a_long_snapshot_calls_no_election() {
             leader_raft.metrics().borrow().purged.is_some()
         })
         .await?;
-        let state = |id| {
-            let raft = c.raft(id).unwrap();
-            let metrics = raft.metrics();
-            let m = metrics.borrow();
-            (m.current_term, m.current_leader)
-        };
-        let before = state(leader);
+        let before = c.state(leader);
         assert_eq!(before.1, Some(leader));
 
         restart_req.store(true, Ordering::SeqCst);
         wait_until("restart", || c.ids().contains(&follower)).await?;
         let expected = (0..40).map(|i| (format!("k{i}"), value.clone())).collect();
         wait_until("the install or an election", || {
-            c.data(follower).as_ref() == Some(&expected) || state(leader) != before
+            c.data(follower).as_ref() == Some(&expected) || c.state(leader) != before
         })
         .await?;
         for id in NODES {
-            assert_eq!(state(id), before, "term and leader of node {id}");
+            assert_eq!(c.state(id), before, "term and leader of node {id}");
         }
         converged(&c, &NODES, &expected).await?;
 

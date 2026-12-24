@@ -14,11 +14,12 @@
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use openraft::error::{
     InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
 };
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
@@ -379,8 +380,8 @@ fn capped<NID: openraft::NodeId>(
 /// Why a call failed before a response arrived.
 enum CallError {
     /// The peer refused the connection, or closed it without an answer that can be read. openraft
-    /// 0.9.26 pauses before it dials again (500 ms by default) only after this kind, so any other
-    /// makes it dial a peer that refuses without a pause (ruling: M4d-Q116).
+    /// 0.9.26 pauses before it dials again (see `backoff`) only after this kind, so any other makes
+    /// it dial a peer that refuses without a pause (ruling: M4d-Q116).
     Unreachable(io::Error),
     /// The call timed out: it has waited already.
     Network(io::Error),
@@ -492,6 +493,19 @@ where
     C: RaftTypeConfig,
     K: Connector,
 {
+    /// 50 ms, doubling up to 500 ms. openraft holds back heartbeats too in a pause, and starts
+    /// again at 50 ms after a success, so one dropped connection does not cost an election at its
+    /// default timers (ruling: M4d-Q116).
+    // shortcut: openraft gives up on a snapshot chunk after 5 failures and 4 pauses, 750 ms here,
+    // and sends the snapshot again from its start. Pause longer in transfers when peers that stay
+    // up are unreachable for longer than that.
+    fn backoff(&self) -> Backoff {
+        let first = Duration::from_millis(50);
+        Backoff::new(std::iter::successors(Some(first), |pause| {
+            Some((*pause * 2).min(Duration::from_millis(500)))
+        }))
+    }
+
     async fn append_entries(
         &mut self,
         mut rpc: AppendEntriesRequest<C>,
@@ -555,7 +569,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use openraft::error::Fatal;
     use openraft::storage::SnapshotMeta;
@@ -768,6 +781,13 @@ mod tests {
             net.install_snapshot(snapshot(), option()).await,
             Err(RPCError::Network(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn pauses_double_up_to_half_a_second() {
+        let net = network(Arc::new(|_| None), true).await;
+        let pauses: Vec<_> = net.backoff().take(6).map(|d| d.as_millis()).collect();
+        assert_eq!(pauses, [50, 100, 200, 400, 500, 500]);
     }
 
     /// Connects to a peer that reads this many bytes of the request, then closes.
