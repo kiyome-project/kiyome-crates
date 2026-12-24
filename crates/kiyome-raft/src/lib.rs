@@ -8,6 +8,17 @@
 //!
 //! Nothing here is Nomad-specific; the replicated state machines (`ronin-fsm`,
 //! `unsu-fsm`) and the `kiyome-rpc` transport plug in later.
+//!
+//! # A voter that lost its log
+//!
+//! A voter that comes back empty, or without the end of its log, is refilled by its leader, also by
+//! one that ran on meanwhile (openraft's feature `loosen-follower-log-revert`; ruling: M4d-Q120).
+//! openraft logs a warning, and nothing else tells of the loss.
+//!
+//! That does not make it safe to use a node ID again. The server has forgotten its vote, so it can
+//! vote twice in one term. It has also forgotten entries that it had confirmed: they count as
+//! stored on it, and if the leader dies before the refill, the others can elect a leader without
+//! them. Remove an emptied server from the members, and add it under a new ID.
 
 // openraft's storage traits are async; the redb and in-memory implementations are synchronous.
 #![allow(clippy::unused_async_trait_impl)]
