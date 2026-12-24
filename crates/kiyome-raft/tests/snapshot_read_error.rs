@@ -17,14 +17,18 @@ use std::time::Duration;
 
 use kiyome_raft::kv::{KvConfig, KvRequest, KvResponse, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
-use kiyome_raft::network::{Connector, StreamNetworkFactory, serve};
+use kiyome_raft::network::{
+    Connector, Envelope, Request, Response, StreamNetworkFactory, read_frame, serve, write_frame,
+};
+use kiyome_raft::respond;
+use openraft::raft::AppendEntriesResponse;
 use openraft::storage::{RaftLogStorage, RaftStateMachine, Snapshot, SnapshotMeta};
 use openraft::{
     BasicNode, Config, Entry, LogId, OptionalSend, Raft, RaftMetrics, RaftSnapshotBuilder,
     SnapshotPolicy, StorageError, StoredMembership, Vote,
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::time::sleep;
 
 openraft::declare_raft_types!(
@@ -161,19 +165,38 @@ struct Nodes {
     running: Arc<Mutex<BTreeMap<String, Raft<TestConfig>>>>,
     /// Node 3 takes connections and answers nothing.
     hangs: Arc<AtomicBool>,
+    /// Node 3 refuses the heartbeats of the pause with the leader's own vote.
+    echoes: Arc<AtomicBool>,
+}
+
+/// [`serve`] for a node that [`Nodes::echoes`].
+async fn serve_echo(raft: &Raft<TestConfig>, mut stream: DuplexStream) -> io::Result<()> {
+    let envelope: Envelope<TestConfig> = read_frame(&mut stream).await?;
+    let response = match envelope.request {
+        // openraft's own to node 3 name an entry before.
+        Request::Append(rpc) if rpc.prev_log_id.is_none() && rpc.entries.is_empty() => {
+            Response::Append(Ok(AppendEntriesResponse::HigherVote(rpc.vote)))
+        }
+        request => respond(raft, request).await,
+    };
+    write_frame(&mut stream, &response).await
 }
 
 impl Connector for Nodes {
-    type Stream = tokio::io::DuplexStream;
+    type Stream = DuplexStream;
 
     async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
         let raft = self.running.lock().unwrap().get(addr).cloned();
         let raft = raft.ok_or(io::ErrorKind::ConnectionRefused)?;
         let hangs = addr == "3" && self.hangs.load(Ordering::Relaxed);
+        let echoes = addr == "3" && self.echoes.load(Ordering::Relaxed);
         let (client, peer) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move {
             if hangs {
                 std::future::pending::<()>().await;
+            }
+            if echoes {
+                return serve_echo(&raft, peer).await;
             }
             serve(&raft, peer).await
         });
@@ -324,4 +347,26 @@ async fn the_leader_learns_of_a_higher_vote_in_the_pause() {
         assert!(metrics.current_term > 7, "{metrics:?}");
         assert!(metrics.current_leader.is_some(), "{metrics:?}");
     }
+}
+
+// openraft takes an answer without a higher vote for an installed snapshot.
+// req: RFT-002
+#[tokio::test(start_paused = true)]
+async fn a_vote_that_is_not_higher_does_not_end_the_pause() {
+    let (group, [one, _two]) = Group::start(0).await;
+    group.nodes.echoes.store(true, Ordering::Relaxed);
+    let _three = group.add(3).await;
+    let purged = one.metrics().borrow().purged;
+    let holds = |m: &RaftMetrics<u64, BasicNode>| {
+        let known = m.replication.as_ref().and_then(|r| r.get(&3).copied());
+        known.flatten() >= purged
+    };
+    let wait = one.wait(Some(Duration::from_secs(20)));
+    let counted = wait.metrics(holds, "voter 3 counts as refilled").await;
+    assert!(counted.is_err(), "{counted:?}");
+    assert_eq!(one.metrics().borrow().running_state, Ok(()));
+
+    group.bad.0.store(u64::MAX, Ordering::Relaxed);
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(group.kvs[2].data(), group.kvs[0].data());
 }

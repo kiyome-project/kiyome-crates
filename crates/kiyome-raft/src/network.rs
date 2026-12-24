@@ -633,7 +633,10 @@ where
             let answer = self
                 .append_entries(heartbeat(vote.clone()), RPCOption::new(half))
                 .await;
-            if let Ok(AppendEntriesResponse::HigherVote(higher)) = answer {
+            // openraft takes any other vote for an installed snapshot.
+            if let Ok(AppendEntriesResponse::HigherVote(higher)) = answer
+                && higher > vote
+            {
                 return Ok(SnapshotResponse::new(higher));
             }
             tokio::time::sleep(half).await;
