@@ -32,7 +32,7 @@ use crate::coordinate::{
     Coordinate, CoordinateClient, CoordinateConfig, decode_ack_payload, encode_ack_payload,
 };
 use crate::memberlist::{ip_bytes, usable};
-use crate::members::{Member, MemberEvent, ip_from};
+use crate::members::{Member, MemberEvent, MemberState, ip_from};
 use crate::queue::{BroadcastId, BroadcastQueue};
 use crate::wire::Vsn;
 
@@ -73,13 +73,16 @@ pub struct SerfMember {
 }
 
 impl SerfMember {
-    /// A member as memberlist reports it: alive, tags decoded, status time 0.
+    /// A member as memberlist reports it: left or else alive, tags decoded, status time 0.
     pub(crate) fn from_memberlist(m: &Member) -> Self {
         Self {
             name: m.name.clone(),
             addr: m.addr,
             tags: decode_tags(&m.meta),
-            status: MemberStatus::Alive,
+            status: match m.state {
+                MemberState::Left => MemberStatus::Left,
+                _ => MemberStatus::Alive,
+            },
             status_ltime: 0,
             vsn: m.vsn,
         }
