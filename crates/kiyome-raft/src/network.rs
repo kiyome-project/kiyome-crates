@@ -305,8 +305,10 @@ where
 ///
 /// It may outlast that timer too, so the node calls no election from the last chunk until the
 /// install has ended, also if this future is dropped before. Then another such append starts the
-/// timer anew: a node whose leader died meanwhile calls its election within its normal wait. A vote
-/// request or an append that arrives during the install is answered after it, by openraft itself.
+/// timer anew: a node whose leader died meanwhile calls its election within its normal wait. The
+/// append also renews the leader's lease, even a dead leader's: for up to one lease after the
+/// install the node refuses its vote to other candidates. A vote request or an append that arrives
+/// during the install is answered after it, by openraft itself.
 ///
 /// This uses openraft's switch `Raft::runtime_config().elect()`, which cannot be read or counted.
 /// So nothing else may set it on a node that uses `respond`: at the end it is what
@@ -606,8 +608,11 @@ where
     /// A snapshot that this node cannot read, or not to its end, makes only this peer
     /// [`Unreachable`]; openraft would stop Raft. The transfer starts again from the first byte
     /// after a pause of 550 ms, in which the peer hears its leader, until the snapshot is readable
-    /// or there is a newer one. A state machine whose `get_current_snapshot` fails still stops
-    /// Raft: openraft calls it before this.
+    /// or there is a newer one. With a peer that does not answer the pause takes about a second. If
+    /// the peer answers with a higher vote, so does this.
+    ///
+    /// A state machine whose `get_current_snapshot` fails still stops Raft: openraft calls it
+    /// before this.
     async fn full_snapshot(
         &mut self,
         vote: Vote<C::NodeId>,
@@ -615,18 +620,23 @@ where
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<C::NodeId>, StreamingError<C, Fatal<C::NodeId>>> {
-        let sent =
-            Chunked::send_snapshot(self, vote.clone(), snapshot, cancel, option.clone()).await;
+        let sent = Chunked::send_snapshot(self, vote.clone(), snapshot, cancel, option).await;
         let Err(StreamingError::StorageError(e)) = sent else {
             return sent;
         };
         // Each transfer starts openraft's own pauses anew, at the 50 ms of `backoff`. It sends no
         // heartbeat between transfers, and the shortest election wait is 450 ms by default.
+        // `cancel` is spent, so a leader that steps down now can still send the second one: within
+        // 500 ms, thanks to the limit of the first.
+        let half = Duration::from_millis(250);
         for _ in 0..2 {
-            let _ = self
-                .append_entries(heartbeat(vote.clone()), option.clone())
+            let answer = self
+                .append_entries(heartbeat(vote.clone()), RPCOption::new(half))
                 .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(AppendEntriesResponse::HigherVote(higher)) = answer {
+                return Ok(SnapshotResponse::new(higher));
+            }
+            tokio::time::sleep(half).await;
         }
         Err(StreamingError::Unreachable(Unreachable::new(&e)))
     }
