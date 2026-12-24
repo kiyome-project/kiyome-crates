@@ -354,6 +354,7 @@ where
             max_frame: self.max_frame,
             target,
             addr: node.addr.clone(),
+            sent_chunk: false,
             _types: PhantomData,
         }
     }
@@ -366,6 +367,8 @@ pub struct StreamNetwork<C: RaftTypeConfig, K> {
     max_frame: u32,
     target: C::NodeId,
     addr: String,
+    /// Whether the last request was a snapshot chunk, for `backoff`.
+    sent_chunk: bool,
     _types: PhantomData<fn() -> C>,
 }
 
@@ -393,10 +396,11 @@ where
     K: Connector,
 {
     async fn call(
-        &self,
+        &mut self,
         request: Request<C>,
         option: &RPCOption,
     ) -> Result<Response<C>, CallError> {
+        self.sent_chunk = matches!(request, Request::Snapshot(_));
         let exchange = async {
             let mut stream = self.connector.connect(&self.addr).await?;
             let envelope = Envelope {
@@ -493,16 +497,22 @@ where
     C: RaftTypeConfig,
     K: Connector,
 {
-    /// 50 ms, doubling up to 500 ms. openraft holds back heartbeats too in a pause, and starts
-    /// again at 50 ms after a success, so one dropped connection does not cost an election at its
-    /// default timers (ruling: M4d-Q116).
-    // shortcut: openraft gives up on a snapshot chunk after 5 failures and 4 pauses, 750 ms here,
-    // and sends the snapshot again from its start. Pause longer in transfers when peers that stay
-    // up are unreachable for longer than that.
+    /// 50 ms, doubling up to 500 ms; after a snapshot chunk 50 ms, then 500 ms (ruling: M4d-Q116).
+    ///
+    /// openraft holds back heartbeats too in a pause, so the first one is short: one dropped
+    /// connection costs no election at openraft's default timers. Only a success ends the pauses:
+    /// a timeout after a dropped connection takes the next, longer one, so with short election
+    /// timers a slow follower can still call an election.
+    ///
+    /// openraft gives up on a chunk after 5 failures and reads the whole snapshot again for the
+    /// next transfer, so the pauses in a transfer grow at once.
+    // shortcut: a transfer survives 4 pauses, 1.55 s; a peer that stays up but is unreachable for
+    // longer gets the snapshot from its start again. Resume transfers when large ones suffer.
     fn backoff(&self) -> Backoff {
+        let growth = if self.sent_chunk { 10 } else { 2 };
         let first = Duration::from_millis(50);
-        Backoff::new(std::iter::successors(Some(first), |pause| {
-            Some((*pause * 2).min(Duration::from_millis(500)))
+        Backoff::new(std::iter::successors(Some(first), move |pause| {
+            Some((*pause * growth).min(Duration::from_millis(500)))
         }))
     }
 
@@ -788,6 +798,20 @@ mod tests {
         let net = network(Arc::new(|_| None), true).await;
         let pauses: Vec<_> = net.backoff().take(6).map(|d| d.as_millis()).collect();
         assert_eq!(pauses, [50, 100, 200, 400, 500, 500]);
+    }
+
+    #[tokio::test]
+    async fn pauses_are_longer_after_a_snapshot_chunk() {
+        let mut net = network(Arc::new(|_| None), true).await;
+        let pauses = |net: &StreamNetwork<_, _>| -> Vec<_> {
+            net.backoff().take(4).map(|d| d.as_millis()).collect()
+        };
+        net.install_snapshot(snapshot(), option())
+            .await
+            .unwrap_err();
+        assert_eq!(pauses(&net), [50, 500, 500, 500]);
+        net.append_entries(append(), option()).await.unwrap_err();
+        assert_eq!(pauses(&net), [50, 100, 200, 400]);
     }
 
     /// Connects to a peer that reads this many bytes of the request, then closes.
