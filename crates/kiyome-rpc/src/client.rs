@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -148,7 +148,8 @@ pub enum CallError {
     /// No reply within `call_timeout`.
     #[error("RPC call timed out")]
     Timeout,
-    /// Dialling, the session or the stream failed.
+    /// Dialling, the session or the stream failed, or the server closed the stream without an
+    /// answer, as it does with a request it refuses.
     #[error(transparent)]
     Io(#[from] io::Error),
     /// A reply value was too large or malformed; the stream is dropped.
@@ -170,7 +171,11 @@ pub enum CallError {
 /// One yamux session per address; each call takes an idle stream or opens one, so concurrent
 /// calls run on separate streams and sequential calls share one (M4-Q3, `rpc.md` §2).
 ///
-/// A stream whose call failed or timed out is reset and never reused. A session is dialled
+/// The reply is read while the request is written: an answer or a FIN that comes before the whole
+/// request is out ends the call at once (ruling: M4d-Q115).
+///
+/// A stream whose call failed or timed out, or whose request was not fully written, is dropped
+/// and never reused. A session is dialled
 /// again when its connection has ended, when it was idle for `idle_timeout`, or when a call
 /// timed out without a single byte arriving on the session since its request was sent (a dead
 /// peer or a broken path, which TCP may not report for minutes).
@@ -338,10 +343,9 @@ impl<N: Net> Pool<N> {
             kiyome_codec::to_vec_with(&head, self.cfg.header_options).map_err(CallError::Header)?;
         out.extend_from_slice(body);
         *sent = Some((Arc::clone(&session), session.received()));
-        // rpc.md §3: the header and body values back to back, then flush.
-        let io = stream.get_mut();
-        io.write_all(&out).await?;
-        io.flush().await?;
+        // rpc.md §3: the header and body values back to back, then flush. The reads below write
+        // them.
+        stream.get_mut().start(out);
         // ruling: M4c-Q106: the header is bounded, and its raw bytes are gone before the body.
         let head: ResponseHeader = {
             let raw = value(&mut stream, self.cfg.max_header).await?;
@@ -358,8 +362,9 @@ impl<N: Net> Pool<N> {
         // holds none.
         let charge = stream.take_charge(body.len());
         // An error reply leaves the stream in step (rpc.md §3.1), so it is reused too. One with
-        // bytes past its reply is not, and is reset (ruling: M4c-Q106).
-        if stream.is_drained() {
+        // bytes past its reply is not, and is reset (ruling: M4c-Q106), nor is one whose request
+        // was cut short by its answer (ruling: M4d-Q115).
+        if stream.is_drained() && stream.get_mut().is_written() {
             session.put_back(stream, permit);
         }
         if head.error.is_empty() {
@@ -411,7 +416,69 @@ async fn value(stream: &mut Stream, limit: usize) -> Result<Vec<u8>, CallError> 
     }
 }
 
-type Stream = ValueReader<Compat<yamux::Stream>>;
+/// A stream that writes its request while its reply is read, so the reader sees an answer or a
+/// FIN that comes first and, by reading no more, stops the writing (ruling: M4d-Q115).
+struct Exchange<S> {
+    io: S,
+    /// The request, and how much of it is written; empty once all of it is flushed.
+    request: Vec<u8>,
+    written: usize,
+}
+
+impl<S: AsyncWrite + Unpin> Exchange<S> {
+    fn new(io: S) -> Self {
+        Self {
+            io,
+            request: Vec::new(),
+            written: 0,
+        }
+    }
+
+    /// Sets the next request; reads write it.
+    fn start(&mut self, request: Vec<u8>) {
+        self.request = request;
+        self.written = 0;
+    }
+
+    fn is_written(&self) -> bool {
+        self.written == self.request.len()
+    }
+
+    /// Writes as much of the request as the stream takes now; ready once it is flushed.
+    fn poll_request(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.request.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        while let Some(rest) = self.request.get(self.written..).filter(|r| !r.is_empty()) {
+            match ready!(Pin::new(&mut self.io).poll_write(cx, rest))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                n => self.written += n,
+            }
+        }
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        self.start(Vec::new());
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Exchange<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let request = self.poll_request(cx);
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        match request {
+            // An answer that arrived before the stream failed still counts.
+            Poll::Ready(Err(e)) if buf.filled().len() == before => Poll::Ready(Err(e)),
+            _ => read,
+        }
+    }
+}
+
+type Stream = ValueReader<Exchange<Compat<yamux::Stream>>>;
 type Conn = yamux::Connection<Compat<Counted>>;
 type Opener = oneshot::Sender<yamux::Stream>;
 
@@ -519,7 +586,7 @@ impl Session {
             // share a yamux frame is yamux's.
             stream.write_all(&[byte]).await?;
         }
-        let reader = ValueReader::new(stream, cfg.max_value);
+        let reader = ValueReader::new(Exchange::new(stream), cfg.max_value);
         Ok(match &cfg.reply_budget {
             Some(budget) => reader.with_budget(Arc::clone(budget)),
             None => reader,
@@ -658,5 +725,33 @@ impl AsyncWrite for Counted {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, BufWriter};
+
+    use super::*;
+
+    // req: ARC-6
+    #[tokio::test(start_paused = true)]
+    async fn a_written_request_is_flushed_and_not_kept() {
+        let (io, mut peer) = tokio::io::duplex(4);
+        // Holds what it is given until it is flushed.
+        let mut exchange = Exchange::new(BufWriter::new(io));
+        exchange.start(b"a request".to_vec());
+        let server = async {
+            let mut got = [0; 9];
+            peer.read_exact(&mut got).await.unwrap();
+            peer.write_all(b"r").await.unwrap();
+            got
+        };
+        let call = async { tokio::join!(exchange.read_u8(), server) };
+        let call = tokio::time::timeout(Duration::from_secs(1), call).await;
+        let (reply, got) = call.expect("the request is flushed");
+        assert_eq!((reply.unwrap(), &got), (b'r', b"a request"));
+        assert!(exchange.is_written());
+        assert_eq!(exchange.request.capacity(), 0, "an idle stream holds none");
     }
 }
