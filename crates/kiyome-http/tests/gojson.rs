@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)] // test-only
 
 use kiyome_http::gojson::{
-    ERR_DEPTH, ERR_VALUES, MAX_DEPTH, Node, check_scalar, decode, decode_limited, fold_eq, older,
-    parse_uint, string_array, value_unmarshal,
+    ERR_DEPTH, ERR_EMPTY, ERR_EOF, ERR_VALUES, MAX_DEPTH, Node, check_scalar, decode,
+    decode_limited, fold_eq, older, parse_uint, string_array, value_unmarshal,
 };
 use proptest::prelude::*;
 
@@ -135,6 +135,29 @@ fn deep_nesting_is_refused() {
     assert_eq!(decode(over.as_bytes()).unwrap_err(), ERR_DEPTH);
     let objects = r#"{"a":"#.repeat(100_000);
     assert_eq!(decode(objects.as_bytes()).unwrap_err(), ERR_DEPTH);
+}
+
+// req: API-003 (a server that answers `EOF` for an empty or blank body and
+// `unexpected EOF` for a cut one tells them apart; what follows the value is
+// left alone: unsu docs/protocol/http-api.md §9.14)
+#[test]
+fn empty_and_cut_bodies_differ_and_the_rest_is_ignored() {
+    for read in [decode, |body: &[u8]| decode_limited(body, 1)] {
+        for body in ["", " ", " \t\r\n"] {
+            assert_eq!(read(body.as_bytes()), Err(ERR_EMPTY.to_owned()), "{body:?}");
+        }
+        for body in ["{", " [", "\"a", "nul"] {
+            assert_eq!(read(body.as_bytes()), Err(ERR_EOF.to_owned()), "{body:?}");
+        }
+        for body in ["{} x", "{}{}", "{},", "{}\n[1", "{}\u{feff}"] {
+            assert_eq!(read(body.as_bytes()), Ok(Node::Object(vec![])), "{body:?}");
+        }
+    }
+    let over = "[".repeat(MAX_DEPTH + 1);
+    assert_eq!(
+        decode_limited(over.as_bytes(), usize::MAX),
+        Err(ERR_DEPTH.to_owned())
+    );
 }
 
 // req: ARC-6 (every value counts, at any depth; the one over the limit is
