@@ -721,11 +721,16 @@ mod limits {
             (r"^[[:digit:]_[]$", "[", ":"),
             (r"^[[:^alpha:]]$", "5", "a"),
             (r"^[a[:]$", ":", "b"),
-            (r"^[[: a:]]$", ":]", ":"),
+            (r"^[[:]$", "[", "a"),
+            (r"^[--[:^digit:][:~]$", "A:", "A"),
             // Dashes, and what other languages have as set operations.
             (r"^[\w-]$", "-", "+"),
             (r"^[\w-.]$", "-", ","),
-            (r"^[_-\d]$", "-", "a"),
+            (r"^[\d-a]$", "-", "_"),
+            (r"^[\d--/]$", ".", ","),
+            (r"^[a-z--/]$", ".", ","),
+            (r"^[[:alpha:]--/]$", ".", ","),
+            (r"^[^\pL--/]$", ",", "."),
             (r"^[+--]$", ",", "."),
             (r"^[--/]$", ".", ","),
             (r"^[a&&b]$", "&", "c"),
@@ -733,9 +738,19 @@ mod limits {
             (r"^[!-&]$", "%", "~"),
             (r"^[A-\]]$", "Z", "a"),
             (r"^a&~b$", "a&~b", "a"),
-            // Not recorded, but in the docs.
-            (r"^[+-\d]$", "-", "."),
+            // Escapes, and what is punctuation in one language only.
+            (r"^[\x41-\x{43}\t]$", "B", "x"),
+            (r"^\x41\_\ $", "A_ ", "A_"),
+            (r"^[\p{Lu}\PL]$", "A", "a"),
+            (r"^[\<\#]$", "<", r"\"),
             (r"(?i)^\w$", "\u{17f}", "é"),
+            (r"(?i-s:^k)$", "K", "a"),
+            // A `{` that begins no repeat.
+            (r#"^{"a": \d{2}}$"#, r#"{"a": 55}"#, r#"{"a": 5}"#),
+            (r"^a{,2}b{c}$", "a{,2}b{c}", "aab{c}"),
+            (r"^a{2$", "a{2", "aa"),
+            (r"^a{02}{$", "a{02}{", "aa{"),
+            (r"^a{2,}b{1,2}$", "aaab", "ab"),
             (r"^a{1001}$", &"a".repeat(1001), "a"),
             // Literal text, to its end or that of the expression.
             (r"^\Q\d[\E\d$", r"\d[5", "55"),
@@ -759,10 +774,84 @@ mod limits {
             );
         }
         for pattern in [
-            r"[\w", r"a\", r"[a\", "[", r"[z-a\d]", r"[\b]", r"[\B]", r"[\Qa\E]",
+            r"[\w",
+            r"a\",
+            r"[a\",
+            "[",
+            "[]",
+            "[a-",
+            r"[z-a\d]",
+            r"[\b]",
+            r"[\Qa\E]",
+            r"[+-\d]",
+            r"[.-\pL]",
+            "[[:foo:]]",
+            "[[: a:]]",
+            "[[:^^alpha:]]",
+            "(?x)a b",
+            "(?i-u:a)",
+            "(?R)a",
+            r"\u0041",
+            r"\é",
+            r"\x{41",
+            r"[\x4]",
+            r"\x4",
+            r"\p{L",
+            r"\E",
         ] {
             assert!(matched(pattern, true).is_err(), "{pattern}");
         }
+    }
+
+    // req: API-005 (every class of one to five of these parts; Go's answers
+    // are from data/go_classes.go)
+    #[test]
+    fn limited_classes_match_as_in_go() {
+        const PARTS: [&str; 9] = ["a", "z", "-", "[", "]", "^", "&", r"\d", "+"];
+        const PROBES: &str = r"&'+,-.5[\]^_abz";
+        let mut answers = include_bytes!("data/go_classes.bin").chunks_exact(2);
+        let probes: Vec<_> = PROBES
+            .chars()
+            .map(|c| json!({"Output": c.to_string()}))
+            .collect();
+        let mut wrong = Vec::new();
+        let mut bodies = vec![String::new()];
+        for _ in 0..5 {
+            bodies = bodies
+                .iter()
+                .flat_map(|body| PARTS.map(|part| format!("{body}{part}")))
+                .collect();
+            for body in &bodies {
+                let answer = answers.next().unwrap();
+                let bits = u16::from_le_bytes([answer[0], answer[1]]);
+                let go: Option<String> = (bits != 0).then(|| {
+                    let probe = PROBES.chars().enumerate();
+                    probe
+                        .filter(|(i, _)| bits & (1 << i) != 0)
+                        .map(|(_, c)| c)
+                        .collect()
+                });
+                let filter = parse_limited(&format!("Output matches `[{body}]`"), SMALL_REGEX);
+                let here: Option<String> = filter.ok().map(|filter| {
+                    let probe = PROBES.chars().zip(&probes);
+                    probe
+                        .filter(|(_, item)| filter.matches(item).unwrap())
+                        .map(|(c, _)| c)
+                        .collect()
+                });
+                // `[a]++` is a known difference.
+                if here != go && !(go.is_none() && body.contains("++")) {
+                    wrong.push(format!("[{body}] matches {here:?}, in Go {go:?}"));
+                }
+            }
+        }
+        assert!(answers.next().is_none());
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
     }
 
     // req: API-005 (at most MAX_REGEXES distinct patterns per filter)

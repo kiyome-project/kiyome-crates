@@ -356,15 +356,20 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// the rules of the crate `regex`:
 ///
 /// - `\d`, `\w`, `\s`, their capitals and `\b` know ASCII only;
-/// - `[`, `&&`, `--` and `~~` in brackets are plain characters;
-/// - `\Q…\E` is literal text, and `\<` is `<`.
+/// - `[`, `&&`, `--` and `~~` in brackets are plain characters, and so is a `{`
+///   that begins no repeat;
+/// - `\Q…\E` is literal text, and `\<` is `<`;
+/// - an unknown name (`[[:foo:]]`), a range to a class (`[+-\d]`), `\u0041` and
+///   the flags `x`, `u` and `R` are refused.
 ///
 /// `.`, `\pL` and `(?i)` know Unicode in both (unsu
 /// `docs/protocol/http-api.md` §9.25, <https://pkg.go.dev/regexp/syntax>).
 ///
-/// Known differences: there is no limit of 1000 repeats, so `a{1001}` compiles,
-/// which the reference refuses. Not recorded there: `[+-\d]` has a plain dash
-/// here, `(?i)\w` also matches U+017F and U+212A, and `[\b]` is refused.
+/// Differences that stay, found by comparing with Go 1.26.11: a repeat of a
+/// repeat (`x**`), more than 1000 repeats (`a{1001}`) and `\p{Script=Greek}`
+/// are taken here and refused by Go. Octal escapes (`\101`), `\p{^L}`, a repeat
+/// after flags (`a(?i)*`) and two groups of one name are refused here and taken
+/// by Go.
 ///
 /// # Errors
 /// As [`parse`], also for a regular expression over the limit. What the error
@@ -373,82 +378,173 @@ pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError
     parse_with(src, regex_size, true)
 }
 
+/// The names Go has between `[:` and `:]`.
+const CLASS_NAMES: [&str; 14] = [
+    "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
+    "space", "upper", "word", "xdigit",
+];
+
 /// The regular expression `pattern` of Go for the crate `regex`
 /// ([`parse_limited`]).
-fn from_go(pattern: &str) -> String {
+fn from_go(pattern: &str) -> Result<String, &'static str> {
     let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    let mut in_class = false;
-    while let Some(c) = chars.next() {
-        let rest = chars.as_str();
-        match c {
-            '\\' => match chars.next() {
-                // `x20`: a flag may make the crate skip a space.
-                Some('d') => out.push_str("[0-9]"),
-                Some('D') => out.push_str("[^0-9]"),
-                Some('w') => out.push_str("[0-9A-Za-z_]"),
-                Some('W') => out.push_str("[^0-9A-Za-z_]"),
-                Some('s') => out.push_str(r"[\t\n\f\r\x20]"),
-                Some('S') => out.push_str(r"[^\t\n\f\r\x20]"),
-                Some('b') if !in_class => out.push_str(r"(?-u:\b)"),
-                Some('B') if !in_class => out.push_str(r"(?-u:\B)"),
-                Some('Q') if !in_class => {
-                    let text = chars.as_str();
-                    let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
-                    out.push_str(&regex::escape(text));
-                    chars = after.chars();
-                }
-                Some(c @ ('<' | '>')) => out.push(c),
-                other => {
-                    out.push('\\');
-                    out.extend(other);
-                }
-            },
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                if rest.starts_with('^') {
-                    out.extend(chars.next());
-                }
-                // First in brackets they are plain.
-                if chars.as_str().starts_with([']', '-']) {
-                    out.push('\\');
-                    out.extend(chars.next());
-                }
+    // The length from the last `:]` on: with less left, there is none to find.
+    let last_name = pattern
+        .rfind(":]")
+        .map_or(usize::MAX, |at| pattern.len() - at);
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if let Some(set) = take_set(&mut rest) {
+            out.push_str(set);
+        } else if let Some(text) = rest.strip_prefix(r"\Q") {
+            let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
+            out.push_str(&regex::escape(text));
+            rest = after;
+        } else if let Some((at, after)) = rest
+            .split_at_checked(2)
+            .filter(|(at, _)| [r"\A", r"\z", r"\b", r"\B"].contains(at))
+        {
+            // ASCII, as Go has it.
+            out.push_str("(?-u:");
+            out.push_str(at);
+            out.push(')');
+            rest = after;
+        } else if c == '\\' {
+            out.push_str(&take_char(&mut rest)?);
+        } else if let Some(items) = rest.strip_prefix('[') {
+            rest = items;
+            take_brackets(&mut rest, &mut out, last_name)?;
+        } else {
+            rest = rest.strip_prefix(c).unwrap_or_default();
+            if c == '(' && has_other_flags(rest) {
+                return Err("invalid or unsupported Perl syntax");
             }
-            '[' => match rest.strip_prefix(':').and_then(|r| r.split_once(":]")) {
-                Some((name, after)) if name.chars().all(|c| c.is_ascii_lowercase() || c == '^') => {
-                    out.push_str("[:");
-                    out.push_str(name);
-                    out.push_str(":]");
-                    chars = after.chars();
-                }
-                _ => out.push_str(r"\["),
-            },
-            ']' => {
-                in_class = false;
-                out.push(']');
-            }
-            '&' | '~' if in_class => {
+            if c == '{' && !is_repeat(rest) {
                 out.push('\\');
-                out.push(c);
             }
-            // The end of a range (`+--`).
-            '-' if in_class && rest.starts_with('-') => {
-                out.push_str(r"-\-");
-                chars.next();
-            }
-            // Not a range to a class.
-            '-' if in_class
-                && rest.starts_with('\\')
-                && rest.get(1..2).is_some_and(|c| "dDwWsS".contains(c)) =>
-            {
-                out.push_str(r"\-");
-            }
-            c => out.push(c),
+            out.push(c);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Whether a group with `group` after its `(` has a flag that Go has not.
+fn has_other_flags(group: &str) -> bool {
+    group.strip_prefix('?').is_some_and(|flags| {
+        flags
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+            .any(|c| matches!(c, 'x' | 'u' | 'R'))
+    })
+}
+
+/// Whether `{` with `rest` after it is a repeat: `{2}`, `{2,}` or `{2,3}`, but
+/// not `{02}`.
+fn is_repeat(rest: &str) -> bool {
+    fn after_number(text: &str) -> &str {
+        text.strip_prefix('0')
+            .unwrap_or_else(|| text.trim_start_matches(|c: char| c.is_ascii_digit()))
+    }
+    let min = after_number(rest);
+    min.len() < rest.len()
+        && min
+            .strip_prefix(',')
+            .map_or(min, after_number)
+            .starts_with('}')
+}
+
+/// Takes the items of `[…]` and its end from the front of `rest`.
+fn take_brackets(rest: &mut &str, out: &mut String, last_name: usize) -> Result<(), &'static str> {
+    out.push('[');
+    if let Some(items) = rest.strip_prefix('^') {
+        out.push('^');
+        *rest = items;
+    }
+    // A `]` is an item if it comes first.
+    let mut first = true;
+    while first || !rest.starts_with(']') {
+        first = false;
+        if let Some(set) = take_set(rest) {
+            out.push_str(set);
+            continue;
+        }
+        let name = rest
+            .strip_prefix("[:")
+            .filter(|name| name.len() >= last_name)
+            .and_then(|name| name.split_once(":]"));
+        if let Some((name, after)) = name {
+            if !CLASS_NAMES.contains(&name.strip_prefix('^').unwrap_or(name)) {
+                return Err("invalid character class range");
+            }
+            out.push_str("[:");
+            out.push_str(name);
+            out.push_str(":]");
+            *rest = after;
+            continue;
+        }
+        out.push_str(&take_char(rest)?);
+        if let Some(to) = rest.strip_prefix('-').filter(|to| !to.starts_with(']')) {
+            *rest = to;
+            out.push('-');
+            out.push_str(&take_char(rest)?);
+        }
+    }
+    *rest = rest.strip_prefix(']').unwrap_or_default();
+    out.push(']');
+    Ok(())
+}
+
+/// Takes what is no single character, and the same in brackets and out of
+/// them, from the front of `rest`.
+fn take_set<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let (go, after) = rest.split_at_checked(2)?;
+    let set = match go {
+        r"\d" => "[0-9]",
+        r"\D" => "[^0-9]",
+        r"\w" => "[0-9A-Za-z_]",
+        r"\W" => "[^0-9A-Za-z_]",
+        r"\s" => r"[\t\n\f\r ]",
+        r"\S" => r"[^\t\n\f\r ]",
+        r"\p" | r"\P" => {
+            let name = match after.strip_prefix('{') {
+                Some(name) => name.find('}')? + 2,
+                None => 1,
+            };
+            let (set, after) = rest.split_at_checked(2 + name)?;
+            *rest = after;
+            return Some(set);
+        }
+        _ => return None,
+    };
+    *rest = after;
+    Some(set)
+}
+
+/// Takes one character, escaped or not, from the front of `rest`, and escapes
+/// what the crate could read as more than that.
+fn take_char(rest: &mut &str) -> Result<String, &'static str> {
+    const INVALID: &str = "invalid escape sequence";
+    let mut chars = rest.chars();
+    let mut c = chars.next().ok_or("missing closing ]")?;
+    if c == '\\' {
+        c = chars
+            .next()
+            .ok_or("trailing backslash at end of expression")?;
+        let code = match c {
+            'a' | 'f' | 'n' | 'r' | 't' | 'v' => 2,
+            'x' if chars.as_str().starts_with('{') => rest.find('}').ok_or(INVALID)? + 1,
+            'x' => 4,
+            _ if c.is_ascii() && !c.is_ascii_alphanumeric() => 0,
+            _ => return Err(INVALID),
+        };
+        if code > 0 {
+            let (code, after) = rest.split_at_checked(code).ok_or(INVALID)?;
+            *rest = after;
+            return Ok(code.to_owned());
+        }
+    }
+    *rest = chars.as_str();
+    Ok(regex::escape(c.encode_utf8(&mut [0; 4])))
 }
 
 fn parse_with(src: &str, regex_size: usize, go_regexes: bool) -> Result<Filter, FilterError> {
@@ -828,7 +924,7 @@ impl Parser {
                 ));
             }
             let pattern = if self.go_regexes {
-                Cow::Owned(from_go(&value))
+                Cow::Owned(from_go(&value).map_err(|e| parse_error(at, e))?)
             } else {
                 Cow::Borrowed(&value)
             };
