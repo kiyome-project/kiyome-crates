@@ -1176,6 +1176,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiyome-http"
+version = "0.12.2"
+dependencies = [
+ "flate2",
+ "kiyome-gotypes",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "kiyome-raft"
 version = "0.12.2"
 dependencies = [
