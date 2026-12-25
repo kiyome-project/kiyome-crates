@@ -47,15 +47,19 @@ pub trait Connector: Clone + Send + Sync + 'static {
     fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
-/// Plain TCP via tokio.
+/// Plain TCP via tokio, with `TCP_NODELAY`: Nagle's algorithm would hold small frames back until the
+/// peer's delayed ACK. The accepting side is the product's, which should set it there too.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpConnector;
 
 impl Connector for TcpConnector {
     type Stream = tokio::net::TcpStream;
 
-    fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-        tokio::net::TcpStream::connect(addr.to_owned())
+    async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        // A failure is not fatal: the connection is only slower.
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 }
 
@@ -1299,6 +1303,7 @@ mod tests {
                 .unwrap();
         });
         let mut stream = TcpConnector.connect(&addr).await.unwrap();
+        assert!(stream.nodelay().unwrap());
         write_frame(&mut stream, &"ping").await.unwrap();
         assert_eq!(read_frame::<_, String>(&mut stream).await.unwrap(), "PING");
         server.await.unwrap();
