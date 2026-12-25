@@ -15,8 +15,8 @@
 //! run. [`unmarshal`] names no struct and [`element_unmarshal`] gives the
 //! element's index, as recorded in ronin's `docs/protocol/http-api.md`; the
 //! older decoder writes `Go struct field Request.Items of type string` for
-//! both. [`ERR_EMPTY`] and
-//! [`MAX_DEPTH`] are not Go's.
+//! both. [`ERR_EMPTY`],
+//! [`ERR_VALUES`] and [`MAX_DEPTH`] are not Go's.
 
 /// The text of an empty body. Go's decoder says `EOF`: a server that
 /// answers that maps this one.
@@ -31,6 +31,9 @@ pub const MAX_DEPTH: usize = 1000;
 
 /// The text of a body nested deeper than [`MAX_DEPTH`].
 pub const ERR_DEPTH: &str = "exceeded max depth";
+
+/// The text of a body with more values than [`decode_limited`] may read.
+pub const ERR_VALUES: &str = "too many values";
 
 /// A JSON value as the decoder saw it. Its `Debug` hides the values, which
 /// may be secrets (SEC-004), but shows the keys of objects: do not log a body
@@ -105,22 +108,40 @@ fn invalid(c: u8, context: &str) -> String {
 
 /// Reads the first JSON value of `body` as Go's decoder does.
 ///
-/// There is no limit on elements: the [`Node`] takes up to about 50 times
-/// the size of `body` (`[[0],[0],…]`), so the caller has to cap the body.
+/// There is no limit on elements: the [`Node`] takes up to 64 times the size
+/// of `body` (`[[[…]]]`), so the caller has to cap the body, or use
+/// [`decode_limited`].
 ///
 /// # Errors
 /// [`ERR_EMPTY`] for a body of whitespace only, [`ERR_EOF`] for one that
 /// ends inside its value, and Go's scanner text for a syntax error.
 pub fn decode(body: &[u8]) -> Result<Node, String> {
+    decode_limited(body, usize::MAX)
+}
+
+/// [`decode`] for a body of at most `max_values` values: each [`Node`]
+/// counts, the outermost, array items and object members alike, at any
+/// depth.
+///
+/// Measured on 64 bits, without what the allocator adds: up to 64 times the
+/// size of `body`, as [`decode`], but beside the texts no more than 224 bytes
+/// for each of `max_values` (`{"":{"":…}}`).
+///
+/// # Errors
+/// As [`decode`], and [`ERR_VALUES`] for one value more, before anything of
+/// it is stored.
+pub fn decode_limited(body: &[u8], max_values: usize) -> Result<Node, String> {
     let mut s = Scanner {
         body,
         at: 0,
         depth: 0,
+        left: max_values,
     };
     s.skip_space();
     if s.peek().is_none() {
         return Err(ERR_EMPTY.to_owned());
     }
+    s.count()?;
     s.value()
 }
 
@@ -129,9 +150,20 @@ struct Scanner<'a> {
     at: usize,
     /// Arrays and objects open around the current position.
     depth: usize,
+    /// Values that may still be read.
+    left: usize,
 }
 
 impl Scanner<'_> {
+    /// Takes one value off the limit, before it is read.
+    fn count(&mut self) -> Result<(), String> {
+        self.left = self
+            .left
+            .checked_sub(1)
+            .ok_or_else(|| ERR_VALUES.to_owned())?;
+        Ok(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.body.get(self.at).copied()
     }
@@ -207,6 +239,7 @@ impl Scanner<'_> {
             if c != b'"' {
                 return Err(invalid(c, "looking for beginning of object key string"));
             }
+            self.count()?;
             self.at += 1;
             let key = self.string()?;
             let c = self.peek_token()?;
@@ -235,6 +268,7 @@ impl Scanner<'_> {
             return Ok(Node::Array(items));
         }
         loop {
+            self.count()?;
             items.push(self.value()?);
             match self.peek_token()? {
                 b',' => self.at += 1,
