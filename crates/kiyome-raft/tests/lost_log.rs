@@ -38,6 +38,8 @@ enum Loss {
 #[derive(Debug, Clone, Copy)]
 enum Purged {
     Nothing,
+    /// Before the state that [`Loss::End`] goes back to: the log still holds what is lost.
+    BeforeEarlier,
     Before,
     Past,
 }
@@ -140,7 +142,11 @@ async fn is_refilled(loss: Loss, purged: Purged, durable: bool) {
         sleep(Duration::from_secs(1)).await;
     }
 
-    write(&one, 20).await;
+    write(&one, 10).await;
+    if matches!(purged, Purged::BeforeEarlier) {
+        purge(&one).await;
+    }
+    write(&one, 10).await;
     settle().await;
     group.stop(3, three).await;
     let earlier = group.dir.path().join("earlier");
@@ -165,6 +171,7 @@ async fn is_refilled(loss: Loss, purged: Purged, durable: bool) {
     let gone = metrics(&one).purged.map(|id| id.index);
     match purged {
         Purged::Nothing => assert_eq!(gone, None),
+        Purged::BeforeEarlier => assert!(gone > Some(5) && gone < Some(15), "{gone:?}"),
         Purged::Before => assert!(gone > Some(20) && gone < held, "{gone:?}"),
         Purged::Past => assert!(gone > held, "{gone:?}"),
     }
@@ -173,6 +180,7 @@ async fn is_refilled(loss: Loss, purged: Purged, durable: bool) {
         Loss::All => fs::remove_file(group.file(3)).unwrap(),
         Loss::End => fs::rename(earlier, group.file(3)).unwrap(),
     }
+    let reads = machines[0].snapshot_reads();
     let machine = KvStateMachine::default();
     let done = Arc::new(AtomicBool::new(false));
     let writes = tokio::spawn({
@@ -191,6 +199,11 @@ async fn is_refilled(loss: Loss, purged: Purged, durable: bool) {
     settle().await;
     assert_eq!(metrics(&three).running_state, Ok(()));
     assert_eq!(machine.data(), machines[0].data());
+    let by_log = match (loss, purged) {
+        (_, Purged::Nothing) | (Loss::End, Purged::BeforeEarlier) => true,
+        (_, Purged::Before | Purged::Past) | (Loss::All, Purged::BeforeEarlier) => false,
+    };
+    assert_eq!(machines[0].snapshot_reads() == reads, by_log);
 
     group.stop(3, three).await;
     let three = group.start(3, &machine).await;
@@ -216,6 +229,12 @@ async fn is_refilled_with(purged: Purged) {
 #[tokio::test(start_paused = true)]
 async fn a_lost_log_is_refilled_from_a_whole_log() {
     is_refilled_with(Purged::Nothing).await;
+}
+
+// req: RFT-002, RFT-003
+#[tokio::test(start_paused = true)]
+async fn a_lost_end_is_refilled_from_a_purged_log_that_still_holds_it() {
+    is_refilled_with(Purged::BeforeEarlier).await;
 }
 
 // req: RFT-002, RFT-003
