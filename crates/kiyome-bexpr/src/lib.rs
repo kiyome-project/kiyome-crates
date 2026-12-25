@@ -34,14 +34,39 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_TERMS: usize = 256;
 /// The most distinct regular expressions a filter may compile.
 pub const MAX_REGEXES: usize = 16;
-/// The compiled-size limit of one regular expression, in bytes.
+/// The compiled-size limit of one regular expression under [`parse`], and
+/// the size of the cache of one that runs, in bytes.
+///
+/// The cache is this large under any limit: with one of 32 KiB, the slowest
+/// pattern of that size takes five times as long.
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// A compiled-size limit for [`parse_limited`], in bytes, for filters of
+/// clients that are not trusted.
+///
+/// Measured with the slowest patterns found that fit, such as
+/// `(?:[a-z ]*[ -~]){339}[\x01-\x05]`: the mean of searches of 4 KiB of text,
+/// and the longest search of 4 MiB. A search cannot be interrupted.
+///
+/// | Limit | 4 KiB | 4 MiB |
+/// |---|---|---|
+/// | 256 KiB | 77 ms | 96 s |
+/// | 64 KiB | 29 ms | 40 s |
+/// | 32 KiB | 3 ms | 3 s |
+///
+/// Names, versions, addresses and lists of 20 names compile to 31 KiB or less.
+/// `\w` is all of Unicode here and takes 49 KiB each time (`\d` 5 KiB): 32 KiB
+/// would refuse every pattern with one. This limit refuses those with two,
+/// which have to say `[0-9A-Za-z_]`.
+pub const SMALL_REGEX: usize = 64 * 1024;
 
 /// A parsed filter expression.
 #[derive(Debug, Clone)]
 pub struct Filter {
     expr: Expr,
     regexes: HashMap<String, Regex>,
+    /// For each match, in the order of the expression, the position of the
+    /// first one equal to it: its own, or an earlier one.
+    first: Vec<usize>,
     fields: Option<&'static [&'static str]>,
 }
 
@@ -140,7 +165,8 @@ impl Filter {
 
     /// Whether `item` (the JSON object a route answers) matches (plan
     /// Q33). Both sides of `and` and `or` are evaluated, so an error is
-    /// never hidden.
+    /// never hidden. Equal matches (the same selector, operator and value)
+    /// are evaluated once.
     ///
     /// # Errors
     /// [`FilterError::Eval`] when a match does not apply to its field's
@@ -148,52 +174,105 @@ impl Filter {
     /// [`FilterError::UnknownField`] for a selector whose first part is
     /// not among [`Filter::with_fields`]'s fields.
     pub fn matches(&self, item: &Value) -> Result<bool, FilterError> {
-        self.eval(&self.expr, item)
+        let matched = self.matches_while(item, || true)?;
+        Ok(matched == Some(true))
     }
 
-    fn eval(&self, expr: &Expr, item: &Value) -> Result<bool, FilterError> {
+    /// [`Filter::matches`] for as long as `go_on` says so: it is asked before
+    /// each distinct match, and `None` is the answer once it says `false`.
+    /// One match is not interrupted; a slow regular expression over a long
+    /// text is what takes time ([`SMALL_REGEX`]).
+    ///
+    /// # Errors
+    /// As [`Filter::matches`], for the matches evaluated until then.
+    pub fn matches_while(
+        &self,
+        item: &Value,
+        mut go_on: impl FnMut() -> bool,
+    ) -> Result<Option<bool>, FilterError> {
+        let mut done = Vec::with_capacity(self.first.len());
+        match self.eval(&self.expr, item, &mut go_on, &mut done) {
+            Ok(matched) => Ok(Some(matched)),
+            Err(None) => Ok(None),
+            Err(Some(e)) => Err(e),
+        }
+    }
+
+    /// Evaluates `expr`; `done` has the results of the matches before it, in
+    /// the order of the expression. The error is `None` when `go_on` ended it.
+    fn eval(
+        &self,
+        expr: &Expr,
+        item: &Value,
+        go_on: &mut dyn FnMut() -> bool,
+        done: &mut Vec<bool>,
+    ) -> Result<bool, Option<FilterError>> {
         match expr {
             Expr::And(a, b) => {
-                let (a, b) = (self.eval(a, item)?, self.eval(b, item)?);
+                let (a, b) = (
+                    self.eval(a, item, go_on, done)?,
+                    self.eval(b, item, go_on, done)?,
+                );
                 Ok(a && b)
             }
             Expr::Or(a, b) => {
-                let (a, b) = (self.eval(a, item)?, self.eval(b, item)?);
+                let (a, b) = (
+                    self.eval(a, item, go_on, done)?,
+                    self.eval(b, item, go_on, done)?,
+                );
                 Ok(a || b)
             }
-            Expr::Not(e) => self.eval(e, item).map(|v| !v),
+            Expr::Not(e) => self.eval(e, item, go_on, done).map(|v| !v),
             Expr::Match {
                 selector,
                 op,
                 value,
             } => {
-                if let Some(fields) = self.fields
-                    && !selector
-                        .first()
-                        .is_some_and(|first| fields.contains(&first.as_str()))
-                {
-                    return Err(FilterError::UnknownField(selector.clone()));
-                }
-                let field = selector
-                    .iter()
-                    .try_fold(item, |v, seg| v.get(seg.as_str()))
-                    .filter(|v| !v.is_null());
-                let value = value.as_deref().unwrap_or_default();
-                let fail = |message: &str| FilterError::Eval {
-                    selector: selector.join("."),
-                    message: message.to_owned(),
+                let first = self.first.get(done.len()).and_then(|&n| done.get(n));
+                let holds = match first {
+                    Some(&holds) => holds,
+                    None if go_on() => self.holds(selector, *op, value.as_deref(), item)?,
+                    None => return Err(None),
                 };
-                match op {
-                    Op::Equal => equal(field, value).map_err(fail),
-                    Op::NotEqual => equal(field, value).map(|v| !v).map_err(fail),
-                    Op::IsEmpty => Ok(empty(field)),
-                    Op::IsNotEmpty => Ok(!empty(field)),
-                    Op::In | Op::Contains => contains(field, value).map_err(fail),
-                    Op::NotIn | Op::NotContains => contains(field, value).map(|v| !v).map_err(fail),
-                    Op::Matches => self.search(field, value).map_err(fail),
-                    Op::NotMatches => self.search(field, value).map(|v| !v).map_err(fail),
-                }
+                done.push(holds);
+                Ok(holds)
             }
+        }
+    }
+
+    /// Whether the match `selector` `op` `value` holds for `item`.
+    fn holds(
+        &self,
+        selector: &[String],
+        op: Op,
+        value: Option<&str>,
+        item: &Value,
+    ) -> Result<bool, FilterError> {
+        if let Some(fields) = self.fields
+            && !selector
+                .first()
+                .is_some_and(|first| fields.contains(&first.as_str()))
+        {
+            return Err(FilterError::UnknownField(selector.to_vec()));
+        }
+        let field = selector
+            .iter()
+            .try_fold(item, |v, seg| v.get(seg.as_str()))
+            .filter(|v| !v.is_null());
+        let value = value.unwrap_or_default();
+        let fail = |message: &str| FilterError::Eval {
+            selector: selector.join("."),
+            message: message.to_owned(),
+        };
+        match op {
+            Op::Equal => equal(field, value).map_err(fail),
+            Op::NotEqual => equal(field, value).map(|v| !v).map_err(fail),
+            Op::IsEmpty => Ok(empty(field)),
+            Op::IsNotEmpty => Ok(!empty(field)),
+            Op::In | Op::Contains => contains(field, value).map_err(fail),
+            Op::NotIn | Op::NotContains => contains(field, value).map(|v| !v).map_err(fail),
+            Op::Matches => self.search(field, value).map_err(fail),
+            Op::NotMatches => self.search(field, value).map(|v| !v).map_err(fail),
         }
     }
 
@@ -276,14 +355,25 @@ fn contains(field: Option<&Value>, value: &str) -> Result<bool, &'static str> {
 /// [`FilterError::Parse`] when it is not an expression, or a `matches`
 /// value is not a regular expression.
 pub fn parse(src: &str) -> Result<Filter, FilterError> {
+    parse_limited(src, REGEX_SIZE_LIMIT)
+}
+
+/// [`parse`] with a limit on the compiled size of each regular expression, in
+/// bytes; [`parse`] has 256 KiB, and [`SMALL_REGEX`] is less.
+///
+/// # Errors
+/// As [`parse`], also for a regular expression over the limit.
+pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError> {
     let tokens = tokenize(src)?;
     let mut p = Parser {
         tokens,
         pos: 0,
         end: src.len(),
         regexes: HashMap::new(),
+        regex_size,
         depth: 0,
-        terms: 0,
+        terms: Vec::new(),
+        first: Vec::new(),
     };
     let expr = p.or()?;
     if let Some(t) = p.tokens.get(p.pos) {
@@ -292,6 +382,7 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
     Ok(Filter {
         expr,
         regexes: p.regexes,
+        first: p.first,
         fields: None,
     })
 }
@@ -479,10 +570,14 @@ struct Parser {
     pos: usize,
     end: usize,
     regexes: HashMap<String, Regex>,
+    /// The compiled-size limit of one regular expression, in bytes.
+    regex_size: usize,
     /// Open parentheses and `not`s around the current position.
     depth: usize,
     /// Matches read so far.
-    terms: usize,
+    terms: Vec<Expr>,
+    /// [`Filter::first`] of them.
+    first: Vec<usize>,
 }
 
 impl Parser {
@@ -542,7 +637,15 @@ impl Parser {
         let nested =
             (self.keyword(0, "not") && !self.not_is_operand()) || self.peek() == Some(&Kind::Open);
         if !nested {
-            return self.matching();
+            // Each match deepens a chain of `and`/`or` by one level.
+            if self.terms.len() == MAX_TERMS {
+                return Err(parse_error(self.at(), "filter has too many terms"));
+            }
+            let term = self.matching()?;
+            let equal = self.terms.iter().position(|t| *t == term);
+            self.first.push(equal.unwrap_or(self.terms.len()));
+            self.terms.push(term.clone());
+            return Ok(term);
         }
         // Parsing and evaluation recurse per level: bound them (a filter is
         // attacker-controlled input).
@@ -570,11 +673,6 @@ impl Parser {
     }
 
     fn matching(&mut self) -> Result<Expr, FilterError> {
-        // Each match deepens a chain of `and`/`or` by one level.
-        if self.terms == MAX_TERMS {
-            return Err(parse_error(self.at(), "filter has too many terms"));
-        }
-        self.terms += 1;
         // `V in S` / `V not in S`.
         let value_first =
             self.keyword(1, "in") || (self.keyword(1, "not") && self.keyword(2, "in"));
@@ -639,7 +737,7 @@ impl Parser {
                 ));
             }
             let re = RegexBuilder::new(&value)
-                .size_limit(REGEX_SIZE_LIMIT)
+                .size_limit(self.regex_size)
                 .dfa_size_limit(REGEX_SIZE_LIMIT)
                 .build()
                 .map_err(|e| parse_error(at, &e.to_string()))?;
@@ -666,5 +764,36 @@ impl Parser {
             Some(Kind::Str(s) | Kind::Word(s, _)) => Ok(s),
             _ => Err(parse_error(at, "expected a value")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: API-005, ARC-6 (an equal match takes the result of the first one)
+    #[test]
+    fn equal_matches_are_evaluated_once() {
+        let filter =
+            parse("Name matches a or Name == a or (Name matches a and not Name == a) or b in Name")
+                .unwrap();
+        assert_eq!(filter.first, [0, 1, 0, 1, 4]);
+
+        // `Name matches a` again, after results that no item gives.
+        let repeated = Filter {
+            expr: parse("Name matches a").unwrap().expr,
+            ..filter
+        };
+        let item = serde_json::json!({"Name": "b"});
+        let mut done = vec![true, false];
+        // The caller is not even asked for it, as it is for a first one.
+        let mut stop = || false;
+        let expr = &repeated.expr;
+        assert_eq!(repeated.eval(expr, &item, &mut stop, &mut done), Ok(true));
+        assert_eq!(
+            repeated.eval(expr, &item, &mut stop, &mut Vec::new()),
+            Err(None)
+        );
+        assert_eq!(done, [true, false, true]);
     }
 }
