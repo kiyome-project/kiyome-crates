@@ -612,16 +612,14 @@ where
             .fit(&mut rpc)
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         let batch = self.batch;
+        let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
         if size > 0 {
             // Before the call: openraft's own timeout, of the same length, can drop it.
-            self.batch = size / 2;
+            self.batch = (size / 2).min(max);
         }
         let answer = self.call(Request::Append(rpc), &option).await;
         match &answer {
-            Ok(_) if size > 0 => {
-                let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
-                self.batch = batch.max(size.saturating_mul(2)).min(max);
-            }
+            Ok(_) if size > 0 => self.batch = batch.max(size.saturating_mul(2)).min(max),
             Err(CallError::Network(_)) => {}
             _ => self.batch = batch,
         }
@@ -1279,7 +1277,14 @@ mod tests {
             net.connector.refuse = false;
             let answered = net.append_entries(append_of(entries(50, 92)), option());
             answered.await.unwrap();
-            assert_eq!(*sent.lock().unwrap(), [39]);
+
+            // Half of an entry over the limit can still be over it.
+            link.store(10, Ordering::Relaxed);
+            for value in [20_000, 92] {
+                let call = net.append_entries(append_of(entries(50, value)), RPCOption::new(ttl));
+                let _ = tokio::time::timeout(deadline, call).await;
+            }
+            assert_eq!(*sent.lock().unwrap(), [39, 1, 39]);
         }
     }
 
