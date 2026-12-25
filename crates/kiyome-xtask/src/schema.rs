@@ -49,6 +49,9 @@ pub struct Field {
     /// With `omitempty`: the one format (`"json"` or `"msgpack"`) that
     /// leaves the field out when zero; the other always sends it.
     pub omitempty_in: Option<String>,
+    /// `"duration"`, for a `time.Duration` only: a Go duration string
+    /// (`"1m30s"`) in JSON, the integer in msgpack.
+    pub json: Option<String>,
     /// Why the overlay has this entry.
     pub evidence: Option<String>,
 }
@@ -73,6 +76,8 @@ pub struct Change {
     pub omitempty: Option<bool>,
     /// New format scope of omitempty (see [`Field::omitempty_in`]).
     pub omitempty_in: Option<String>,
+    /// New form in JSON (see [`Field::json`]).
+    pub json: Option<String>,
     /// New Go type.
     #[serde(rename = "type")]
     pub ty: Option<String>,
@@ -127,7 +132,8 @@ impl Schema {
     ///
     /// # Errors
     /// Fails on unreadable files, overlay entries that patch unknown types or
-    /// fields, and an `omitempty_in` that names no format.
+    /// fields, an `omitempty_in` that names no format, and a `json` that is
+    /// not `"duration"` on a `time.Duration`.
     pub fn load(base: &Path, overlay: Option<&Path>) -> Result<Self> {
         let read = |p: &Path| -> Result<SchemaFile> {
             let text =
@@ -164,6 +170,9 @@ impl Schema {
                 if let Some(o) = &change.omitempty_in {
                     f.omitempty_in = Some(o.clone());
                 }
+                if let Some(j) = &change.json {
+                    f.json = Some(j.clone());
+                }
                 if let Some(t) = &change.ty {
                     f.ty.clone_from(t);
                 }
@@ -178,6 +187,16 @@ impl Schema {
                     && o != "msgpack"
                 {
                     bail!("{name}: omitempty_in must be \"json\" or \"msgpack\", not {o:?}");
+                }
+                let wire = f.wire.as_deref().unwrap_or_default();
+                match f.json.as_deref() {
+                    None => {}
+                    Some("duration") if f.ty == "time.Duration" => {}
+                    Some("duration") => bail!(
+                        "{name}.{wire}: json = \"duration\" needs type time.Duration, not {}",
+                        f.ty
+                    ),
+                    Some(other) => bail!("{name}.{wire}: json must be \"duration\", not {other:?}"),
                 }
             }
         }
@@ -479,12 +498,15 @@ impl<'a> Checker<'a> {
                 None if !omitempty => self.report("missing-field", ty, wire, at.to_owned()),
                 None => {}
                 Some(v) => {
-                    let zero = v.is_zero() || (f.ty == "time.Time" && is_zero_time(v, format));
+                    let text = f.json.is_some() && format == Format::Json;
+                    let zero = v.is_zero()
+                        || (f.ty == "time.Time" && is_zero_time(v, format))
+                        || (text && matches!(v, Node::Str(s, _) if s == "0s"));
                     if omitempty && zero {
                         self.report("zero-omitempty", ty, wire, at.to_owned());
                     }
-                    let ty_owned = f.ty.clone();
-                    self.check(&ty_owned, v, format, &format!("{at}.{wire}"));
+                    let ty = if text { "string" } else { &f.ty };
+                    self.check(ty, v, format, &format!("{at}.{wire}"));
                 }
             }
         }
@@ -1021,6 +1043,86 @@ fields = [{ name = "Ratio", wire = "Ratio", type = "float64" }]
         assert_eq!(f[0].0.detail, r#"b: string "x""#);
     }
 
+    // req: WIRE-007
+    #[test]
+    fn a_json_duration_checks_by_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = schema(
+            &dir,
+            r#"
+[types.T]
+fields = [
+  { name = "Wait", wire = "Wait", type = "time.Duration", omitempty = true, json = "duration" },
+  { name = "TTL", wire = "TTL", type = "time.Duration" },
+]
+[types.Inner.change]
+Ok = { type = "time.Duration", json = "duration", evidence = "y" }
+"#,
+        )
+        .unwrap();
+        let none = Vec::<String>::new();
+        let of_json = |ty: &str, text: &str| findings(&s, ty, &json(text), Format::Json);
+        assert_eq!(of_json("T", r#"{"Wait":"10s","TTL":5}"#), none);
+        assert_eq!(of_json("T", r#"{"TTL":5}"#), none);
+        assert_eq!(
+            of_json("T", r#"{"Wait":5,"TTL":5}"#),
+            ["kind string.s.Wait x1"]
+        );
+        assert_eq!(
+            of_json("T", r#"{"Wait":"1s","TTL":"5s"}"#),
+            ["kind time.Duration.s.TTL x1"]
+        );
+        assert_eq!(
+            of_json("T", r#"{"Wait":"0s","TTL":0}"#),
+            ["zero-omitempty T.Wait x1"]
+        );
+        // A change of the overlay sets it too.
+        assert_eq!(of_json("Inner", r#"{"Ok":"0s"}"#), none);
+
+        let of_msgpack = |wait: Value| {
+            let map = Value::Map(vec![
+                (Value::str("Wait"), wait),
+                (Value::str("TTL"), Value::Uint(5)),
+            ]);
+            findings(&s, "T", &Node::from_msgpack(&map), Format::Msgpack)
+        };
+        assert_eq!(of_msgpack(Value::Uint(5)), none);
+        assert_eq!(
+            of_msgpack(Value::str("5s")),
+            ["kind time.Duration.s.Wait x1"]
+        );
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn json_duration_is_refused_on_other_types() {
+        let dir = tempfile::tempdir().unwrap();
+        for ty in ["int64", "string", "*time.Duration", "[]time.Duration"] {
+            let overlay = format!(
+                r#"[types.T]
+fields = [{{ name = "Wait", wire = "Wait", type = "{ty}", json = "duration" }}]"#
+            );
+            let e = schema(&dir, &overlay).unwrap_err().to_string();
+            assert_eq!(
+                e,
+                format!("T.Wait: json = \"duration\" needs type time.Duration, not {ty}")
+            );
+        }
+        for (change, want) in [
+            (
+                r#"json = "duration""#,
+                "Inner.Ok: json = \"duration\" needs type time.Duration, not bool",
+            ),
+            (
+                r#"type = "time.Duration", json = "text""#,
+                "Inner.Ok: json must be \"duration\", not \"text\"",
+            ),
+        ] {
+            let overlay = format!("[types.Inner.change]\nOk = {{ {change}, evidence = \"y\" }}");
+            assert_eq!(schema(&dir, &overlay).unwrap_err().to_string(), want);
+        }
+    }
+
     #[test]
     fn omitempty_in_one_format() {
         let dir = tempfile::tempdir().unwrap();
@@ -1311,6 +1413,7 @@ add = [{ name = "Lock", wire = "Lock", type = "bool", omitempty = true, omitempt
                     skip: false,
                     only: None,
                     omitempty_in: None,
+                    json: None,
                     evidence: None,
                 }]),
                 ..TypeDef::default()
