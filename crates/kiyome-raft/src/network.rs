@@ -399,6 +399,10 @@ impl<C, K> StreamNetworkFactory<C, K> {
     /// Bounds the `AppendEntries` frames the clients send (ruling: M4c-Q7, M4c-Q29). A value
     /// above [`MAX_FRAME`] is clamped to it, as the receiving side refuses larger frames. The
     /// bound does not apply to snapshot chunks.
+    ///
+    /// An entry that is larger by itself is sent alone, in a frame of up to [`MAX_FRAME`]: a
+    /// receiver with a lower limit of its own must take every entry that can be in the log. A peer
+    /// that needs an entry over [`MAX_FRAME`] counts as unreachable.
     #[must_use]
     pub fn with_max_frame(self, max: u32) -> Self {
         Self {
@@ -496,11 +500,11 @@ where
         }
     }
 
-    /// Keeps the longest prefix of `rpc.entries` whose frame fits in `max_frame`
-    /// (ruling: M4c-Q7). Returns the last log id kept when entries were cut.
+    /// Keeps the longest prefix of `rpc.entries` whose frame fits in `max_frame`, but at least one
+    /// entry (ruling: M4c-Q7). Returns the last log id kept when entries were cut.
     ///
     /// # Errors
-    /// Fails when not even the first entry fits.
+    /// Fails when the first entry alone is over [`MAX_FRAME`].
     fn fit(&self, rpc: &mut AppendEntriesRequest<C>) -> io::Result<Option<LogId<C::NodeId>>> {
         let header = Envelope::<C> {
             target: self.target.clone(),
@@ -519,7 +523,7 @@ where
             .saturating_sub(frame_len(&None::<LogId<C::NodeId>>)?);
         let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
         let all = rpc.entries.len();
-        let (mut entries_len, mut keep) = (0_usize, 0);
+        let (mut entries_len, mut keep, mut size) = (0_usize, 0, 0);
         for (i, entry) in rpc.entries.iter().enumerate() {
             let count = i + 1;
             entries_len = entries_len.saturating_add(frame_len(entry)?);
@@ -533,22 +537,24 @@ where
                 .saturating_add(frame_len(&count)?)
                 .saturating_add(entries_len)
                 .saturating_add(frame_len(&commit)?);
-            if used > max {
+            if count > 1 && used > max {
                 break;
             }
-            keep = count;
+            (keep, size) = (count, used);
         }
-        if keep == all {
-            return Ok(None);
+        if u32::try_from(size).map_or(true, |n| n > MAX_FRAME) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "entry too large",
+            ));
         }
         rpc.entries.truncate(keep);
-        let last = rpc
-            .entries
-            .last()
-            .map(|e| e.get_log_id().clone())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "entry too large"))?;
-        rpc.leader_commit = capped(rpc.leader_commit.as_ref(), &last);
-        Ok(Some(last))
+        let cut = rpc.entries.last().filter(|_| keep < all);
+        let last = cut.map(|e| e.get_log_id().clone());
+        if let Some(last) = &last {
+            rpc.leader_commit = capped(rpc.leader_commit.as_ref(), last);
+        }
+        Ok(last)
     }
 
     fn unexpected<E: std::error::Error>() -> RPCError<C::NodeId, C::Node, E> {
@@ -589,9 +595,10 @@ where
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<C::NodeId>, RPCError<C::NodeId, C::Node, RaftError<C::NodeId>>>
     {
+        // Any other error makes openraft try again at once, for ever.
         let part = self
             .fit(&mut rpc)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         match self.call(Request::Append(rpc), &option).await {
             // openraft sends the rest after a partial success (ruling: M4c-Q7).
             Ok(Response::Append(Ok(AppendEntriesResponse::Success))) if part.is_some() => {
@@ -1159,11 +1166,38 @@ mod tests {
 
     // req: RFT-002
     #[tokio::test]
-    async fn single_entry_over_the_limit_is_a_network_error() {
-        let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
-        let resp = net.append_entries(append_of(entries(1, 500)), option());
-        assert!(matches!(resp.await, Err(RPCError::Network(_))));
-        assert!(sent.lock().unwrap().is_empty());
+    async fn an_entry_over_the_limit_is_sent_alone() {
+        let first = Some(log_id(1));
+        for (n, want) in [
+            (1, AppendEntriesResponse::Success),
+            (3, AppendEntriesResponse::PartialSuccess(first)),
+        ] {
+            let (mut net, sent) = recording(400, || AppendEntriesResponse::Success).await;
+            let resp = net.append_entries(append_of(entries(n, 500)), option());
+            assert_eq!(resp.await.unwrap(), want);
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].0 > 400, "{}", sent[0].0);
+            assert_eq!(sent[0].1.entries.len(), 1);
+        }
+    }
+
+    /// Only after `Unreachable` does openraft pause before it tries again.
+    // req: RFT-002
+    #[tokio::test]
+    async fn an_entry_over_the_hard_cap_makes_the_peer_unreachable() {
+        let max = MAX_FRAME as usize;
+        for limit in [400, MAX_FRAME] {
+            let (mut net, sent) = recording(limit, || AppendEntriesResponse::Success).await;
+            let rpc = |value| append_of(entries(1, value));
+            let around = part_len(2, &rpc(max - 100), 1) - (max - 100);
+            assert!(net.fit(&mut rpc(max - around)).is_ok());
+            assert!(net.fit(&mut rpc(max - around + 1)).is_err());
+
+            let resp = net.append_entries(rpc(max), option()).await;
+            assert!(matches!(resp, Err(RPCError::Unreachable(_))), "{resp:?}");
+            assert!(sent.lock().unwrap().is_empty());
+        }
     }
 
     // req: RFT-002
@@ -1244,22 +1278,15 @@ mod tests {
         // A 1-byte and a 10-byte target varint.
         for target in [2, u64::MAX] {
             let lens: Vec<usize> = (1..=10).map(|k| part_len(target, &rpc, k)).collect();
-            for max in lens[0] - 1..=lens[9] + 1 {
+            for max in lens[0]..=lens[9] + 1 {
                 let fit = lens.iter().take_while(|&&n| n <= max).count();
                 let want_resp = match fit {
-                    0 => None,
-                    10 => Some(AppendEntriesResponse::Success),
-                    k => Some(AppendEntriesResponse::PartialSuccess(Some(
-                        rpc.entries[k - 1].log_id,
-                    ))),
+                    10 => AppendEntriesResponse::Success,
+                    k => AppendEntriesResponse::PartialSuccess(Some(rpc.entries[k - 1].log_id)),
                 };
-                let want_sent: Vec<_> = (fit > 0)
-                    .then(|| (lens[fit - 1], fit))
-                    .into_iter()
-                    .collect();
                 assert_eq!(
                     send_under(target, &rpc, max).await,
-                    (want_resp, want_sent),
+                    (Some(want_resp), vec![(lens[fit - 1], fit)]),
                     "target {target} max {max}"
                 );
             }
