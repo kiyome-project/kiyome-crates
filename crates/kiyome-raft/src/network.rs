@@ -403,6 +403,11 @@ impl<C, K> StreamNetworkFactory<C, K> {
     /// An entry that is larger by itself is sent alone, in a frame of up to [`MAX_FRAME`]: a
     /// receiver with a lower limit of its own must take every entry that can be in the log. A peer
     /// that needs an entry over [`MAX_FRAME`] counts as unreachable.
+    ///
+    /// Each request has openraft's `heartbeat_interval` to cross the link. After one that did not,
+    /// the next to that peer is at most half as large, down to one entry; after each answer it may
+    /// be twice as large as the one answered. A single entry that is too large for the interval
+    /// never arrives.
     #[must_use]
     pub fn with_max_frame(self, max: u32) -> Self {
         Self {
@@ -423,6 +428,7 @@ where
         StreamNetwork {
             connector: self.connector.clone(),
             max_frame: self.max_frame,
+            batch: usize::try_from(self.max_frame).unwrap_or(usize::MAX),
             target,
             addr: node.addr.clone(),
             sent_chunk: false,
@@ -436,6 +442,9 @@ where
 pub struct StreamNetwork<C: RaftTypeConfig, K> {
     connector: K,
     max_frame: u32,
+    /// The size to which the next frame with entries is filled: at most `max_frame`, less on a link
+    /// too slow for that.
+    batch: usize,
     target: C::NodeId,
     addr: String,
     /// Whether the last request was a snapshot chunk, for `backoff`.
@@ -500,12 +509,16 @@ where
         }
     }
 
-    /// Keeps the longest prefix of `rpc.entries` whose frame fits in `max_frame`, but at least one
-    /// entry (ruling: M4c-Q7). Returns the last log id kept when entries were cut.
+    /// Keeps the longest prefix of `rpc.entries` whose frame fits in `batch`, but at least one
+    /// entry (ruling: M4c-Q7). Returns the size of that frame, 0 without entries, and the last log
+    /// id kept when entries were cut.
     ///
     /// # Errors
     /// Fails when the first entry alone is over [`MAX_FRAME`].
-    fn fit(&self, rpc: &mut AppendEntriesRequest<C>) -> io::Result<Option<LogId<C::NodeId>>> {
+    fn fit(
+        &self,
+        rpc: &mut AppendEntriesRequest<C>,
+    ) -> io::Result<(usize, Option<LogId<C::NodeId>>)> {
         let header = Envelope::<C> {
             target: self.target.clone(),
             request: Request::Append(AppendEntriesRequest {
@@ -521,7 +534,6 @@ where
         let fixed = frame_len(&header)?
             .saturating_sub(frame_len(&0_usize)?)
             .saturating_sub(frame_len(&None::<LogId<C::NodeId>>)?);
-        let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
         let all = rpc.entries.len();
         let (mut entries_len, mut keep, mut size) = (0_usize, 0, 0);
         for (i, entry) in rpc.entries.iter().enumerate() {
@@ -537,7 +549,7 @@ where
                 .saturating_add(frame_len(&count)?)
                 .saturating_add(entries_len)
                 .saturating_add(frame_len(&commit)?);
-            if count > 1 && used > max {
+            if count > 1 && used > self.batch {
                 break;
             }
             (keep, size) = (count, used);
@@ -554,7 +566,7 @@ where
         if let Some(last) = &last {
             rpc.leader_commit = capped(rpc.leader_commit.as_ref(), last);
         }
-        Ok(last)
+        Ok((size, last))
     }
 
     fn unexpected<E: std::error::Error>() -> RPCError<C::NodeId, C::Node, E> {
@@ -596,10 +608,24 @@ where
     ) -> Result<AppendEntriesResponse<C::NodeId>, RPCError<C::NodeId, C::Node, RaftError<C::NodeId>>>
     {
         // Any other error makes openraft try again at once, for ever.
-        let part = self
+        let (size, part) = self
             .fit(&mut rpc)
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        match self.call(Request::Append(rpc), &option).await {
+        let batch = self.batch;
+        if size > 0 {
+            // Before the call: openraft's own timeout, of the same length, can drop it.
+            self.batch = size / 2;
+        }
+        let answer = self.call(Request::Append(rpc), &option).await;
+        match &answer {
+            Ok(_) if size > 0 => {
+                let max = usize::try_from(self.max_frame).unwrap_or(usize::MAX);
+                self.batch = batch.max(size.saturating_mul(2)).min(max);
+            }
+            Err(CallError::Network(_)) => {}
+            _ => self.batch = batch,
+        }
+        match answer {
             // openraft sends the rest after a partial success (ruling: M4c-Q7).
             Ok(Response::Append(Ok(AppendEntriesResponse::Success))) if part.is_some() => {
                 Ok(AppendEntriesResponse::PartialSuccess(part))
@@ -694,6 +720,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use openraft::storage::SnapshotMeta;
     use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId};
@@ -1197,6 +1224,62 @@ mod tests {
             let resp = net.append_entries(rpc(max), option()).await;
             assert!(matches!(resp, Err(RPCError::Unreachable(_))), "{resp:?}");
             assert!(sent.lock().unwrap().is_empty());
+        }
+    }
+
+    // req: RFT-002
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_halves_the_next_part_and_an_answer_doubles_it() {
+        let ttl = Duration::from_millis(100);
+        // openraft's own deadline has the same length: it can drop the call before `call` gives up.
+        for deadline in [ttl, ttl / 2] {
+            let link = Arc::new(AtomicUsize::new(1000));
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let respond: Responder = Arc::new({
+                let (link, sent) = (Arc::clone(&link), Arc::clone(&sent));
+                move |req| {
+                    let len = frame_len(&req).unwrap();
+                    match req.request {
+                        Request::Append(rpc) => sent.lock().unwrap().push(rpc.entries.len()),
+                        _ => unreachable!("only AppendEntries is sent"),
+                    }
+                    (len <= link.load(Ordering::Relaxed))
+                        .then_some(Response::Append(Ok(AppendEntriesResponse::Success)))
+                }
+            });
+            let fake = Fake {
+                respond,
+                refuse: false,
+            };
+            let mut factory = StreamNetworkFactory::<KvConfig, _>::new(fake).with_max_frame(4000);
+            let mut net = factory.new_client(2, &BasicNode::new("peer")).await;
+            // How many of 50 entries of 100 bytes each call sent.
+            let mut calls = async |n: usize, entry_count: u64| {
+                for _ in 0..n {
+                    let rpc = append_of(entries(entry_count, 92));
+                    let call = net.append_entries(rpc, RPCOption::new(ttl));
+                    let _ = tokio::time::timeout(deadline, call).await;
+                }
+                std::mem::take(&mut *sent.lock().unwrap())
+            };
+            assert_eq!(calls(5, 50).await, [39, 19, 9, 18, 8]);
+
+            // Never below one entry. A heartbeat changes nothing, lost or answered.
+            link.store(10, Ordering::Relaxed);
+            assert_eq!(calls(6, 50).await, [16, 7, 3, 1, 1, 1]);
+            assert_eq!(calls(3, 0).await, [0, 0, 0]);
+            link.store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(calls(3, 0).await, [0, 0, 0]);
+            assert_eq!(calls(8, 50).await, [1, 2, 4, 8, 16, 32, 39, 39]);
+
+            // Nor does a refused connection: it says nothing about the link.
+            net.connector.refuse = true;
+            let refused = net.append_entries(append_of(entries(50, 92)), option());
+            assert!(matches!(refused.await, Err(RPCError::Unreachable(_))));
+            net.connector.refuse = false;
+            let answered = net.append_entries(append_of(entries(50, 92)), option());
+            answered.await.unwrap();
+            assert_eq!(*sent.lock().unwrap(), [39]);
         }
     }
 
