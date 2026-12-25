@@ -44,22 +44,12 @@ const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// A compiled-size limit for [`parse_limited`], in bytes, for filters of
 /// clients that are not trusted.
 ///
-/// The longest time of a search grows with the limit and with the text, and a
-/// search cannot be interrupted, so the caller has to bound the text too.
-/// Measured with the slowest patterns found that fit, such as
-/// `[!-~][ -~]{450}[\x01-\x05]`, over random text:
+/// One search with the slowest patterns found that fit took up to 15 s over
+/// a text of 1 MiB, and up to 51 s over one of 4 MiB. [`Filter::matches_while`]
+/// cannot stop inside one search.
 ///
-/// | Limit | 4 KiB | 1 MiB |
-/// |---|---|---|
-/// | 256 KiB | 93 ms | 26 s |
-/// | 64 KiB | 24 ms | 7 s |
-/// | 32 KiB | 14 ms | 4 s |
-/// | 16 KiB | 10 ms | 2 s |
-///
-/// Names, versions, addresses, DNS names and lists of 20 names compile to 17
-/// KiB or less, also with `(?i)`. What does not fit is large in Unicode: `\pL`
-/// takes 42 KiB, and `.{1,64}` 65 KiB.
-pub const SMALL_REGEX: usize = 32 * 1024;
+/// `^\pL$` needs 43 KiB and `^.{1,64}$` 66 KiB.
+pub const SMALL_REGEX: usize = 68 * 1024;
 
 /// A parsed filter expression.
 #[derive(Debug, Clone)]
@@ -371,6 +361,10 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 ///
 /// `.`, `\pL` and `(?i)` know Unicode in both (unsu
 /// `docs/protocol/http-api.md` §9.25, <https://pkg.go.dev/regexp/syntax>).
+///
+/// Known differences: there is no limit of 1000 repeats, so `a{1001}` compiles,
+/// which the reference refuses. Not recorded there: `[+-\d]` has a plain dash
+/// here, `(?i)\w` also matches U+017F and U+212A, and `[\b]` is refused.
 ///
 /// # Errors
 /// As [`parse`], also for a regular expression over the limit. What the error

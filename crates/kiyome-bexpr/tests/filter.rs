@@ -673,7 +673,9 @@ mod limits {
             (r"\Ba", vec![]),
             (r"(?i)^k$", vec!["\u{212a}", "k"]),
             (r"^[[:alpha:]]$", vec!["a", "k"]),
+            (r"^\pL$", vec!["a", "é", "\u{212a}", "k"]),
             (r"^.$", one.to_vec()),
+            (r"^.{1,64}$", all.clone()),
             (r"^[[]$", vec![]),
             (r"^[a[]$", vec!["a"]),
             (r"\Qa.b\E", vec![]),
@@ -682,11 +684,6 @@ mod limits {
             (r"\z", all),
         ] {
             assert_eq!(matched(pattern, true), Ok(want), "{pattern}");
-        }
-        // Compiles to more than SMALL_REGEX.
-        let letter = parse_limited(r"Output matches `^\pL$`", 64 * 1024).unwrap();
-        for (output, want) in [("é", true), ("\u{212a}", true), ("5", false)] {
-            assert_eq!(letter.matches(&json!({"Output": output})), Ok(want));
         }
         for pattern in [r"\C", r"\Z", "a("] {
             assert!(matched(pattern, true).is_err(), "{pattern}");
@@ -736,6 +733,10 @@ mod limits {
             (r"^[!-&]$", "%", "~"),
             (r"^[A-\]]$", "Z", "a"),
             (r"^a&~b$", "a&~b", "a"),
+            // Not recorded, but in the docs.
+            (r"^[+-\d]$", "-", "."),
+            (r"(?i)^\w$", "\u{17f}", "é"),
+            (r"^a{1001}$", &"a".repeat(1001), "a"),
             // Literal text, to its end or that of the expression.
             (r"^\Q\d[\E\d$", r"\d[5", "55"),
             (r"^a\Q.b", "a.b", "axb"),
