@@ -38,6 +38,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Largest accepted frame (snapshots are sent in chunks below this).
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
+/// The size to which a new client fills its first frame with entries: one that is too large for a
+/// slow link is lost, and with it a heartbeat interval without contact.
+const FIRST_BATCH: u32 = 256 * 1024;
+
 /// Opens streams to peers.
 pub trait Connector: Clone + Send + Sync + 'static {
     /// The stream type.
@@ -404,10 +408,11 @@ impl<C, K> StreamNetworkFactory<C, K> {
     /// receiver with a lower limit of its own must take every entry that can be in the log. A peer
     /// that needs an entry over [`MAX_FRAME`] counts as unreachable.
     ///
-    /// Each request has openraft's `heartbeat_interval` to cross the link. After one that did not,
-    /// the next to that peer is at most half as large, down to one entry; after each answer it may
-    /// be twice as large as the one answered. A single entry that is too large for the interval
-    /// never arrives.
+    /// Each request has openraft's `heartbeat_interval` to cross the link. A new client fills its
+    /// first one with entries up to 256 KiB, or up to the limit if that is less. After one that did
+    /// not cross, the next to that peer is at most half as large, down to one entry; after each
+    /// answer it may be twice as large as the one answered. A single entry that is too large for
+    /// the interval never arrives.
     #[must_use]
     pub fn with_max_frame(self, max: u32) -> Self {
         Self {
@@ -428,7 +433,7 @@ where
         StreamNetwork {
             connector: self.connector.clone(),
             max_frame: self.max_frame,
-            batch: usize::try_from(self.max_frame).unwrap_or(usize::MAX),
+            batch: usize::try_from(self.max_frame.min(FIRST_BATCH)).unwrap_or(usize::MAX),
             target,
             addr: node.addr.clone(),
             sent_chunk: false,
@@ -442,8 +447,8 @@ where
 pub struct StreamNetwork<C: RaftTypeConfig, K> {
     connector: K,
     max_frame: u32,
-    /// The size to which the next frame with entries is filled: at most `max_frame`, less on a link
-    /// too slow for that.
+    /// The size to which the next frame with entries is filled: at most `max_frame`, less at first
+    /// and on a link too slow for that.
     batch: usize,
     target: C::NodeId,
     addr: String,
@@ -1285,6 +1290,29 @@ mod tests {
                 let _ = tokio::time::timeout(deadline, call).await;
             }
             assert_eq!(*sent.lock().unwrap(), [39, 1, 39]);
+        }
+    }
+
+    /// A link whose speed is not known yet gets a small frame first.
+    // req: RFT-002
+    #[tokio::test]
+    async fn the_first_frame_is_small_and_answers_raise_it_to_the_limit() {
+        const KIB: usize = 1 << 10;
+        for (max, limits) in [
+            (1024, [256, 512, 1024, 1024]),
+            (300, [256, 300, 300, 300]),
+            (100, [100, 100, 100, 100]),
+        ] {
+            let max = u32::try_from(max * KIB).unwrap();
+            let (mut net, sent) = recording(max, || AppendEntriesResponse::Success).await;
+            for limit in limits {
+                let rpc = append_of(entries(1200, KIB));
+                net.append_entries(rpc, option()).await.unwrap();
+                let (len, _) = sent.lock().unwrap().pop().unwrap();
+                let limit = limit * KIB;
+                // A frame lacks less than an entry, the next one up to three.
+                assert!((limit - 8 * KIB..=limit).contains(&len), "{len}, {limit}");
+            }
         }
     }
 
