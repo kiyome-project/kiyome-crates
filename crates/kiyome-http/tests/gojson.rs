@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)] // test-only
 
 use kiyome_http::gojson::{
-    ERR_DEPTH, ERR_VALUES, MAX_DEPTH, Node, check_scalar, decode, decode_limited, fold_eq,
+    ERR_DEPTH, ERR_VALUES, MAX_DEPTH, Node, check_scalar, decode, decode_limited, fold_eq, older,
     parse_uint, string_array, value_unmarshal,
 };
 use proptest::prelude::*;
@@ -234,6 +234,90 @@ fn scalars_fit_their_go_type() {
         value_unmarshal("array", "api.Request"),
         "json: cannot unmarshal array into Go value of type api.Request"
     );
+}
+
+// req: API-003 (the older decoder names the struct that has the field; texts
+// recorded, unsu docs/protocol/http-api.md §9.14 [f9] and
+// fixtures/api/recorded/coordinate.json)
+#[test]
+fn the_older_decoder_names_the_struct() {
+    for (body, field, go_type, kind) in [
+        ("\"80\"", "NodeService.Service.Port", "int", "string"),
+        ("80.0", "NodeService.Service.Port", "int", "number 80.0"),
+        ("8e1", "NodeService.Service.Port", "int", "number 8e1"),
+        (
+            "99999999999999999999",
+            "NodeService.Service.Port",
+            "int",
+            "number 99999999999999999999",
+        ),
+        (
+            "1",
+            "NodeService.Service.EnableTagOverride",
+            "bool",
+            "number",
+        ),
+        ("5", "RegisterRequest.Node", "string", "number"),
+        // An anonymous struct with an embedded one.
+        ("[1]", ".Alias.Node", "string", "array"),
+        ("-5", "KVTxnOp.KV.Flags", "uint64", "number -5"),
+        (
+            "\"1\"",
+            "QueryFailoverOptions.Service.Failover.NearestN",
+            "int",
+            "string",
+        ),
+        (
+            "-1",
+            "AutopilotConfiguration.MinQuorum",
+            "uint",
+            "number -1",
+        ),
+    ] {
+        let node = decode(body.as_bytes()).unwrap();
+        let want =
+            format!("json: cannot unmarshal {kind} into Go struct field {field} of type {go_type}");
+        let (struct_name, path) = field.split_once('.').unwrap();
+        assert_eq!(
+            older::check_scalar(&node, struct_name, path, go_type),
+            Err(want)
+        );
+    }
+    for body in ["-1", "70000", "null"] {
+        let node = decode(body.as_bytes()).unwrap();
+        let port = older::check_scalar(&node, "NodeService", "Service.Port", "int");
+        assert_eq!(port, Ok(()), "{body}");
+    }
+    // A map's value and a list's element: neither key nor index.
+    assert_eq!(
+        older::unmarshal("number", "RegisterRequest", "NodeMeta", "string"),
+        "json: cannot unmarshal number into Go struct field RegisterRequest.NodeMeta of type string"
+    );
+    assert_eq!(
+        older::unmarshal("string", "", "Alias.ServiceChecks", "structs.ServiceCheck"),
+        "json: cannot unmarshal string into Go struct field .Alias.ServiceChecks of type structs.ServiceCheck"
+    );
+}
+
+// req: API-003 (a list of strings under the older decoder; the text of a
+// list recorded as above, that of an element by the rule for ServiceChecks)
+#[test]
+fn a_string_list_under_the_older_decoder() {
+    let read = |body: &str| {
+        older::string_array(
+            decode(body.as_bytes()).unwrap(),
+            "NodeService",
+            "Service.Tags",
+        )
+    };
+    let error = |kind: &str, go_type: &str| {
+        Err(format!(
+            "json: cannot unmarshal {kind} into Go struct field NodeService.Service.Tags of type {go_type}"
+        ))
+    };
+    assert_eq!(read(r#"["a", null]"#), Ok(vec!["a".into(), String::new()]));
+    assert_eq!(read("\"a\""), error("string", "[]string"));
+    assert_eq!(read(r#"["a", 1]"#), error("number", "string"));
 }
 
 // req: API-003 (digits only, with the texts of Go's strconv)

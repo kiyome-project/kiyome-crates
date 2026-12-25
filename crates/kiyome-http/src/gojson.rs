@@ -15,7 +15,7 @@
 //! run. [`unmarshal`] names no struct and [`element_unmarshal`] gives the
 //! element's index, as recorded in ronin's `docs/protocol/http-api.md`; the
 //! older decoder writes `Go struct field Request.Items of type string` for
-//! both. [`ERR_EMPTY`],
+//! both: [`older`] has its forms. [`ERR_EMPTY`],
 //! [`ERR_VALUES`] and [`MAX_DEPTH`] are not Go's.
 
 /// The text of an empty body. Go's decoder says `EOF`: a server that
@@ -378,7 +378,7 @@ fn flush(bytes: &mut Vec<u8>, out: &mut Vec<u16>) {
 /// `field` (a dotted path) of `go_type`.
 #[must_use]
 pub fn unmarshal(kind: &str, field: &str, go_type: &str) -> String {
-    format!("json: cannot unmarshal {kind} into Go struct field .{field} of type {go_type}")
+    older::unmarshal(kind, "", field, go_type)
 }
 
 /// Go's text for a body of `kind` that does not fit the whole request,
@@ -403,6 +403,20 @@ pub fn element_unmarshal(kind: &str, field: &str, index: usize, go_type: &str) -
 /// Go's type error for a value that is no array ([`unmarshal`]) or an
 /// element that is no string ([`element_unmarshal`]).
 pub fn string_array(node: Node, field: &str) -> Result<Vec<String>, String> {
+    strings(
+        node,
+        |kind| unmarshal(kind, field, "[]string"),
+        |kind, i| element_unmarshal(kind, field, i, "string"),
+    )
+}
+
+/// [`string_array`] with the texts of a value that is no array and of an
+/// element that is no string, by kind and index.
+fn strings(
+    node: Node,
+    no_array: impl Fn(&str) -> String,
+    no_string: impl Fn(&str, usize) -> String,
+) -> Result<Vec<String>, String> {
     match node {
         Node::Null => Ok(Vec::new()),
         Node::Array(items) => items
@@ -411,15 +425,15 @@ pub fn string_array(node: Node, field: &str) -> Result<Vec<String>, String> {
             .map(|(i, item)| match item {
                 Node::String(s) => Ok(s),
                 Node::Null => Ok(String::new()),
-                other => Err(element_unmarshal(other.kind(), field, i, "string")),
+                other => Err(no_string(other.kind(), i)),
             })
             .collect(),
-        other => Err(unmarshal(other.kind(), field, "[]string")),
+        other => Err(no_array(other.kind())),
     }
 }
 
 /// Checks a body value Go decodes into the struct field `field` of
-/// `go_type` (`string`, `bool`, `uint`, `uint64`, `int64`); `null` fits
+/// `go_type` (`string`, `bool`, `int`, `uint`, `uint64`, `int64`); `null` fits
 /// any. A number must fit a numeric type, and Go names it in the error
 /// (`number -1`), at full length: the text is for the client, not for a log
 /// (SEC-004).
@@ -427,20 +441,7 @@ pub fn string_array(node: Node, field: &str) -> Result<Vec<String>, String> {
 /// # Errors
 /// Go's type error ([`unmarshal`]).
 pub fn check_scalar(node: &Node, field: &str, go_type: &str) -> Result<(), String> {
-    let numeric = matches!(go_type, "uint" | "uint64" | "int64");
-    let fits = match (node, go_type) {
-        (Node::Null, _) | (Node::String(_), "string") | (Node::Bool(_), "bool") => true,
-        (Node::Number(n), "uint" | "uint64") => n.parse::<u64>().is_ok(),
-        (Node::Number(n), "int64") => n.parse::<i64>().is_ok(),
-        _ => false,
-    };
-    if fits {
-        return Ok(());
-    }
-    Err(match node {
-        Node::Number(n) if numeric => unmarshal(&format!("number {n}"), field, go_type),
-        other => unmarshal(other.kind(), field, go_type),
-    })
+    older::check_scalar(node, "", field, go_type)
 }
 
 /// `s` as Go's `strconv.ParseUint(s, 10, 64)` reads it: decimal digits
@@ -480,4 +481,74 @@ pub fn fold_eq(a: &str, b: &str) -> bool {
             .collect()
     };
     fold(a) == fold(b)
+}
+
+/// The type errors of the decoder before Go 1.27, as recorded in unsu's
+/// `docs/protocol/http-api.md` §9.14 (Go 1.26). [`value_unmarshal`] is the same
+/// for both.
+///
+/// Each function takes the name of the Go struct that has the field, `""` for an
+/// anonymous one, and the whole path from the body's outermost value: `NodeService`
+/// and `Service.Port` for `NodeService.Service.Port`. The struct is the innermost
+/// one, not the one the path starts from. An embedded struct is part of the path
+/// only: `.Alias.Node` is a field of an anonymous struct with an embedded one.
+///
+/// The recorded paths have neither the index of a list's element nor the key of a
+/// map's value: a wrong element has the text of its field, with the element's type
+/// (`.Alias.ServiceChecks of type structs.ServiceCheck`). Not recorded are a wrong
+/// element in a list of strings ([`string_array`](older::string_array) uses that
+/// rule), and what is nested deeper: a field of a struct in a list or a map that is
+/// itself a field, a list in a list or in a map. There the caller has to know the
+/// path.
+pub mod older {
+    use super::Node;
+
+    /// Go's text for a value of `kind` that does not fit `go_type`, the type
+    /// of the field at `path` or of its element.
+    #[must_use]
+    pub fn unmarshal(kind: &str, struct_name: &str, path: &str, go_type: &str) -> String {
+        format!(
+            "json: cannot unmarshal {kind} into Go struct field {struct_name}.{path} of type {go_type}"
+        )
+    }
+
+    /// [`string_array`](super::string_array) with this decoder's texts.
+    ///
+    /// # Errors
+    /// Go's type error ([`unmarshal`]).
+    pub fn string_array(node: Node, struct_name: &str, path: &str) -> Result<Vec<String>, String> {
+        super::strings(
+            node,
+            |kind| unmarshal(kind, struct_name, path, "[]string"),
+            |kind, _| unmarshal(kind, struct_name, path, "string"),
+        )
+    }
+
+    /// [`check_scalar`](super::check_scalar) with this decoder's texts.
+    ///
+    /// # Errors
+    /// Go's type error ([`unmarshal`]).
+    pub fn check_scalar(
+        node: &Node,
+        struct_name: &str,
+        path: &str,
+        go_type: &str,
+    ) -> Result<(), String> {
+        let numeric = matches!(go_type, "int" | "uint" | "uint64" | "int64");
+        let fits = match (node, go_type) {
+            (Node::Null, _) | (Node::String(_), "string") | (Node::Bool(_), "bool") => true,
+            (Node::Number(n), "uint" | "uint64") => n.parse::<u64>().is_ok(),
+            (Node::Number(n), "int" | "int64") => n.parse::<i64>().is_ok(),
+            _ => false,
+        };
+        if fits {
+            return Ok(());
+        }
+        Err(match node {
+            Node::Number(n) if numeric => {
+                unmarshal(&format!("number {n}"), struct_name, path, go_type)
+            }
+            other => unmarshal(other.kind(), struct_name, path, go_type),
+        })
+    }
 }
