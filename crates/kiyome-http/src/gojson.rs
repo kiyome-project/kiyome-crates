@@ -9,10 +9,13 @@
 //! string's lone surrogates and invalid UTF-8 become U+FFFD (one for a
 //! sequence cut short, where Go writes one for each of its bytes).
 //!
-//! Go's texts depend on its version. The syntax errors here are those of Go
-//! up to 1.26. [`unmarshal`] names no struct and [`element_unmarshal`] gives
-//! the element's index, as observed on one server; Go 1.26 writes `Go struct
-//! field Request.Items of type string` for both. [`ERR_EMPTY`] and
+//! Go's texts depend on its version. The syntax errors here are those of the
+//! decoder before Go 1.27, compared with Go 1.27.2 built with
+//! `GOEXPERIMENT=nojsonv2`, which brings that decoder back; no older Go was
+//! run. [`unmarshal`] names no struct and [`element_unmarshal`] gives the
+//! element's index, as recorded in ronin's `docs/protocol/http-api.md`; the
+//! older decoder writes `Go struct field Request.Items of type string` for
+//! both. [`ERR_EMPTY`] and
 //! [`MAX_DEPTH`] are not Go's.
 
 /// The text of an empty body. Go's decoder says `EOF`: a server that
@@ -29,8 +32,9 @@ pub const MAX_DEPTH: usize = 1000;
 /// The text of a body nested deeper than [`MAX_DEPTH`].
 pub const ERR_DEPTH: &str = "exceeded max depth";
 
-/// A JSON value as the decoder saw it. Its `Debug` hides strings and
-/// numbers (a body's values may be secrets, SEC-004).
+/// A JSON value as the decoder saw it. Its `Debug` hides the values, which
+/// may be secrets (SEC-004), but shows the keys of objects: do not log a body
+/// whose keys are a user's.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     /// `null`.
@@ -100,6 +104,9 @@ fn invalid(c: u8, context: &str) -> String {
 }
 
 /// Reads the first JSON value of `body` as Go's decoder does.
+///
+/// There is no limit on elements: the [`Node`] takes up to about 50 times
+/// the size of `body` (`[[0],[0],…]`), so the caller has to cap the body.
 ///
 /// # Errors
 /// [`ERR_EMPTY`] for a body of whitespace only, [`ERR_EOF`] for one that
@@ -349,7 +356,7 @@ pub fn value_unmarshal(kind: &str, go_type: &str) -> String {
 
 /// Go's text for an element of `kind` at `index` (zero-based) of the
 /// array field `field` whose elements are `go_type`: the path has no "Go
-/// struct field" (observed; `.Items.1`).
+/// struct field" (`.Items.1`; ronin's `docs/protocol/http-api.md`).
 #[must_use]
 pub fn element_unmarshal(kind: &str, field: &str, index: usize, go_type: &str) -> String {
     format!("json: cannot unmarshal {kind} into .{field}.{index} of type {go_type}")
@@ -380,7 +387,8 @@ pub fn string_array(node: Node, field: &str) -> Result<Vec<String>, String> {
 /// Checks a body value Go decodes into the struct field `field` of
 /// `go_type` (`string`, `bool`, `uint`, `uint64`, `int64`); `null` fits
 /// any. A number must fit a numeric type, and Go names it in the error
-/// (`number -1`).
+/// (`number -1`), at full length: the text is for the client, not for a log
+/// (SEC-004).
 ///
 /// # Errors
 /// Go's type error ([`unmarshal`]).
@@ -406,7 +414,8 @@ pub fn check_scalar(node: &Node, field: &str, go_type: &str) -> Result<(), Strin
 ///
 /// # Errors
 /// Go's text: `strconv.ParseUint: parsing "<s>": invalid syntax`, or
-/// `value out of range` for digits beyond u64.
+/// `value out of range` for digits beyond u64. It holds all of `s`, so it is
+/// for the client, not for a log (SEC-004).
 pub fn parse_uint(s: &str) -> Result<u64, String> {
     let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let reason = if digits {
