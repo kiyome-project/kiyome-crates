@@ -20,6 +20,8 @@ use kiyome_raft::network::{
 };
 use kiyome_raft::respond;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 
 const PORT: u16 = 9000;
 const NODES: [u64; 3] = [1, 2, 3];
@@ -133,6 +135,8 @@ struct Received {
     /// How many of the next connections are closed unread, and how many were.
     refuse: usize,
     refused: usize,
+    /// How many bytes of an `AppendEntries` frame cross the link in a millisecond; 0: no limit.
+    bytes_per_ms: usize,
 }
 
 type Frames = Arc<Mutex<Received>>;
@@ -194,7 +198,18 @@ async fn serve_counted(
     match &envelope.request {
         Request::Append(rpc) if !rpc.entries.is_empty() => {
             let len = frame_len(&envelope)?;
-            frames.lock().unwrap().appends.push(len);
+            let rate = {
+                let mut received = frames.lock().unwrap();
+                received.appends.push(len);
+                received.bytes_per_ms
+            };
+            if let Some(ms) = len.checked_div(rate) {
+                let crossing = Duration::from_millis(ms.try_into().unwrap());
+                // The sender writes nothing more: a read ends only when it has given up.
+                if timeout(crossing, stream.read_u8()).await.is_ok() {
+                    return Ok(());
+                }
+            }
         }
         Request::Snapshot(rpc) => {
             let chunk = (turmoil::elapsed(), rpc.offset);
@@ -774,4 +789,46 @@ fn a_restarted_group_commits_past_an_entry_over_the_frame_limit() {
         Ok(())
     });
     second.run().unwrap();
+}
+
+/// One request has a heartbeat interval to cross the link: here 50 KiB, and the backlog is ten
+/// times that.
+// req: RFT-002, RFT-007
+#[test]
+fn a_backlog_crosses_a_link_too_slow_for_one_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::default();
+    let n3 = Frames::default();
+    n3.lock().unwrap().bytes_per_ms = 1 << 10;
+    let mut sim = quick_sim();
+    for id in NODES {
+        let frames = (id == 3).then_some(&n3);
+        add_node_with(
+            &mut sim,
+            &cluster,
+            dir.path(),
+            id,
+            config(None),
+            MAX_FRAME,
+            frames,
+        );
+    }
+    let c = cluster.clone();
+    sim.client("test", async move {
+        initialize(&c).await?;
+        let rest = [1, 2];
+        for other in rest {
+            turmoil::partition(host(3), host(other));
+        }
+        let value = "x".repeat(10 << 10);
+        for i in 0..50 {
+            write(&c, &rest, &format!("k{i}"), &value).await?;
+        }
+        for other in rest {
+            turmoil::repair(host(3), host(other));
+        }
+        let expected = (0..50).map(|i| (format!("k{i}"), value.clone())).collect();
+        converged(&c, &NODES, &expected).await
+    });
+    sim.run().unwrap();
 }
