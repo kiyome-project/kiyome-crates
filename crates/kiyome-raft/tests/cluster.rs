@@ -722,3 +722,56 @@ fn large_entries_replicate_under_the_frame_limit() {
     });
     sim.run().unwrap();
 }
+
+/// A log can hold an entry over the frame limit when the limit was lowered. A leader elected since
+/// sends it again to followers that hold it, before it knows that they do.
+// req: RFT-002, RFT-003
+#[test]
+fn a_restarted_group_commits_past_an_entry_over_the_frame_limit() {
+    const FRAME: u32 = 4 << 10;
+    let dir = tempfile::tempdir().unwrap();
+    let value = "x".repeat(100 << 10);
+    let mut data = expected([0, 2]);
+    data.insert("k1".into(), value.clone());
+
+    let cluster = Cluster::default();
+    let mut first = sim();
+    for id in NODES {
+        add_node(&mut first, &cluster, dir.path(), id, None);
+    }
+    let (c, all) = (cluster, data.clone());
+    first.client("test", async move {
+        initialize(&c).await?;
+        write(&c, &NODES, "k0", "v0").await?;
+        write(&c, &NODES, "k1", &value).await?;
+        write(&c, &NODES, "k2", "v2").await?;
+        converged(&c, &NODES, &all).await
+    });
+    first.run().unwrap();
+    drop(first);
+
+    // All three start again from their files, under the lower limit.
+    let (cluster, frames) = (Cluster::default(), Frames::default());
+    let mut second = sim();
+    for id in NODES {
+        add_node_with(
+            &mut second,
+            &cluster,
+            dir.path(),
+            id,
+            config(None),
+            FRAME,
+            Some(&frames),
+        );
+    }
+    let received = Arc::clone(&frames);
+    second.client("test", async move {
+        write(&cluster, &NODES, "k3", "v3").await?;
+        data.insert("k3".into(), "v3".into());
+        converged(&cluster, &NODES, &data).await?;
+        let appends = &received.lock().unwrap().appends;
+        assert!(appends.iter().any(|n| *n > 100 << 10), "{appends:?}");
+        Ok(())
+    });
+    second.run().unwrap();
+}
