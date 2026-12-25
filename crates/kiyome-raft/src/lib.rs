@@ -14,9 +14,11 @@
 //! A voter that comes back empty, or without the end of its log, is refilled by its leader, also by
 //! one that ran on meanwhile (openraft's feature `loosen-follower-log-revert`; ruling: M4d-Q120).
 //! openraft logs a warning through `tracing`, and nothing else tells of the loss: a program without
-//! a subscriber does not learn of it. With six voters or more, if that voter then dies before its
-//! refill and just a majority is left, nothing is committed until a missing voter returns or
-//! another leader is elected.
+//! a subscriber does not learn of it. The warning can be missing too. It comes from a leader that
+//! saw what the voter held and asks for it again. A leader elected since never saw it, and one that
+//! has already purged its log past that point can send its snapshot without asking. With six voters
+//! or more, if that voter then dies before its refill and just a majority is left, nothing is
+//! committed until a missing voter returns or another leader is elected.
 //!
 //! That does not make it safe to use a node ID again. The server has forgotten its vote, so it can
 //! vote twice in one term. It has also forgotten entries that it had confirmed: they count as
