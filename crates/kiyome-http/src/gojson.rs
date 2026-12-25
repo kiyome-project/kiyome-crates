@@ -27,6 +27,9 @@ pub const ERR_EOF: &str = "unexpected EOF";
 
 /// The deepest nesting of arrays and objects read: deeper bodies are
 /// refused before they exhaust the stack. Go's own limit is 10,000.
+///
+/// Reading objects nested this deep takes 288 KiB of stack in a release build,
+/// and 1856 KiB in a debug build, which needs a thread with 2 MiB for it.
 pub const MAX_DEPTH: usize = 1000;
 
 /// The text of a body nested deeper than [`MAX_DEPTH`].
@@ -120,8 +123,10 @@ pub fn decode(body: &[u8]) -> Result<Node, String> {
 /// depth.
 ///
 /// Measured on 64 bits, without what the allocator adds: up to 64 times the
-/// size of `body`, as [`decode`], but beside the texts no more than 224 bytes
-/// for each of `max_values` (`{"":{"":…}}`).
+/// size of `body`, as [`decode`], but no more than 224 bytes for each of
+/// `max_values` (`{"":{"":…}}`) and 9 times the size of `body` for the texts (one
+/// long string that is not UTF-8). A text is one value however long it is, so
+/// the caller still has to cap the body.
 ///
 /// # Errors
 /// As [`decode`], and [`ERR_VALUES`] for one value more, before anything of
@@ -429,19 +434,18 @@ fn strings(
 }
 
 /// Checks a body value Go decodes into the struct field `field` of
-/// `go_type` (`string`, `bool`, `int`, `uint`, `uint64`, `int64`, `float64`,
-/// `time.Duration`); `null` fits any. A number must fit a numeric type, and Go
-/// names it in the error (`number -1`), at full length: the text is for the
-/// client, not for a log (SEC-004).
+/// `go_type` (`string`, `bool`, `int`, `uint`, `uint64`, `int64`, `float64`);
+/// `null` fits any. A number must fit a numeric type, and Go names it in the
+/// error (`number -1`), at full length: the text is for the client, not for a
+/// log (SEC-004).
 ///
-/// `time.Duration` is one that is sent as a Go duration or as whole
-/// nanoseconds; one that is sent as a string only is a `string`. That another
-/// value of it has a type error like the numbers' is not recorded, nor is the
-/// text of a `float64` out of range.
+/// No other `go_type` works: nothing but `null` fits it, not even a string for
+/// a named string type (`types.NodeID`). Such a type is the caller's to check,
+/// with [`unmarshal`] for the text. So is a duration: what a server takes for
+/// one differs by field.
 ///
 /// # Errors
-/// Go's type error ([`unmarshal`]); for a string that is no duration the text
-/// of [`parse_go_signed`](kiyome_gotypes::duration::parse_go_signed).
+/// Go's type error ([`unmarshal`]).
 pub fn check_scalar(node: &Node, field: &str, go_type: &str) -> Result<(), String> {
     older::check_scalar(node, "", field, go_type)
 }
@@ -486,7 +490,7 @@ pub fn fold_eq(a: &str, b: &str) -> bool {
 }
 
 /// The type errors of the decoder before Go 1.27, as recorded in unsu's
-/// `docs/protocol/http-api.md` §9.14 (Go 1.26). [`value_unmarshal`] is the same
+/// `docs/protocol/http-api.md` §9.14 and §9.19 (Go 1.26). [`value_unmarshal`] is the same
 /// for both.
 ///
 /// Each function takes the name of the Go struct that has the field, `""` for an
@@ -495,16 +499,14 @@ pub fn fold_eq(a: &str, b: &str) -> bool {
 /// one, not the one the path starts from. An embedded struct is part of the path
 /// only: `.Alias.Node` is a field of an anonymous struct with an embedded one.
 ///
-/// The recorded paths have neither the index of a list's element nor the key of a
-/// map's value: a wrong element has the text of its field, with the element's type
-/// (`.Alias.ServiceChecks of type structs.ServiceCheck`). Not recorded are a wrong
-/// element in a list of strings ([`string_array`](older::string_array) uses that
-/// rule), and what is nested deeper: a field of a struct in a list or a map that is
-/// itself a field, a list in a list or in a map. There the caller has to know the
-/// path.
+/// The path has neither the index of a list's element nor the key of a map's
+/// value, at any depth: `Checks[0].Name` is `HealthCheck` and `Checks.Name`. A
+/// wrong element or value has the text of its field with its own type
+/// (`.Alias.ServiceChecks of type structs.ServiceCheck`).
+///
+/// A type with a name is printed with it (`[]types.CheckID`): `string_array` is
+/// for `[]string` alone, and `check_scalar` for the types it lists.
 pub mod older {
-    use kiyome_gotypes::duration::parse_go_signed;
-
     use super::Node;
 
     /// Go's text for a value of `kind` that does not fit `go_type`, the type
@@ -531,24 +533,18 @@ pub mod older {
     /// [`check_scalar`](super::check_scalar) with this decoder's texts.
     ///
     /// # Errors
-    /// Go's type error ([`unmarshal`]), or that of the duration.
+    /// Go's type error ([`unmarshal`]).
     pub fn check_scalar(
         node: &Node,
         struct_name: &str,
         path: &str,
         go_type: &str,
     ) -> Result<(), String> {
-        if let (Node::String(s), "time.Duration") = (node, go_type) {
-            return parse_go_signed(s).map(drop);
-        }
-        let numeric = matches!(
-            go_type,
-            "int" | "uint" | "uint64" | "int64" | "float64" | "time.Duration"
-        );
+        let numeric = matches!(go_type, "int" | "uint" | "uint64" | "int64" | "float64");
         let fits = match (node, go_type) {
             (Node::Null, _) | (Node::String(_), "string") | (Node::Bool(_), "bool") => true,
             (Node::Number(n), "uint" | "uint64") => n.parse::<u64>().is_ok(),
-            (Node::Number(n), "int" | "int64" | "time.Duration") => n.parse::<i64>().is_ok(),
+            (Node::Number(n), "int" | "int64") => n.parse::<i64>().is_ok(),
             (Node::Number(n), "float64") => n.parse::<f64>().is_ok_and(f64::is_finite),
             _ => false,
         };

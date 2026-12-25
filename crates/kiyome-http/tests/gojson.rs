@@ -319,21 +319,69 @@ fn the_older_decoder_names_the_struct() {
         let port = older::check_scalar(&node, "NodeService", "Service.Port", "int");
         assert_eq!(port, Ok(()), "{body}");
     }
-    // A map's value and a list's element: neither key nor index.
-    assert_eq!(
-        older::unmarshal("number", "RegisterRequest", "NodeMeta", "string"),
-        "json: cannot unmarshal number into Go struct field RegisterRequest.NodeMeta of type string"
-    );
-    assert_eq!(
-        older::unmarshal("string", "", "Alias.ServiceChecks", "structs.ServiceCheck"),
-        "json: cannot unmarshal string into Go struct field .Alias.ServiceChecks of type structs.ServiceCheck"
-    );
 }
 
-// req: API-003 (floats and durations as unsu docs/protocol/http-api.md §9.14
-// lists them)
+// req: API-003 (lists and maps under the older decoder: neither index nor key,
+// at any depth; recorded, unsu docs/protocol/http-api.md §9.19 [w2])
 #[test]
-fn floats_and_durations() {
+fn the_older_decoder_leaves_out_indexes_and_keys() {
+    for (kind, struct_name, path, go_type, want) in [
+        (
+            "number",
+            "RegisterRequest",
+            "NodeMeta",
+            "string",
+            "number into Go struct field RegisterRequest.NodeMeta of type string",
+        ),
+        (
+            "string",
+            "",
+            "Alias.ServiceChecks",
+            "structs.ServiceCheck",
+            "string into Go struct field .Alias.ServiceChecks of type structs.ServiceCheck",
+        ),
+        // `lan.Port` of a map of structs, then `lan` itself.
+        (
+            "string",
+            "ServiceAddress",
+            "Service.TaggedAddresses.Port",
+            "int",
+            "string into Go struct field ServiceAddress.Service.TaggedAddresses.Port of type int",
+        ),
+        (
+            "number",
+            "NodeService",
+            "Service.TaggedAddresses",
+            "structs.ServiceAddress",
+            "number into Go struct field NodeService.Service.TaggedAddresses of type structs.ServiceAddress",
+        ),
+        // A list in a map, then an element of it.
+        (
+            "string",
+            "HealthCheck",
+            "Check.Definition.Alias.Header",
+            "[]string",
+            "string into Go struct field HealthCheck.Check.Definition.Alias.Header of type []string",
+        ),
+        (
+            "number",
+            "HealthCheck",
+            "Check.Definition.Alias.Header",
+            "string",
+            "number into Go struct field HealthCheck.Check.Definition.Alias.Header of type string",
+        ),
+    ] {
+        assert_eq!(
+            older::unmarshal(kind, struct_name, path, go_type),
+            format!("json: cannot unmarshal {want}")
+        );
+    }
+}
+
+// req: API-003 (floats, as unsu docs/protocol/http-api.md §9.14 and §9.22
+// record them; types that `check_scalar` does not know)
+#[test]
+fn floats_and_other_types() {
     let check = |body: &str, struct_name: &str, path: &str, go_type: &str| {
         older::check_scalar(
             &decode(body.as_bytes()).unwrap(),
@@ -352,36 +400,17 @@ fn floats_and_durations() {
         assert_eq!(float(body), Ok(()), "{body}");
     }
     assert_eq!(float("\"1\""), error("string"));
-    // Not recorded: Go's docs have a number that overflows as a type error.
     assert_eq!(float("-1e999"), error("number -1e999"));
+    assert_eq!(
+        check("1e400", "NodeService", "Service.Proxy.Alias.Config", "float64"),
+        Err("json: cannot unmarshal number 1e400 into Go struct field NodeService.Service.Proxy.Alias.Config of type float64".into())
+    );
 
-    // A string or nanoseconds.
-    let (struct_name, path) = ("AutopilotConfiguration", "LastContactThreshold");
-    let duration = |body| check(body, struct_name, path, "time.Duration");
-    for body in [
-        "\"1s\"",
-        "\"-1s\"",
-        "\"0\"",
-        "5",
-        "-1",
-        "1000000000",
-        "null",
-    ] {
-        assert_eq!(duration(body), Ok(()), "{body}");
+    // A duration is no scalar type: the caller has its rule.
+    for body in ["5", "\"1s\""] {
+        assert!(check(body, "", "Interval", "time.Duration").is_err());
     }
-    for (body, want) in [
-        ("\"5\"", "time: missing unit in duration \"5\""),
-        ("\"\"", "time: invalid duration \"\""),
-        ("\"abc\"", "time: invalid duration \"abc\""),
-    ] {
-        assert_eq!(duration(body), Err(want.to_owned()), "{body}");
-    }
-    // Not recorded: the rule of the other types.
-    for (body, kind) in [("1.5", "number 1.5"), ("true", "bool")] {
-        let want = older::unmarshal(kind, struct_name, path, "time.Duration");
-        assert_eq!(duration(body), Err(want), "{body}");
-    }
-    // A string only: any string fits, a number does not.
+    // One that is a string only: any string fits, a number does not.
     assert_eq!(check("\"15\"", "", "Alias.TTL", "string"), Ok(()));
     assert_eq!(
         check("15", "", "Alias.TTL", "string"),
@@ -389,8 +418,8 @@ fn floats_and_durations() {
     );
 }
 
-// req: API-003 (a list of strings under the older decoder; the text of a
-// list recorded as above, that of an element by the rule for ServiceChecks)
+// req: API-003 (a list of strings under the older decoder; recorded,
+// unsu docs/protocol/http-api.md §9.14 and §9.19)
 #[test]
 fn a_string_list_under_the_older_decoder() {
     let read = |body: &str| {
