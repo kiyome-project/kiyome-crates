@@ -4,7 +4,8 @@
 //!
 //! Go → Rust:
 //! - `string`, `bool`, sized integers and floats map directly; `int`/`uint`
-//!   are 64-bit; `time.Duration` is `i64` nanoseconds;
+//!   are 64-bit; `time.Duration` is `i64` nanoseconds, which a field with
+//!   `json = "duration"` writes as text (`1m30s`) in JSON;
 //! - `time.Time` → `GoTime`, `[]byte` → `Bytes`, `net.IP` → `Option<IpBytes>`,
 //!   `interface{}` and undocumented external types → `Opaque`;
 //! - `*T` → `Option<T>` (`Option<Box<T>>` for structs): nil is `None`;
@@ -233,6 +234,9 @@ fn emit_struct(
         if let Some(only) = &f.only {
             notes.push(format!("{only} only"));
         }
+        if f.json.is_some() {
+            notes.push("a duration string in JSON".into());
+        }
         w!(out, "    /// {}.", doc(&notes.join("; ")));
         w!(out, "    #[serde(rename = {wire:?})]");
         w!(out, "    pub {ident}: {ty},");
@@ -243,7 +247,8 @@ fn emit_struct(
         .iter()
         .map(|(_, ident, _, f)| write_condition(ident, f))
         .collect();
-    let needs_format = conditions.iter().flatten().any(|c| c.contains("json"));
+    let needs_format = conditions.iter().flatten().any(|c| c.contains("json"))
+        || rows.iter().any(|(.., f)| f.json.is_some());
     w!(out, "impl Serialize for {name} {{");
     w!(
         out,
@@ -258,8 +263,8 @@ fn emit_struct(
         "        let {st} = s.serialize_struct({name:?}, {})?;",
         rows.len()
     );
-    for ((wire, ident, ..), condition) in rows.iter().zip(conditions) {
-        let write = format!("st.serialize_field({wire:?}, &self.{ident})?;");
+    for ((wire, ident, _, f), condition) in rows.iter().zip(conditions) {
+        let write = write_field(wire, ident, f);
         match condition {
             None => {
                 w!(out, "        {write}");
@@ -287,6 +292,16 @@ fn emit_struct(
     }
     w!(out, "}}\n");
     Ok(())
+}
+
+/// The statement that writes the field.
+fn write_field(wire: &str, ident: &str, f: &Field) -> String {
+    let write = format!("st.serialize_field({wire:?}, &self.{ident})?;");
+    if f.json.is_none() {
+        return write;
+    }
+    let text = format!("kiyome_gotypes::duration::format_go_signed(self.{ident})");
+    format!("if json {{ st.serialize_field({wire:?}, &{text})?; }} else {{ {write} }}")
 }
 
 /// When `Serialize` writes the field: its format (`only`) and, for
@@ -588,6 +603,7 @@ mod tests {
             skip: false,
             only: None,
             omitempty_in: omitempty_in.map(Into::into),
+            json: None,
             evidence: None,
         };
         let (lock, items) = (field("Lock", Some("json")), field("Items", Some("msgpack")));
@@ -635,6 +651,60 @@ mod tests {
             ),
             None
         );
+    }
+
+    // req: WIRE-007
+    #[test]
+    fn a_json_duration_is_text_in_json_only() {
+        let field = |wire: &str, json: Option<&str>| Field {
+            name: Some(wire.into()),
+            wire: Some(wire.into()),
+            ty: "time.Duration".into(),
+            omitempty: false,
+            embedded: false,
+            skip: false,
+            only: None,
+            omitempty_in: None,
+            json: json.map(Into::into),
+            evidence: None,
+        };
+        let code = |fields: &[&Field]| {
+            let mut out = String::new();
+            emit_struct(
+                &mut out,
+                &Mapper::new(&Schema::default()),
+                "V",
+                None,
+                fields,
+            )
+            .unwrap();
+            out
+        };
+        let (wait, ttl) = (field("Wait", Some("duration")), field("TTL", None));
+        let out = code(&[&wait, &ttl]);
+        for expected in [
+            "Wire key `Wait`, Go type `time.Duration`; a duration string in JSON.",
+            "    pub wait: i64,",
+            "        let json = s.is_human_readable();",
+            "        if json { st.serialize_field(\"Wait\", &kiyome_gotypes::duration::format_go_signed(self.wait))?; } \
+             else { st.serialize_field(\"Wait\", &self.wait)?; }",
+            "        st.serialize_field(\"TTL\", &self.ttl)?;",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in {out}");
+        }
+        // With omitempty it is left out as before.
+        let optional = Field {
+            omitempty: true,
+            ..field("Wait", Some("duration"))
+        };
+        let out = code(&[&optional]);
+        assert!(
+            out.contains("if !self.wait.is_go_zero() { if json {"),
+            "{out}"
+        );
+        rustfmt(&out).unwrap();
+        // Without the option nothing asks for the format.
+        assert!(!code(&[&ttl]).contains("json"));
     }
 
     #[test]
