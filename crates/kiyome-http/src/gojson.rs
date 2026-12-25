@@ -433,13 +433,19 @@ fn strings(
 }
 
 /// Checks a body value Go decodes into the struct field `field` of
-/// `go_type` (`string`, `bool`, `int`, `uint`, `uint64`, `int64`); `null` fits
-/// any. A number must fit a numeric type, and Go names it in the error
-/// (`number -1`), at full length: the text is for the client, not for a log
-/// (SEC-004).
+/// `go_type` (`string`, `bool`, `int`, `uint`, `uint64`, `int64`, `float64`,
+/// `time.Duration`); `null` fits any. A number must fit a numeric type, and Go
+/// names it in the error (`number -1`), at full length: the text is for the
+/// client, not for a log (SEC-004).
+///
+/// `time.Duration` is one that is sent as a Go duration or as whole
+/// nanoseconds; one that is sent as a string only is a `string`. That another
+/// value of it has a type error like the numbers' is not recorded, nor is the
+/// text of a `float64` out of range.
 ///
 /// # Errors
-/// Go's type error ([`unmarshal`]).
+/// Go's type error ([`unmarshal`]); for a string that is no duration the text
+/// of [`parse_go_signed`](kiyome_gotypes::duration::parse_go_signed).
 pub fn check_scalar(node: &Node, field: &str, go_type: &str) -> Result<(), String> {
     older::check_scalar(node, "", field, go_type)
 }
@@ -501,6 +507,8 @@ pub fn fold_eq(a: &str, b: &str) -> bool {
 /// itself a field, a list in a list or in a map. There the caller has to know the
 /// path.
 pub mod older {
+    use kiyome_gotypes::duration::parse_go_signed;
+
     use super::Node;
 
     /// Go's text for a value of `kind` that does not fit `go_type`, the type
@@ -527,18 +535,25 @@ pub mod older {
     /// [`check_scalar`](super::check_scalar) with this decoder's texts.
     ///
     /// # Errors
-    /// Go's type error ([`unmarshal`]).
+    /// Go's type error ([`unmarshal`]), or that of the duration.
     pub fn check_scalar(
         node: &Node,
         struct_name: &str,
         path: &str,
         go_type: &str,
     ) -> Result<(), String> {
-        let numeric = matches!(go_type, "int" | "uint" | "uint64" | "int64");
+        if let (Node::String(s), "time.Duration") = (node, go_type) {
+            return parse_go_signed(s).map(drop);
+        }
+        let numeric = matches!(
+            go_type,
+            "int" | "uint" | "uint64" | "int64" | "float64" | "time.Duration"
+        );
         let fits = match (node, go_type) {
             (Node::Null, _) | (Node::String(_), "string") | (Node::Bool(_), "bool") => true,
             (Node::Number(n), "uint" | "uint64") => n.parse::<u64>().is_ok(),
-            (Node::Number(n), "int" | "int64") => n.parse::<i64>().is_ok(),
+            (Node::Number(n), "int" | "int64" | "time.Duration") => n.parse::<i64>().is_ok(),
+            (Node::Number(n), "float64") => n.parse::<f64>().is_ok_and(f64::is_finite),
             _ => false,
         };
         if fits {

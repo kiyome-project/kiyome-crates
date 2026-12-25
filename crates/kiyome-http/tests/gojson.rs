@@ -299,6 +299,65 @@ fn the_older_decoder_names_the_struct() {
     );
 }
 
+// req: API-003 (floats and durations as unsu docs/protocol/http-api.md §9.14
+// lists them)
+#[test]
+fn floats_and_durations() {
+    let check = |body: &str, struct_name: &str, path: &str, go_type: &str| {
+        older::check_scalar(
+            &decode(body.as_bytes()).unwrap(),
+            struct_name,
+            path,
+            go_type,
+        )
+    };
+    let error = |kind: &str| {
+        Err(format!(
+            "json: cannot unmarshal {kind} into Go struct field Coordinate.Coord.Error of type float64"
+        ))
+    };
+    let float = |body| check(body, "Coordinate", "Coord.Error", "float64");
+    for body in ["1", "-0.5e-3", "1e-999", "99999999999999999999", "null"] {
+        assert_eq!(float(body), Ok(()), "{body}");
+    }
+    assert_eq!(float("\"1\""), error("string"));
+    // Not recorded: Go's docs have a number that overflows as a type error.
+    assert_eq!(float("-1e999"), error("number -1e999"));
+
+    // A string or nanoseconds.
+    let (struct_name, path) = ("AutopilotConfiguration", "LastContactThreshold");
+    let duration = |body| check(body, struct_name, path, "time.Duration");
+    for body in [
+        "\"1s\"",
+        "\"-1s\"",
+        "\"0\"",
+        "5",
+        "-1",
+        "1000000000",
+        "null",
+    ] {
+        assert_eq!(duration(body), Ok(()), "{body}");
+    }
+    for (body, want) in [
+        ("\"5\"", "time: missing unit in duration \"5\""),
+        ("\"\"", "time: invalid duration \"\""),
+        ("\"abc\"", "time: invalid duration \"abc\""),
+    ] {
+        assert_eq!(duration(body), Err(want.to_owned()), "{body}");
+    }
+    // Not recorded: the rule of the other types.
+    for (body, kind) in [("1.5", "number 1.5"), ("true", "bool")] {
+        let want = older::unmarshal(kind, struct_name, path, "time.Duration");
+        assert_eq!(duration(body), Err(want), "{body}");
+    }
+    // A string only: any string fits, a number does not.
+    assert_eq!(check("\"15\"", "", "Alias.TTL", "string"), Ok(()));
+    assert_eq!(
+        check("15", "", "Alias.TTL", "string"),
+        Err("json: cannot unmarshal number into Go struct field .Alias.TTL of type string".into())
+    );
+}
+
 // req: API-003 (a list of strings under the older decoder; the text of a
 // list recorded as above, that of an element by the rule for ServiceChecks)
 #[test]
