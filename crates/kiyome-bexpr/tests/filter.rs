@@ -616,17 +616,151 @@ mod limits {
             "(?i)error|timeout|refused|unreachable|critical",
             "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             r"^\w+-\d+$",
+            r"^\w+-\w+$",
+            r"^\w+\.\w+\.\w+\.\w+\.\w+$",
+            r"(?i)^[\w-]+\.[\w-]+\.example\.com$",
+            r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$",
         ] {
             let parsed = parse_limited(&format!("Name matches `{pattern}`"), SMALL_REGEX);
             assert!(parsed.is_ok(), "{pattern}: {parsed:?}");
         }
-        for pattern in ["[ -~][ -~]{1000}[\x01-\x05]", r"^\w+-\w+$"] {
-            let src = format!("Name matches `{pattern}`");
-            assert!(matches!(
-                parse_limited(&src, SMALL_REGEX),
-                Err(FilterError::Parse { .. })
-            ));
-            assert!(parse(&src).is_ok(), "{pattern}");
+        let slow = "Name matches `[ -~][ -~]{1000}[\x01-\x05]`";
+        assert!(matches!(
+            parse_limited(slow, SMALL_REGEX),
+            Err(FilterError::Parse { .. })
+        ));
+        assert!(parse(slow).is_ok());
+    }
+
+    /// Which of the outputs of unsu docs/protocol/http-api.md §9.25 match.
+    fn matched(pattern: &str, limited: bool) -> Result<Vec<&'static str>, FilterError> {
+        let src = format!("Output matches `{pattern}`");
+        let filter = if limited {
+            parse_limited(&src, SMALL_REGEX)?
+        } else {
+            parse(&src)?
+        };
+        let outputs = [
+            "a", "_", "5", "é", "\u{663}", " ", "\u{a0}", "\u{b}", "\u{212a}", "k", "éa",
+        ];
+        Ok(outputs
+            .into_iter()
+            .filter(|o| filter.matches(&json!({"Output": o})).unwrap())
+            .collect())
+    }
+
+    // req: API-005 (the table of unsu docs/protocol/http-api.md §9.25 [w13])
+    #[test]
+    fn limited_expressions_match_as_recorded() {
+        let one = [
+            "a", "_", "5", "é", "\u{663}", " ", "\u{a0}", "\u{b}", "\u{212a}", "k",
+        ];
+        let without = |c: &str| -> Vec<_> { one.into_iter().filter(|o| *o != c).collect() };
+        let all: Vec<_> = one.into_iter().chain(["éa"]).collect();
+        let word = vec!["a", "_", "5", "k"];
+        let not_word = vec!["é", "\u{663}", " ", "\u{a0}", "\u{b}", "\u{212a}"];
+        for (pattern, want) in [
+            (r"^\w$", word.clone()),
+            (r"^\W$", not_word.clone()),
+            (r"^\d$", vec!["5"]),
+            (r"^\D$", without("5")),
+            (r"^\s$", vec![" "]),
+            (r"^\S$", without(" ")),
+            (r"^[\w]$", word),
+            (r"^[^\w]$", not_word),
+            (r"^[\d_]$", vec!["_", "5"]),
+            (r"\ba", vec!["a", "éa"]),
+            (r"\Ba", vec![]),
+            (r"(?i)^k$", vec!["\u{212a}", "k"]),
+            (r"^[[:alpha:]]$", vec!["a", "k"]),
+            (r"^.$", one.to_vec()),
+            (r"^[[]$", vec![]),
+            (r"^[a[]$", vec!["a"]),
+            (r"\Qa.b\E", vec![]),
+            (r"(?P<x>a)", vec!["a", "éa"]),
+            (r"(?<x>a)", vec!["a", "éa"]),
+            (r"\z", all),
+        ] {
+            assert_eq!(matched(pattern, true), Ok(want), "{pattern}");
+        }
+        // Compiles to more than SMALL_REGEX.
+        let letter = parse_limited(r"Output matches `^\pL$`", 64 * 1024).unwrap();
+        for (output, want) in [("é", true), ("\u{212a}", true), ("5", false)] {
+            assert_eq!(letter.matches(&json!({"Output": output})), Ok(want));
+        }
+        for pattern in [r"\C", r"\Z", "a("] {
+            assert!(matched(pattern, true).is_err(), "{pattern}");
+        }
+        // `parse` reads them as Unicode still.
+        assert_eq!(
+            matched(r"^\w$", false),
+            Ok(vec!["a", "_", "5", "é", "\u{663}", "\u{212a}", "k"])
+        );
+        assert!(matched(r"^[a[]$", false).is_err());
+    }
+
+    // req: API-005 (the same rules where they meet: by the tables of
+    // https://pkg.go.dev/regexp/syntax)
+    #[test]
+    fn limited_expressions_translate_only_what_they_must() {
+        for (pattern, yes, no) in [
+            // Negated classes, in negated brackets, and with others.
+            (r"^[\W]$", "é", "a"),
+            (r"^[^\W]$", "a", "é"),
+            (r"^[^\W\d]$", "a", "5"),
+            (r"^[\D5]$", "5", ""),
+            (r"^[\S ]$", " ", ""),
+            (r"^\s$", "\t", "\u{b}"),
+            // An escaped backslash is no class, in brackets neither.
+            (r"^\\w$", r"\w", "a"),
+            (r"^\\\w$", r"\a", r"\w\"),
+            (r"^[\\w]$", r"\", "a"),
+            (r"^[\\\d]$", "5", "d"),
+            // Brackets in brackets, escaped or first.
+            (r"^[]\d]$", "]", "a"),
+            (r"^[^]\d]$", "a", "]"),
+            (r"^[\]\d]$", "]", "a"),
+            (r"^\[\d\]$", "[5]", "5"),
+            (r"^[[:digit:]_[]$", "[", ":"),
+            (r"^[[:^alpha:]]$", "5", "a"),
+            (r"^[a[:]$", ":", "b"),
+            (r"^[[: a:]]$", ":]", ":"),
+            // Dashes, and what other languages have as set operations.
+            (r"^[\w-]$", "-", "+"),
+            (r"^[\w-.]$", "-", ","),
+            (r"^[_-\d]$", "-", "a"),
+            (r"^[+--]$", ",", "."),
+            (r"^[--/]$", ".", ","),
+            (r"^[a&&b]$", "&", "c"),
+            (r"^[a~~b]$", "~", "c"),
+            (r"^[!-&]$", "%", "~"),
+            (r"^[A-\]]$", "Z", "a"),
+            (r"^a&~b$", "a&~b", "a"),
+            // Literal text, to its end or that of the expression.
+            (r"^\Q\d[\E\d$", r"\d[5", "55"),
+            (r"^a\Q.b", "a.b", "axb"),
+            // Boundaries, and punctuation that is only escaped.
+            (r"^é\bk", "ék", "kk"),
+            (r"^é\B.$", "éé", "ék"),
+            (r"^\<\w\>$", "<a>", "a"),
+        ] {
+            let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX)
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            assert_eq!(
+                filter.matches(&json!({"Output": yes})),
+                Ok(true),
+                "{pattern}"
+            );
+            assert_eq!(
+                filter.matches(&json!({"Output": no})),
+                Ok(false),
+                "{pattern}"
+            );
+        }
+        for pattern in [
+            r"[\w", r"a\", r"[a\", "[", r"[z-a\d]", r"[\b]", r"[\B]", r"[\Qa\E]",
+        ] {
+            assert!(matched(pattern, true).is_err(), "{pattern}");
         }
     }
 

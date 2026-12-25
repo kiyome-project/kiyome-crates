@@ -19,6 +19,7 @@
 //! (plan Q132): the reference's evaluator finds no such struct field. A
 //! known field that an item leaves out (an `omitempty` key) has no value.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -37,27 +38,28 @@ pub const MAX_REGEXES: usize = 16;
 /// The compiled-size limit of one regular expression under [`parse`], and
 /// the size of the cache of one that runs, in bytes.
 ///
-/// The cache is this large under any limit: with one of 32 KiB, the slowest
-/// pattern of that size takes five times as long.
+/// The cache is this large under any limit: with one of 32 KiB, some patterns
+/// of that size take five times as long.
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// A compiled-size limit for [`parse_limited`], in bytes, for filters of
 /// clients that are not trusted.
 ///
+/// The longest time of a search grows with the limit and with the text, and a
+/// search cannot be interrupted, so the caller has to bound the text too.
 /// Measured with the slowest patterns found that fit, such as
-/// `(?:[a-z ]*[ -~]){339}[\x01-\x05]`: the mean of searches of 4 KiB of text,
-/// and the longest search of 4 MiB. A search cannot be interrupted.
+/// `[!-~][ -~]{450}[\x01-\x05]`, over random text:
 ///
-/// | Limit | 4 KiB | 4 MiB |
+/// | Limit | 4 KiB | 1 MiB |
 /// |---|---|---|
-/// | 256 KiB | 77 ms | 96 s |
-/// | 64 KiB | 29 ms | 40 s |
-/// | 32 KiB | 3 ms | 3 s |
+/// | 256 KiB | 93 ms | 26 s |
+/// | 64 KiB | 24 ms | 7 s |
+/// | 32 KiB | 14 ms | 4 s |
+/// | 16 KiB | 10 ms | 2 s |
 ///
-/// Names, versions, addresses and lists of 20 names compile to 31 KiB or less.
-/// `\w` is all of Unicode here and takes 49 KiB each time (`\d` 5 KiB): 32 KiB
-/// would refuse every pattern with one. This limit refuses those with two,
-/// which have to say `[0-9A-Za-z_]`.
-pub const SMALL_REGEX: usize = 64 * 1024;
+/// Names, versions, addresses, DNS names and lists of 20 names compile to 17
+/// KiB or less, also with `(?i)`. What does not fit is large in Unicode: `\pL`
+/// takes 42 KiB, and `.{1,64}` 65 KiB.
+pub const SMALL_REGEX: usize = 32 * 1024;
 
 /// A parsed filter expression.
 #[derive(Debug, Clone)]
@@ -355,15 +357,107 @@ fn contains(field: Option<&Value>, value: &str) -> Result<bool, &'static str> {
 /// [`FilterError::Parse`] when it is not an expression, or a `matches`
 /// value is not a regular expression.
 pub fn parse(src: &str) -> Result<Filter, FilterError> {
-    parse_limited(src, REGEX_SIZE_LIMIT)
+    parse_with(src, REGEX_SIZE_LIMIT, false)
 }
 
 /// [`parse`] with a limit on the compiled size of each regular expression, in
-/// bytes; [`parse`] has 256 KiB, and [`SMALL_REGEX`] is less.
+/// bytes ([`parse`] has 256 KiB, and [`SMALL_REGEX`] is less), and with regular
+/// expressions read as Go's package `regexp` reads them, where [`parse`] has
+/// the rules of the crate `regex`:
+///
+/// - `\d`, `\w`, `\s`, their capitals and `\b` know ASCII only;
+/// - `[`, `&&`, `--` and `~~` in brackets are plain characters;
+/// - `\Q…\E` is literal text, and `\<` is `<`.
+///
+/// `.`, `\pL` and `(?i)` know Unicode in both (unsu
+/// `docs/protocol/http-api.md` §9.25, <https://pkg.go.dev/regexp/syntax>).
 ///
 /// # Errors
-/// As [`parse`], also for a regular expression over the limit.
+/// As [`parse`], also for a regular expression over the limit. What the error
+/// shows of the expression is its translation for the crate `regex`.
 pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError> {
+    parse_with(src, regex_size, true)
+}
+
+/// The regular expression `pattern` of Go for the crate `regex`
+/// ([`parse_limited`]).
+fn from_go(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        let rest = chars.as_str();
+        match c {
+            '\\' => match chars.next() {
+                // `x20`: a flag may make the crate skip a space.
+                Some('d') => out.push_str("[0-9]"),
+                Some('D') => out.push_str("[^0-9]"),
+                Some('w') => out.push_str("[0-9A-Za-z_]"),
+                Some('W') => out.push_str("[^0-9A-Za-z_]"),
+                Some('s') => out.push_str(r"[\t\n\f\r\x20]"),
+                Some('S') => out.push_str(r"[^\t\n\f\r\x20]"),
+                Some('b') if !in_class => out.push_str(r"(?-u:\b)"),
+                Some('B') if !in_class => out.push_str(r"(?-u:\B)"),
+                Some('Q') if !in_class => {
+                    let text = chars.as_str();
+                    let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
+                    out.push_str(&regex::escape(text));
+                    chars = after.chars();
+                }
+                Some(c @ ('<' | '>')) => out.push(c),
+                other => {
+                    out.push('\\');
+                    out.extend(other);
+                }
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push('[');
+                if rest.starts_with('^') {
+                    out.extend(chars.next());
+                }
+                // First in brackets they are plain.
+                if chars.as_str().starts_with([']', '-']) {
+                    out.push('\\');
+                    out.extend(chars.next());
+                }
+            }
+            '[' => match rest.strip_prefix(':').and_then(|r| r.split_once(":]")) {
+                Some((name, after)) if name.chars().all(|c| c.is_ascii_lowercase() || c == '^') => {
+                    out.push_str("[:");
+                    out.push_str(name);
+                    out.push_str(":]");
+                    chars = after.chars();
+                }
+                _ => out.push_str(r"\["),
+            },
+            ']' => {
+                in_class = false;
+                out.push(']');
+            }
+            '&' | '~' if in_class => {
+                out.push('\\');
+                out.push(c);
+            }
+            // The end of a range (`+--`).
+            '-' if in_class && rest.starts_with('-') => {
+                out.push_str(r"-\-");
+                chars.next();
+            }
+            // Not a range to a class.
+            '-' if in_class
+                && rest.starts_with('\\')
+                && rest.get(1..2).is_some_and(|c| "dDwWsS".contains(c)) =>
+            {
+                out.push_str(r"\-");
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_with(src: &str, regex_size: usize, go_regexes: bool) -> Result<Filter, FilterError> {
     let tokens = tokenize(src)?;
     let mut p = Parser {
         tokens,
@@ -371,6 +465,7 @@ pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError
         end: src.len(),
         regexes: HashMap::new(),
         regex_size,
+        go_regexes,
         depth: 0,
         terms: Vec::new(),
         first: Vec::new(),
@@ -572,6 +667,8 @@ struct Parser {
     regexes: HashMap<String, Regex>,
     /// The compiled-size limit of one regular expression, in bytes.
     regex_size: usize,
+    /// Whether a regular expression is one of Go ([`from_go`]).
+    go_regexes: bool,
     /// Open parentheses and `not`s around the current position.
     depth: usize,
     /// Matches read so far.
@@ -736,7 +833,12 @@ impl Parser {
                     &format!("filter has more than {MAX_REGEXES} distinct regular expressions"),
                 ));
             }
-            let re = RegexBuilder::new(&value)
+            let pattern = if self.go_regexes {
+                Cow::Owned(from_go(&value))
+            } else {
+                Cow::Borrowed(&value)
+            };
+            let re = RegexBuilder::new(&pattern)
                 .size_limit(self.regex_size)
                 .dfa_size_limit(REGEX_SIZE_LIMIT)
                 .build()
