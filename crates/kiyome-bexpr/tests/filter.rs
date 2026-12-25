@@ -429,6 +429,29 @@ mod evaluation {
         );
     }
 
+    // req: API-005 (a term that repeats has one result, equal in selector,
+    // operator and value; an error in any term stays an error)
+    #[test]
+    fn repeated_terms() {
+        check(
+            &[
+                "Name == web and Name == web",
+                "Name == api or Name != api or Name == api",
+                "not (Name == api or not Name == web) and Name == web",
+                "ID == web or Name == web",
+            ],
+            &[
+                "Name == api or Name == api",
+                "Name == web and Name == api and Name == web",
+                "Name == web and Name not contains web and Name == web",
+            ],
+            &[
+                "Name == web or Name == web or Priority == fifty",
+                "Priority == fifty or Name == web or Priority == fifty",
+            ],
+        );
+    }
+
     // req: API-005 (the recorded filter keeps the recorded items)
     #[test]
     fn the_recorded_filter() {
@@ -502,7 +525,7 @@ mod evaluation {
 
 mod limits {
     use super::*;
-    use kiyome_bexpr::{MAX_DEPTH, MAX_REGEXES, MAX_TERMS};
+    use kiyome_bexpr::{MAX_DEPTH, MAX_REGEXES, MAX_TERMS, SMALL_REGEX, parse_limited};
     use serde_json::json;
 
     /// Runs `f` on a thread with a tokio worker's 2 MiB stack.
@@ -574,6 +597,39 @@ mod limits {
         ));
     }
 
+    // req: API-005, ARC-6 (patterns as operators write them pass the small
+    // limit, the slow one of a security review does not)
+    #[test]
+    fn ordinary_regexes_pass_the_small_limit() {
+        let names = "billing|checkout|inventory|payments|shipping|search|catalog|frontend|\
+                     gateway|identity|session|metrics|logging|scheduler|notifier|recommender|\
+                     warehouse|reporting|analytics|support";
+        for pattern in [
+            r"^web-[0-9]+$",
+            r"^(api|web|db)-(prod|staging|dev)-[a-z0-9-]+$",
+            r"^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$",
+            r"^1\.(2[0-9]|3[0-5])\.\d+$",
+            r"^10\.(1[6-9]|2[0-9]|3[01])\.\d{1,3}\.\d{1,3}$",
+            r"\b((25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\b",
+            &format!("^({names})$"),
+            &format!("(?i)^({names})-(prod|staging)$"),
+            "(?i)error|timeout|refused|unreachable|critical",
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            r"^\w+-\d+$",
+        ] {
+            let parsed = parse_limited(&format!("Name matches `{pattern}`"), SMALL_REGEX);
+            assert!(parsed.is_ok(), "{pattern}: {parsed:?}");
+        }
+        for pattern in ["[ -~][ -~]{1000}[\x01-\x05]", r"^\w+-\w+$"] {
+            let src = format!("Name matches `{pattern}`");
+            assert!(matches!(
+                parse_limited(&src, SMALL_REGEX),
+                Err(FilterError::Parse { .. })
+            ));
+            assert!(parse(&src).is_ok(), "{pattern}");
+        }
+    }
+
     // req: API-005 (at most MAX_REGEXES distinct patterns per filter)
     #[test]
     fn distinct_regex_count_is_capped() {
@@ -588,6 +644,30 @@ mod limits {
     fn repeated_regex_does_not_count_twice() {
         let src = vec!["Name matches \"a\""; 20].join(" or ");
         assert!(parse(&src).is_ok());
+    }
+
+    // req: API-005, ARC-6 (the caller can end the evaluation of one item
+    // before each term; what is wrong with a term before that is still told)
+    #[test]
+    fn an_evaluation_ends_when_the_caller_says_so() {
+        // What comes of it when `terms` distinct matches may start, and how
+        // often the caller was asked.
+        let run = |src: &str, terms: usize| {
+            let item = json!({"Name": "web", "Priority": 5});
+            let mut asked = 0;
+            let matched = parse(src).unwrap().matches_while(&item, || {
+                asked += 1;
+                asked <= terms
+            });
+            (matched, asked)
+        };
+        let src = "Name == web or (Name == a and Name == web) or Name matches b";
+        assert_eq!(run(src, 0), (Ok(None), 1));
+        assert_eq!(run(src, 2), (Ok(None), 3));
+        assert_eq!(run(src, 3), (Ok(Some(true)), 3));
+        let wrong = "Name == web and Priority == a";
+        assert_eq!(run(wrong, 1), (Ok(None), 2));
+        assert!(matches!(run(wrong, 2), (Err(FilterError::Eval { .. }), 2)));
     }
 
     // req: API-005 (a filter of more than MAX_TERMS matches is a parse
