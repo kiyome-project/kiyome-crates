@@ -35,9 +35,8 @@ pub const ERR_DEPTH: &str = "exceeded max depth";
 /// The text of a body with more values than [`decode_limited`] may read.
 pub const ERR_VALUES: &str = "too many values";
 
-/// A JSON value as the decoder saw it. Its `Debug` hides the values, which
-/// may be secrets (SEC-004), but shows the keys of objects: do not log a body
-/// whose keys are a user's.
+/// A JSON value as the decoder saw it. Its `Debug` shows its kind, and how
+/// many items or members it has: values and keys may be secrets (SEC-004).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     /// `null`.
@@ -57,11 +56,8 @@ pub enum Node {
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Array(items) => f.debug_list().entries(items).finish(),
-            Self::Object(members) => f
-                .debug_map()
-                .entries(members.iter().map(|(k, v)| (k, v)))
-                .finish(),
+            Self::Array(items) => write!(f, "array({})", items.len()),
+            Self::Object(members) => write!(f, "object({})", members.len()),
             other => f.write_str(other.kind()),
         }
     }

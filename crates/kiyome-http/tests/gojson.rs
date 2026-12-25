@@ -188,13 +188,21 @@ fn values_over_the_limit_are_refused() {
     }
 }
 
-// req: SEC-004 (a decoded body never prints its strings through
-// `Debug`)
+// req: SEC-004 (a decoded body prints kinds and counts through `Debug`,
+// neither its values nor its keys)
 #[test]
-fn a_node_debug_hides_strings() {
-    let printed = format!("{:?}", decode(br#"{"pass": "hunter2", "n": [1]}"#).unwrap());
-    assert!(!printed.contains("hunter2"), "{printed}");
-    assert!(printed.contains("pass"), "{printed}");
+fn a_node_debug_hides_values_and_keys() {
+    let printed = |body: &str| format!("{:?}", decode(body.as_bytes()).unwrap());
+    assert_eq!(printed(r#"{"pass": "hunter2", "n": [1]}"#), "object(2)");
+    assert_eq!(printed(r#"["hunter2", 5, {"a": 1}]"#), "array(3)");
+    for (body, kind) in [
+        ("5", "number"),
+        ("\"x\"", "string"),
+        ("true", "bool"),
+        ("null", "null"),
+    ] {
+        assert_eq!(printed(body), kind);
+    }
 }
 
 // req: API-003 (field names fold as Go's decoder folds them:
