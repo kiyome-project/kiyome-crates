@@ -28,10 +28,14 @@ pub trait Net: Clone + Send + Sync + 'static {
     fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
-/// Plain TCP via tokio, with TCP keepalive on every connection: probes start after 30 s idle,
-/// then follow the OS settings. A product's own [`Net`] should turn keepalive on too: a peer that
-/// vanishes without a FIN or RST holds an open stream, and with it the session, until TCP
-/// reports the connection dead.
+/// Plain TCP via tokio, with two options on every connection, accepted or dialled. A product's own
+/// [`Net`] should set both too:
+///
+/// - TCP keepalive: probes start after 30 s idle, then follow the OS settings. Without it a peer
+///   that vanishes without a FIN or RST holds an open stream, and with it the session, until TCP
+///   reports the connection dead.
+/// - `TCP_NODELAY`: a call is several small writes. Without it Nagle's algorithm holds them back
+///   until the peer's delayed ACK, which costs a call up to about 90 ms (measured on Linux).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioNet;
 
@@ -41,22 +45,24 @@ impl Net for TokioNet {
 
     async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, SocketAddr)> {
         let (s, peer) = l.accept().await?;
-        Ok((keepalive(s, KEEPALIVE_IDLE), peer))
+        Ok((set_options(s, KEEPALIVE_IDLE), peer))
     }
 
     async fn connect(&self, addr: &str) -> io::Result<Self::Stream> {
         let s = tokio::net::TcpStream::connect(addr).await?;
-        Ok(keepalive(s, KEEPALIVE_IDLE))
+        Ok(set_options(s, KEEPALIVE_IDLE))
     }
 }
 
 /// Idle time before TCP keepalive probes start.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 
-/// Turns keepalive on; a failure is this connection's alone and is ignored (see [`Net::accept`]).
-fn keepalive(s: tokio::net::TcpStream, idle: Duration) -> tokio::net::TcpStream {
+/// Turns keepalive on and Nagle's algorithm off; a failure is this connection's alone and is
+/// ignored (see [`Net::accept`]).
+fn set_options(s: tokio::net::TcpStream, idle: Duration) -> tokio::net::TcpStream {
     let ka = socket2::TcpKeepalive::new().with_time(idle);
     let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&ka);
+    let _ = s.set_nodelay(true);
     s
 }
 
@@ -106,7 +112,7 @@ mod tests {
         // An idle time of 0 is refused by the OS (Linux: EINVAL), so the option fails.
         let zero = socket2::TcpKeepalive::new().with_time(Duration::ZERO);
         assert!(socket2::SockRef::from(&s).set_tcp_keepalive(&zero).is_err());
-        let mut s = super::keepalive(s, Duration::ZERO);
+        let mut s = super::set_options(s, Duration::ZERO);
         c.write_all(b"x").await.unwrap();
         assert_eq!(s.read_u8().await.unwrap(), b'x');
     }
