@@ -9,9 +9,9 @@ use kiyome_http::gojson::{MAX_DEPTH, decode_limited};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 /// The most memory held while `body` is decoded under a limit of `values`.
-fn peak(body: &str, values: usize) -> usize {
+fn peak(body: &[u8], values: usize) -> usize {
     let _profiler = dhat::Profiler::builder().testing().build();
-    let _ = decode_limited(body.as_bytes(), values);
+    let _ = decode_limited(body, values);
     dhat::HeapStats::get().max_bytes
 }
 
@@ -38,15 +38,32 @@ fn memory_is_bounded_by_the_body_and_by_the_values() {
         // One more than a power of two: the outer list has just doubled.
         let count = (1 << 16 >> unit.len().ilog2()) + 1;
         let body = format!("[{}]", vec![unit.as_str(); count].join(","));
-        let whole = peak(&body, usize::MAX);
+        let body = body.as_bytes();
+        let whole = peak(body, usize::MAX);
         assert!(whole <= 64 * body.len(), "{unit:.9}: {whole}");
         by_body = by_body.max(whole / body.len());
-        let limited = peak(&body, VALUES);
+        let limited = peak(body, VALUES);
         assert!(
-            limited <= 224 * VALUES + 7 * body.len(),
+            limited <= 224 * VALUES + 9 * body.len(),
             "{unit:.9}: {limited}"
         );
         by_value = by_value.max(limited / VALUES);
     }
     assert!(by_body >= 60 && by_value >= 200, "{by_body} {by_value}");
+
+    // The share of the texts: one that is not UTF-8 is the worst. `dhat` does
+    // not count the copy while a buffer grows. In the same test, since all
+    // tests of a process share it.
+    let mut most = 0;
+    for len in [1 << 16, (1 << 16) + 1, 100_000] {
+        for byte in [b'x', 0xff] {
+            let mut body = vec![byte; len + 2];
+            body[0] = b'"';
+            body[len + 1] = b'"';
+            let whole = peak(&body, 1);
+            assert!(whole <= 9 * body.len(), "{len} {byte}: {whole}");
+            most = most.max(whole / body.len());
+        }
+    }
+    assert!(most >= 7, "{most}");
 }
