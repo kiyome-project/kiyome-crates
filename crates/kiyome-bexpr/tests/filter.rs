@@ -614,7 +614,7 @@ mod limits {
             &format!("^({names})$"),
             &format!("(?i)^({names})-(prod|staging)$"),
             "(?i)error|timeout|refused|unreachable|critical",
-            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
             r"^\w+-\d+$",
             r"^\w+-\w+$",
             r"^\w+\.\w+\.\w+\.\w+\.\w+$",
