@@ -13,6 +13,7 @@ flate2.workspace = true
 kiyome-gotypes.workspace = true
 
 [dev-dependencies]
+dhat.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 

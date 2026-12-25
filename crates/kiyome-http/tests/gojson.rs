@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)] // test-only
 
 use kiyome_http::gojson::{
-    ERR_DEPTH, MAX_DEPTH, Node, check_scalar, decode, fold_eq, parse_uint, string_array,
-    value_unmarshal,
+    ERR_DEPTH, ERR_VALUES, MAX_DEPTH, Node, check_scalar, decode, decode_limited, fold_eq,
+    parse_uint, string_array, value_unmarshal,
 };
 use proptest::prelude::*;
 
@@ -137,6 +137,34 @@ fn deep_nesting_is_refused() {
     assert_eq!(decode(objects.as_bytes()).unwrap_err(), ERR_DEPTH);
 }
 
+// req: ARC-6 (every value counts, at any depth; the one over the limit is
+// refused, whatever follows it)
+#[test]
+fn values_over_the_limit_are_refused() {
+    for (body, values) in [
+        ("null x", 1),
+        ("[]", 1),
+        ("[1, 2]", 3),
+        (r#"{"a": 1, "a": 2}"#, 3),
+        (r#"[[[0], {"a": {"b": []}}], "x"]"#, 8),
+    ] {
+        let body = body.as_bytes();
+        assert_eq!(decode_limited(body, values), decode(body));
+        assert_eq!(
+            decode_limited(body, values - 1),
+            Err(ERR_VALUES.to_owned()),
+            "{values}"
+        );
+    }
+    // The third value is refused at its first byte: its text is not read.
+    for body in ["[0, \"open", r#"{"a": 0, "open"#] {
+        assert_eq!(
+            decode_limited(body.as_bytes(), 2),
+            Err(ERR_VALUES.to_owned())
+        );
+    }
+}
+
 // req: SEC-004 (a decoded body never prints its strings through
 // `Debug`)
 #[test]
@@ -231,7 +259,11 @@ proptest! {
         bytes in prop::collection::vec(any::<u8>(), 0..200),
         near in r#"([\[\]{}",: ]|\\["u0-9a-f]|-|[0-9.eE+]|true|null|"a":){0,40}"#,
     ) {
-        let _ = decode(&bytes);
-        let _ = decode(near.as_bytes());
+        for body in [&bytes, near.as_bytes()] {
+            let whole = decode(body);
+            prop_assert_eq!(&decode_limited(body, usize::MAX), &whole);
+            let limited = decode_limited(body, 5);
+            prop_assert!(limited == whole || limited == Err(ERR_VALUES.to_owned()));
+        }
     }
 }
