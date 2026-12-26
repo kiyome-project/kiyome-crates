@@ -376,10 +376,6 @@ pub fn write_archive_with<W: Write>(
     Ok(tar.into_inner()?.finish()?)
 }
 
-/// Bytes the whole decompressed archive may hold beyond its three members'
-/// limits: tar headers, padding and end blocks.
-const ARCHIVE_OVERHEAD: u64 = 64 * 1024;
-
 /// Size limits for [`read_archive_with_limits`]. Restoring a snapshot is a
 /// trust boundary, so a member larger than its limit is refused unread.
 ///
@@ -415,6 +411,9 @@ pub fn read_archive<R: Read>(input: R) -> Result<Archive, ArchiveError> {
 /// any of it is read. The body is also read through `take(limit + 1)`, so a
 /// header that understates it cannot make the reader allocate more. The
 /// first entry that is not one of the three members fails the read unread.
+/// So does an entry that describes others or a sparse file (GNU `L`, `K` and
+/// `S`, PAX `x` and `g`), whatever its name: the tar reader would hold its data
+/// in memory, and neither the products' own archives nor ours have any.
 ///
 /// # Errors
 /// An [`ArchiveError`] for input that is not gzip/tar, misses or duplicates
@@ -500,37 +499,28 @@ fn read_members<R: Read, T>(
     let mut read_state = None;
     let mut small: [Option<Vec<u8>>; 2] = [None, None];
     let gzip_failed = Rc::new(Cell::new(false));
-    let exceeded = Rc::new(Cell::new(false));
-    // The tar reader buffers GNU long-name and PAX entries itself, past the
-    // per-member checks below, so the whole decompressed stream is capped too.
-    let total = limits
-        .state_bin
-        .saturating_add(limits.small_member.saturating_mul(2))
-        .saturating_add(ARCHIVE_OVERHEAD);
     let mut tar = tar::Archive::new(Watched {
         inner: GzDecoder::new(input),
         failed: Rc::clone(&gzip_failed),
-        remaining: total,
-        exceeded: Rc::clone(&exceeded),
     });
     // An error while reading is gzip's if the decoder failed, else tar's.
     let fail = |e: std::io::Error| {
-        if exceeded.get() {
-            ArchiveError::TooLarge {
-                member: "archive",
-                limit: total,
-            }
-        } else if gzip_failed.get() {
+        if gzip_failed.get() {
             ArchiveError::Gzip(e)
         } else {
             ArchiveError::Tar(e)
         }
     };
     let mut entries = 0_usize;
-    for entry in tar.entries().map_err(fail)? {
+    // Raw: the reader takes no entry together with others that describe it.
+    for entry in tar.entries().map_err(fail)?.raw(true) {
         let mut entry = entry.map_err(fail)?;
         entries += 1;
         let name = entry.path().map_err(fail)?.to_string_lossy().into_owned();
+        let kind = entry.header().entry_type();
+        if matches!(kind.as_byte(), b'L' | b'K' | b'S' | b'x' | b'g') {
+            return Err(ArchiveError::Unexpected(name));
+        }
         let too_large = |member, limit| ArchiveError::TooLarge { member, limit };
         if name == STATE {
             let state = state.take().ok_or(ArchiveError::Duplicate(STATE))?;
@@ -604,29 +594,15 @@ fn read_members<R: Read, T>(
 /// A reader that notes whether its gzip decoder failed, so that
 /// [`read_archive`] can tell a body that is not gzip from gzip that holds
 /// no tar (the reference words them differently, plan Q101).
-/// It also stops the stream once more than `remaining` bytes were read.
 struct Watched<R> {
     inner: GzDecoder<R>,
     failed: Rc<Cell<bool>>,
-    remaining: u64,
-    exceeded: Rc<Cell<bool>>,
 }
 
 impl<R: Read> Read for Watched<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self
-            .inner
-            .read(buf)
-            .inspect_err(|_| self.failed.set(true))?;
-        let read = u64::try_from(n).unwrap_or(u64::MAX);
-        if read > self.remaining {
-            self.exceeded.set(true);
-            return Err(std::io::Error::other(
-                "snapshot archive exceeds its size limit",
-            ));
-        }
-        self.remaining -= read;
-        Ok(n)
+        let read = self.inner.read(buf);
+        read.inspect_err(|_| self.failed.set(true))
     }
 }
 
