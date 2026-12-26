@@ -242,8 +242,10 @@ impl<'de> Deserializer<'de> {
     /// Charges a `T` that does not fit into its place: it is behind a pointer.
     #[inline]
     fn charge_value<T>(&mut self) -> Result<()> {
-        // Not worth the time for a number, which is hardly behind a pointer.
-        if size_of::<T>() > take(&mut self.place).max(size_of::<usize>()) {
+        // Not worth the time for a number, which is hardly behind a pointer. Not an `if`: constant
+        // for each type, it would never count as covered.
+        let place = (size_of::<T>() > size_of::<usize>()).then(|| take(&mut self.place));
+        if place.is_some_and(|place| size_of::<T>() > place) {
             self.charge_bytes(size_of::<T>())?;
         }
         Ok(())
