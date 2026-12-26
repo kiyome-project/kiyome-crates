@@ -525,7 +525,9 @@ mod evaluation {
 
 mod limits {
     use super::*;
-    use kiyome_bexpr::{MAX_DEPTH, MAX_REGEXES, MAX_TERMS, SMALL_REGEX, parse_limited};
+    use kiyome_bexpr::{
+        Filter, MAX_DEPTH, MAX_REGEXES, MAX_TERMS, SMALL_REGEX, compile, parse_limited,
+    };
     use serde_json::json;
 
     /// Runs `f` on a thread with a tokio worker's 2 MiB stack.
@@ -621,24 +623,39 @@ mod limits {
             r"(?i)^[\w-]+\.[\w-]+\.example\.com$",
             r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$",
         ] {
-            let parsed = parse_limited(&format!("Name matches `{pattern}`"), SMALL_REGEX);
+            let parsed = limited(pattern);
             assert!(parsed.is_ok(), "{pattern}: {parsed:?}");
         }
-        let slow = "Name matches `[ -~][ -~]{1000}[\x01-\x05]`";
-        assert!(matches!(
-            parse_limited(slow, SMALL_REGEX),
-            Err(FilterError::Parse { .. })
-        ));
-        assert!(parse(slow).is_ok());
+        let slow = "[ -~][ -~]{1000}[\x01-\x05]";
+        assert!(matches!(limited(slow), Err(FilterError::Parse { .. })));
+        assert!(parse(&format!("Name matches `{slow}`")).is_ok());
+    }
+
+    /// `Output matches` with `pattern` under [`SMALL_REGEX`]; [`compile`] says the same of it.
+    fn limited(pattern: &str) -> Result<Filter, FilterError> {
+        let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX);
+        match (&filter, compile(pattern, SMALL_REGEX)) {
+            (Ok(filter), Ok(regex)) => {
+                for text in ["", "a", "é", "55", "a.b-c", "AÉ x\n"] {
+                    let matched = filter.matches(&json!({"Output": text}));
+                    assert_eq!(matched, Ok(regex.is_match(text.as_bytes())), "{pattern}");
+                }
+            }
+            (
+                Err(FilterError::Parse { message, .. }),
+                Err(FilterError::Parse { at, message: alone }),
+            ) => assert_eq!((0, message), (at, &alone), "{pattern}"),
+            (filter, alone) => panic!("{pattern}: {filter:?}, but {alone:?}"),
+        }
+        filter
     }
 
     /// Which of the outputs of unsu docs/protocol/http-api.md §9.25 match.
     fn matched(pattern: &str, limited: bool) -> Result<Vec<&'static str>, FilterError> {
-        let src = format!("Output matches `{pattern}`");
         let filter = if limited {
-            parse_limited(&src, SMALL_REGEX)?
+            self::limited(pattern)?
         } else {
-            parse(&src)?
+            parse(&format!("Output matches `{pattern}`"))?
         };
         let outputs = [
             "a", "_", "5", "é", "\u{663}", " ", "\u{a0}", "\u{b}", "\u{212a}", "k", "éa",
@@ -762,8 +779,7 @@ mod limits {
             (r"\B|\W", "aéb", "a"),
             (r"^\<\w\>$", "<a>", "a"),
         ] {
-            let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX)
-                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let filter = limited(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
             assert_eq!(
                 filter.matches(&json!({"Output": yes})),
                 Ok(true),
@@ -898,8 +914,7 @@ mod limits {
             r"[^x]*x|\B",
             r"\B{2}",
         ] {
-            let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX)
-                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let filter = limited(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
             let re = regex::Regex::new(
                 &pattern
                     .replace(r"\B", r"(?-u:\B)")
@@ -920,9 +935,7 @@ mod limits {
     // the first empty match inside a character is at the end)
     #[test]
     fn a_search_takes_linear_time() {
-        let limited = |pattern: &str| {
-            parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX).unwrap()
-        };
+        let limited = |pattern: &str| limited(pattern).unwrap();
         let unlimited = |pattern: &str| parse(&format!("Output matches `{pattern}`")).unwrap();
         for (pattern, filter) in [
             (r"\B", limited(r"\B")),
@@ -975,12 +988,7 @@ mod limits {
             // No set, but many bytes.
             ("(?:a?b)", 2300),
         ] {
-            let parsed = |n| {
-                parse_limited(
-                    &format!("Name matches `(?i)(?:{}){{0}}`", unit.repeat(n)),
-                    SMALL_REGEX,
-                )
-            };
+            let parsed = |n| limited(&format!("(?i)(?:{}){{0}}", unit.repeat(n)));
             assert!(parsed(most).is_ok(), "{unit}: {:?}", parsed(most));
             let err = parsed(most * 5 / 4 + 1).unwrap_err().to_string();
             assert!(err.contains("too many wide classes"), "{unit}: {err}");
