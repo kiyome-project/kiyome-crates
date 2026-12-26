@@ -1227,8 +1227,10 @@ name = "kiyome-snapshot"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
+ "dhat",
  "flate2",
  "kiyome-codec",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
