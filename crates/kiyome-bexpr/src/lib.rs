@@ -60,7 +60,8 @@ const WIDE: u32 = 1 << 18;
 /// The most work of all regular expressions of one [`parse_limited`], in code
 /// points: with `(?i)` the crate `regex` looks up the other case of each one of
 /// each set, before it knows any size. The slowest filters of 64 KiB found take
-/// up to 0.3 s, such as 16 terms of 485 `\d`; without this limit one took 43 s.
+/// up to 0.3 s, such as 16 terms of `(?i)` and 485 `\d`; without this limit one
+/// took 43 s.
 const WORK_MAX: u32 = 16 * WIDE;
 /// What a byte of a pattern counts as: without sets the slowest patterns, such
 /// as many `a?`, take 4 ms for 1 KiB, whatever their size limit.
