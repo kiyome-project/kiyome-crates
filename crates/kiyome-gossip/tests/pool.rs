@@ -10,8 +10,10 @@
 
 mod support;
 
+use std::future::poll_fn;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use kiyome_core::Env;
@@ -153,6 +155,33 @@ fn graceful_leave_is_left_on_peers_not_failed() {
             p.name
         );
     }
+}
+
+// A push/pull while the leave intent waits in the queue: the leaving node must not tell its peer
+// the time of the leave without saying that it is one (gossip.md §12.4).
+// req: WIRE-002
+#[test]
+fn a_join_during_the_leave_does_not_undo_it() {
+    let mut c = converged(2);
+    let addr = c.peers[1].host.clone();
+    // The push/pull (TCP) overtakes the leave intent (UDP).
+    let stall = c.peers[1].transport.stall_udp.clone();
+    stall.store(true, Ordering::SeqCst);
+    let (leaving, first) = c.call(1, |p| async move {
+        let mut leave = Box::pin(async move { p.leave().await });
+        let first = poll_fn(|cx| Poll::Ready(leave.as_mut().poll(cx))).await;
+        (leave, first)
+    });
+    assert!(first.is_pending());
+    c.join(0, &[&addr]).unwrap();
+    stall.store(false, Ordering::SeqCst);
+    c.call(1, |_| leaving).unwrap();
+    let done = c.run_until(LIMIT, |c| {
+        c.peers[0].status_of("n1") != Some(MemberStatus::Alive)
+            && c.peers[0].status_of("n1") != Some(MemberStatus::Leaving)
+    });
+    assert!(done.is_some(), "the peer sees n1 go");
+    assert_eq!(c.peers[0].status_of("n1"), Some(MemberStatus::Left));
 }
 
 // req: WIRE-002
