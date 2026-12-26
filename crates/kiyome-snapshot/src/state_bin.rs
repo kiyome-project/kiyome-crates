@@ -173,10 +173,14 @@ impl<R: Read> RecordReader<R> {
 
     /// One msgpack value from the current place: a product's header.
     ///
+    /// One of more than 64 KiB needs a `T` that passes [`CodecError::Truncated`] on as it is, for
+    /// this is what makes the reader read on.
+    ///
     /// # Errors
     /// [`StateBinError::Header`] if the value is malformed, cut or no `T`,
     /// [`StateBinError::Io`] if the stream fails inside it. No record follows an error.
     pub fn value<T: DeserializeOwned>(&mut self) -> Result<T, StateBinError> {
+        self.fill_empty();
         let (value, used) = self.decode(0, |_, source| StateBinError::Header(source))?;
         self.pos += used;
         Ok(value)
@@ -190,9 +194,7 @@ impl<R: Read> RecordReader<R> {
         reason = "a record borrows from the reader, which no `Iterator` can say"
     )]
     pub fn next(&mut self) -> Option<Result<Record<'_>, StateBinError>> {
-        if self.pos == self.buf.len() && !self.ended {
-            self.fill();
-        }
+        self.fill_empty();
         let Some(&kind) = self.buf.get(self.pos) else {
             return self.failure.take().map(|e| Err(StateBinError::Io(e)));
         };
@@ -230,6 +232,13 @@ impl<R: Read> RecordReader<R> {
             Some(e) if source == CodecError::Truncated => StateBinError::Io(e),
             _ => error(offset, source),
         })
+    }
+
+    /// Reads on if all that came is used.
+    fn fill_empty(&mut self) {
+        if self.pos == self.buf.len() && !self.ended {
+            self.fill();
+        }
     }
 
     /// Reads on until the buffer is full, which it doubles first if what is left of it is all in
@@ -417,8 +426,33 @@ mod tests {
             broken: false,
         });
         records.value::<Counted>().unwrap();
-        // With nothing, 64 KiB, 128 KiB and so on to 2 MiB.
-        assert_eq!(DECODED.get(), 7);
+        // With 64 KiB, 128 KiB and so on to 2 MiB.
+        assert_eq!(DECODED.get(), 6);
+    }
+
+    /// A header whose errors do not say that it is cut.
+    #[derive(Debug, PartialEq)]
+    struct Worded(u64);
+
+    impl<'de> Deserialize<'de> for Worded {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let value = u64::deserialize(d);
+            let worded = |e| serde::de::Error::custom(format!("bad header: {e}"));
+            value.map(Self).map_err(worded)
+        }
+    }
+
+    // req: SNAP-001
+    #[test]
+    fn a_header_may_word_its_own_errors() {
+        let bytes = [0xcd, 1, 0, 1, 1];
+        let mut records = RecordReader::new(Slow {
+            bytes: &bytes,
+            most: 1,
+            broken: false,
+        });
+        assert_eq!(records.value::<Worded>().unwrap(), Worded(256));
+        assert_eq!(streamed(&mut records), [Ok((1, vec![1]))]);
     }
 
     // req: SNAP-001 (a header of a product's own, and a stream that fails inside it)
