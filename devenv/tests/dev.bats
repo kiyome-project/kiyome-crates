@@ -288,6 +288,17 @@ EOF
     run ! logged --dns-search
 }
 
+# req: DEV-004
+@test "MEMORY limits the memory, without swap" {
+    MEMORY=8g run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --memory "$LOG" | grep -qxF 8g
+    grep -xF -A1 -- --memory-swap "$LOG" | grep -qxF 8g
+    : >"$LOG"
+    run "$WS/dev" true
+    run ! logged --memory
+}
+
 @test "image verify pins the signer to the protected ref and cosign to a digest" {
     printf 'image = "ghcr.io/o/kiyome-dev"\ndigest = "%s"\n' "$DIGEST" >"$WS/devenv/image.lock"
     run "$WS/dev" image verify
