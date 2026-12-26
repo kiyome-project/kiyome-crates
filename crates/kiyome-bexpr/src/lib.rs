@@ -44,11 +44,12 @@ const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// A compiled-size limit for [`parse_limited`], in bytes, for filters of
 /// clients that are not trusted.
 ///
-/// One search with the slowest patterns found that fit took up to 15 s over
-/// a text of 1 MiB, and up to 51 s over one of 4 MiB. [`Filter::matches_while`]
-/// cannot stop inside one search.
+/// One search takes time in proportion to the text: with the slowest patterns
+/// found that fit, some 10 s for each MiB. [`Filter::matches_while`] cannot stop
+/// inside one search.
 ///
-/// `^\pL$` needs 43 KiB and `^.{1,64}$` 66 KiB.
+/// `^\pL$` needs 43 KiB and `^.{1,64}$` 66 KiB; a pattern with `\B` needs 1 KiB
+/// for it.
 pub const SMALL_REGEX: usize = 68 * 1024;
 
 /// What a set that can be nearly all of Unicode counts as in [`WORK_MAX`], such
@@ -284,15 +285,10 @@ impl Filter {
     fn search(&self, field: Option<&Value>, pattern: &str) -> Result<bool, &'static str> {
         match field {
             None => Ok(false),
-            Some(Value::String(s)) => Ok(self.regexes.get(pattern).is_some_and(|re| {
-                // `is_match` of `\B|é` misses the `é` of `aéb`, `find` does not. It is no
-                // answer for all: `.*` takes it 1000 times as long.
-                if re.as_str().contains(r"\B") {
-                    re.find(s).is_some()
-                } else {
-                    re.is_match(s)
-                }
-            })),
+            // Never `find`: one search of it can take quadratic time ([`from_go`]).
+            Some(Value::String(s)) => {
+                Ok(self.regexes.get(pattern).is_some_and(|re| re.is_match(s)))
+            }
             Some(_) => Err("matches needs a string"),
         }
     }
@@ -422,6 +418,8 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
     let last_name = pattern
         .rfind(":]")
         .map_or(usize::MAX, |at| pattern.len() - at);
+    // The groups that are open.
+    let mut groups = 0_usize;
     let mut rest = pattern;
     while let Some(c) = rest.chars().next() {
         if let Some(set) = take_set(&mut rest, work)? {
@@ -450,14 +448,23 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
             take_brackets(&mut rest, &mut out, last_name, work)?;
         } else {
             rest = rest.strip_prefix(c).unwrap_or_default();
-            if c == '(' && has_other_flags(rest) {
-                return Err("invalid or unsupported Perl syntax");
-            }
-            if c == '{' && !is_repeat(rest) {
-                out.push('\\');
+            match c {
+                '(' if has_other_flags(rest) => {
+                    return Err("invalid or unsupported Perl syntax");
+                }
+                '(' => groups += 1,
+                ')' => groups = groups.checked_sub(1).ok_or("unexpected )")?,
+                '{' if !is_repeat(rest) => out.push('\\'),
+                _ => {}
             }
             out.push(c);
         }
+    }
+    if out.contains(r"\B") {
+        // The empty match of `\B` between the bytes of an `é` is none. Having found one,
+        // `is_match` can miss a later match, and `find` starts again for each. This goes from
+        // character to character itself.
+        out = format!(r"\A(?s:.)*?(?:{out})");
     }
     Ok(out)
 }
