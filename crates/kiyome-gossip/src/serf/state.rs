@@ -1252,7 +1252,9 @@ impl Serf {
     }
 
     /// The push/pull user state, `[2]` + the §12.4 body: the three clocks, every member's
-    /// status time, the left members and the whole event buffer.
+    /// status time, the left members and the whole event buffer. A leaving member has no
+    /// status time in it: the peer reads the time of a name that is not left as a join, and
+    /// then the leave intent of the same time, which is still on its way, as an old one.
     #[must_use]
     pub fn local_state(&self) -> Vec<u8> {
         let left = self
@@ -1264,6 +1266,7 @@ impl Serf {
             status_ltimes: self
                 .members
                 .values()
+                .filter(|m| m.status != MemberStatus::Leaving)
                 .map(|m| (m.name.clone(), m.status_ltime))
                 .collect(),
             left_members: left.map(|m| m.name.clone()).collect(),
