@@ -284,9 +284,15 @@ impl Filter {
     fn search(&self, field: Option<&Value>, pattern: &str) -> Result<bool, &'static str> {
         match field {
             None => Ok(false),
-            Some(Value::String(s)) => {
-                Ok(self.regexes.get(pattern).is_some_and(|re| re.is_match(s)))
-            }
+            Some(Value::String(s)) => Ok(self.regexes.get(pattern).is_some_and(|re| {
+                // `is_match` of `\B|é` misses the `é` of `aéb`, `find` does not. It is no
+                // answer for all: `.*` takes it 1000 times as long.
+                if re.as_str().contains(r"\B") {
+                    re.find(s).is_some()
+                } else {
+                    re.is_match(s)
+                }
+            })),
             Some(_) => Err("matches needs a string"),
         }
     }
@@ -377,11 +383,13 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// `.`, `\pL` and `(?i)` know Unicode in both (unsu
 /// `docs/protocol/http-api.md` §9.25, <https://pkg.go.dev/regexp/syntax>).
 ///
-/// Differences that stay, found by comparing with Go 1.26.11: a repeat of a
-/// repeat (`x**`), more than 1000 repeats (`a{1001}`) and `\p{Script=Greek}`
-/// are taken here and refused by Go. Octal escapes (`\101`), `\p{^L}`, a repeat
-/// after flags (`a(?i)*`) and two groups of one name are refused here and taken
-/// by Go.
+/// Differences that stay, found by comparing with Go 1.26.11, are such as
+/// these. Taken here and refused by Go: a repeat of a repeat (`x**`), more than
+/// 1000 repeats (`a{1001}`), other names of properties (`\p{Script=Greek}`,
+/// `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`), and `(?\:a)`. Refused
+/// here and taken by Go: octal escapes (`\101`), `\p{^L}`, a repeat after flags
+/// (`a(?i)*`) or a `?` after `\Q\E`, two groups of one name, `(?P<1>a)`, `(?)`
+/// and a flag given twice (`(?ii)`).
 ///
 /// The regular expressions of one filter have a budget together, for the time
 /// that they take to compile: 16 KiB of text without wide sets. Each `\p` takes
@@ -420,6 +428,10 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
             out.push_str(set);
         } else if let Some(text) = rest.strip_prefix(r"\Q") {
             let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
+            // The `?` would be read with what is before the `\Q\E`, as in `a+?`.
+            if text.is_empty() && after.starts_with('?') {
+                return Err("missing argument to repetition operator: `?`");
+            }
             out.push_str(&regex::escape(text));
             rest = after;
         } else if let Some((at, after)) = rest
