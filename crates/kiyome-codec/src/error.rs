@@ -22,6 +22,10 @@ pub enum Error {
     /// Nesting deeper than the decoder allows.
     #[error("nesting deeper than {0} levels")]
     TooDeep(usize),
+    /// More structs inside each other than
+    /// [`Options::max_struct_depth`](crate::Options::max_struct_depth) allows.
+    #[error("more than {0} structs inside each other")]
+    StructDepth(usize),
     /// A value outside msgpack's integer range, or a length above `u32::MAX`.
     #[error("{0} does not fit in msgpack")]
     OutOfRange(&'static str),

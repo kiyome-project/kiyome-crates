@@ -51,6 +51,10 @@ pub struct Deserializer<'de> {
     depth: usize,
     /// No limit is a budget of `u64::MAX`, which input cannot reach.
     budget: Budget,
+    /// The structs around the current position.
+    structs: usize,
+    /// The most of them; no limit is `usize::MAX`, which input cannot reach.
+    max_structs: usize,
 }
 
 impl<'de> Deserializer<'de> {
@@ -61,12 +65,15 @@ impl<'de> Deserializer<'de> {
     }
 
     /// A deserializer at the start of `input` with the decode budget of
-    /// `opts` ([`Options::max_elements`]). The budget belongs to the
-    /// deserializer and covers every value decoded through it, not one
-    /// value each.
+    /// `opts` ([`Options::max_elements`]) and its limit on structs inside each
+    /// other. The budget belongs to the deserializer and covers every value
+    /// decoded through it, not one value each.
     #[must_use]
     pub fn with_options(input: &'de [u8], opts: Options) -> Self {
-        Self::with_budget(input, Budget::new(opts.max_elements.unwrap_or(u64::MAX)))
+        Self {
+            max_structs: opts.max_struct_depth.unwrap_or(usize::MAX),
+            ..Self::with_budget(input, Budget::new(opts.max_elements.unwrap_or(u64::MAX)))
+        }
     }
 
     /// A deserializer at the start of `input` that counts against `budget`.
@@ -76,6 +83,8 @@ impl<'de> Deserializer<'de> {
             pos: 0,
             depth: 0,
             budget,
+            structs: 0,
+            max_structs: usize::MAX,
         }
     }
 
@@ -452,6 +461,12 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.deserialize_any(visitor)
+        if self.structs == self.max_structs {
+            return Err(Error::StructDepth(self.max_structs));
+        }
+        self.structs += 1;
+        let value = self.deserialize_any(visitor)?;
+        self.structs -= 1;
+        Ok(value)
     }
 }
