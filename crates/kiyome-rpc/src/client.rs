@@ -178,9 +178,10 @@ pub enum CallError {
 /// and never reused; nor is an idle stream that the server has ended. A FIN that arrives only after
 /// a call took the stream still fails that call: the pool does not send a request twice.
 ///
-/// A session is dialled again when its connection has ended, when it was idle for `idle_timeout`,
-/// or when a call timed out without a single byte arriving on the session since its request was
-/// sent (a dead peer or a broken path, which TCP may not report for minutes).
+/// A session is dialled again when its connection has ended (once more for a call that finds out
+/// while it opens its stream, before anything of its request is sent), when it was idle for
+/// `idle_timeout`, or when a call timed out without a single byte arriving on the session since
+/// its request was sent (a dead peer or a broken path, which TCP may not report for minutes).
 pub struct Pool<N: Net> {
     net: N,
     cfg: PoolConfig,
@@ -329,11 +330,14 @@ impl<N: Net> Pool<N> {
         body: &[u8],
         sent: &mut Option<(Arc<Session>, u64)>,
     ) -> Result<HeldReply, CallError> {
-        let (session, permit) = self.checkout(addr).await?;
-        let idle = poll_fn(|cx| Poll::Ready(session.take_idle(cx))).await;
-        let mut stream = match idle {
-            Some(stream) => stream,
-            None => session.open(&self.cfg).await?,
+        let (mut session, mut permit) = self.checkout(addr).await?;
+        let mut stream = if let Ok(stream) = session.stream(&self.cfg).await {
+            stream
+        } else {
+            // The session ended since the checkout. Nothing of the request is out yet, so this
+            // cannot send it twice; from here on a failure is the call's.
+            (session, permit) = self.checkout(addr).await?;
+            session.stream(&self.cfg).await?
         };
         // rpc.md §2: one Seq counter for the whole session.
         let seq = session.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -577,6 +581,14 @@ impl Session {
         self.shared.received.load(Ordering::Relaxed)
     }
 
+    /// An idle stream, or a new one; fails only when the session has ended.
+    async fn stream(&self, cfg: &PoolConfig) -> Result<Stream, CallError> {
+        match poll_fn(|cx| Poll::Ready(self.take_idle(cx))).await {
+            Some(stream) => Ok(stream),
+            None => self.open(cfg).await,
+        }
+    }
+
     /// Opens a stream. yamux sends its SYN with the first data, so an unused one costs nothing
     /// on the wire.
     async fn open(&self, cfg: &PoolConfig) -> Result<Stream, CallError> {
@@ -746,9 +758,120 @@ impl AsyncWrite for Counted {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, BufWriter};
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncReadExt, BufWriter, DuplexStream};
+    use tokio::sync::Notify;
 
     use super::*;
+    use crate::{Reply, Router, SessionConfig, serve_session};
+
+    /// A server behind [`Net`] that counts its connections and its calls. `Test.Die` ends the
+    /// connection without an answer.
+    #[derive(Clone, Default)]
+    struct Server {
+        dials: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+        dead: Arc<Notify>,
+    }
+
+    impl Net for Server {
+        type Stream = DuplexStream;
+        type Listener = ();
+
+        async fn accept(&self, (): &()) -> io::Result<(DuplexStream, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        fn connect(&self, _: &str) -> impl Future<Output = io::Result<DuplexStream>> + Send {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (io, mut peer) = tokio::io::duplex(1 << 16);
+            let server = self.clone();
+            tokio::spawn(async move {
+                peer.read_u8().await.unwrap();
+                let dead = Arc::clone(&server.dead);
+                let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+                tokio::select! {
+                    _ = serve_session(Box::new(peer), addr, server, SessionConfig::default()) => {}
+                    () = dead.notified() => {}
+                }
+            });
+            std::future::ready(Ok(io))
+        }
+    }
+
+    impl Router for Server {
+        async fn call(&self, method: String, body: Vec<u8>, _: SocketAddr) -> Reply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if method == "Test.Die" {
+                self.dead.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(body)
+        }
+    }
+
+    impl Server {
+        /// A pool with a session to `a` that ends when its first stream is asked for: as if its
+        /// connection had ended just after the call took it.
+        async fn pool_with_an_ending_session(&self) -> Pool<Self> {
+            let preamble = Preamble { tls: None, byte: 1 };
+            let pool = Pool::new(self.clone(), PoolConfig::new(preamble));
+            let shared = Arc::new(Shared {
+                permits: Arc::new(Semaphore::new(1)),
+                idle: Mutex::default(),
+                streams: 1,
+                last: Mutex::new(Instant::now()),
+                received: AtomicU64::new(0),
+            });
+            let (opens, mut rx) = mpsc::unbounded_channel();
+            let session = Session {
+                opens,
+                seq: AtomicU64::new(0),
+                shared: Arc::clone(&shared),
+                driver: tokio::spawn(async move {
+                    let open: Option<Opener> = rx.recv().await;
+                    shared.close();
+                    drop(open);
+                }),
+            };
+            let slot = Arc::clone(lock(&pool.slots).entry("a".into()).or_default());
+            *slot.lock().await = Some(Arc::new(session));
+            pool
+        }
+
+        fn seen(&self) -> (usize, usize) {
+            let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+            (count(&self.dials), count(&self.calls))
+        }
+    }
+
+    // req: ARC-6 (nothing of the request was sent, so it is no second one)
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ends_before_the_stream_opens_is_dialled_again() {
+        let server = Server::default();
+        let pool = server.pool_with_an_ending_session().await;
+        let reply = pool.call("a", "Test.Echo", b"\x01").await;
+        assert_eq!(reply.unwrap(), b"\x01");
+        assert_eq!(server.seen(), (1, 1));
+    }
+
+    // req: ARC-6
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_may_have_left_is_not_sent_again() {
+        let server = Server::default();
+        // On a stream of its own, and on one after an echo; the first has dialled again already.
+        let pool = server.pool_with_an_ending_session().await;
+        for seen in [(1, 1), (2, 3)] {
+            let reply = pool.call("a", "Test.Die", b"\x01").await;
+            assert!(matches!(reply, Err(CallError::Io(_))), "{reply:?}");
+            assert_eq!(server.seen(), seen);
+            if seen.0 == 1 {
+                pool.call("a", "Test.Echo", b"\x01").await.unwrap();
+            }
+        }
+    }
 
     // req: ARC-6
     #[tokio::test(start_paused = true)]
