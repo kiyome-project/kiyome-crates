@@ -416,6 +416,32 @@ pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError
     parse_with(src, regex_size, true)
 }
 
+/// Compiles `pattern` as [`parse_limited`] does for a filter with this one, for use without a
+/// filter.
+///
+/// Use it for `is_match` only: it matches the texts that Go's reading of `pattern` does, but where
+/// a match begins, what is in its groups and their names can differ.
+///
+/// # Errors
+/// [`FilterError::Parse`] with the message of [`parse_limited`], at 0.
+pub fn compile(pattern: &str, regex_size: usize) -> Result<Regex, FilterError> {
+    build(pattern, regex_size, Some(&mut 0)).map_err(|e| parse_error(0, &e))
+}
+
+/// Compiles `pattern`: one of Go if there is `work` to add to ([`from_go`]), else one of the
+/// crate `regex`.
+fn build(pattern: &str, regex_size: usize, work: Option<&mut u32>) -> Result<Regex, String> {
+    let pattern = match work {
+        Some(work) => Cow::Owned(from_go(pattern, work)?),
+        None => Cow::Borrowed(pattern),
+    };
+    RegexBuilder::new(&pattern)
+        .size_limit(regex_size)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 /// The names Go has between `[:` and `:]`.
 const CLASS_NAMES: [&str; 14] = [
     "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
@@ -1020,16 +1046,8 @@ impl Parser {
                     &format!("filter has more than {MAX_REGEXES} distinct regular expressions"),
                 ));
             }
-            let pattern = if self.go_regexes {
-                Cow::Owned(from_go(&value, &mut self.work).map_err(|e| parse_error(at, e))?)
-            } else {
-                Cow::Borrowed(&value)
-            };
-            let re = RegexBuilder::new(&pattern)
-                .size_limit(self.regex_size)
-                .dfa_size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|e| parse_error(at, &e.to_string()))?;
+            let work = self.go_regexes.then_some(&mut self.work);
+            let re = build(&value, self.regex_size, work).map_err(|e| parse_error(at, &e))?;
             self.regexes.insert(value.clone(), re);
         }
         Ok(Expr::Match {
