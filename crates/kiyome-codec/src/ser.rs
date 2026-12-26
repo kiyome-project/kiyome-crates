@@ -66,7 +66,9 @@ pub struct Options {
     /// For a type that contains itself: each level of it takes far more stack
     /// than one of a free value. Maps, arrays and options between two structs
     /// do not count, and neither do types whose `Deserialize` does not ask for
-    /// a struct, such as enums and structs with a `flatten` field.
+    /// a struct, such as enums and structs with a `flatten` field, nor anything
+    /// inside an untagged or internally tagged enum or a flattened field, which
+    /// serde decodes from a buffer of its own.
     pub max_struct_depth: Option<usize>,
 }
 
