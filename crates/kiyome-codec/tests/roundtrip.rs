@@ -459,3 +459,19 @@ fn declared_lengths_do_not_drive_preallocation() {
     assert_eq!(entries.len(), n as usize);
     assert!(entries.capacity() > entries.len());
 }
+
+#[test]
+fn the_text_of_an_error_is_cut_at_1_kib() {
+    let text = |n: usize, end: &str| "x".repeat(n) + end;
+    for (long, want) in [
+        (text(1024, ""), text(1024, "")),
+        (text(1022, "\u{fc}"), text(1022, "\u{fc}")),
+        (text(1025, ""), text(1024, "\u{2026}")),
+        // Not within a character.
+        (text(1023, "\u{fc}"), text(1023, "\u{2026}")),
+    ] {
+        let want = Error::Message(want);
+        assert_eq!(<Error as serde::de::Error>::custom(&long), want);
+        assert_eq!(<Error as serde::ser::Error>::custom(&long), want);
+    }
+}

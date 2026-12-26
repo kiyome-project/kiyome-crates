@@ -184,4 +184,15 @@ fn the_heap_stays_within_twice_the_budget() {
     let room = usize::try_from(elements).unwrap() * size_of::<Deep>();
     let twice = usize::try_from(2 * limit).unwrap();
     assert!(heap <= twice + room, "{heap} bytes");
+
+    // A long text where a flag belongs: the error does not repeat it, with a limit or without.
+    for byte in ["x", "\x01", "\x7f"] {
+        let text = Value::str(&byte.repeat(8 << 20));
+        let input = to_vec(&field("flags", map(1, &text))).unwrap();
+        for mut budget in [bytes(64 << 10), Budget::new(u64::MAX)] {
+            let (decoded, heap) = growth(|| from_slice_partial_budget::<Task>(&input, &mut budget));
+            assert!(matches!(decoded.err(), Some(Error::Message(_))), "{byte:?}");
+            assert!(heap <= 16 << 10, "{byte:?}: {heap} bytes");
+        }
+    }
 }

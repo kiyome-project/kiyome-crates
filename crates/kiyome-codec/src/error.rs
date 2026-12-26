@@ -1,6 +1,6 @@
 //! Codec errors.
 
-use std::fmt::Display;
+use std::fmt::{self, Display, Write};
 
 /// An encoding or decoding failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,20 +45,43 @@ pub enum Error {
         /// The budget.
         limit: u64,
     },
-    /// Any other error, including those raised by serde implementations.
+    /// Any other error, including those raised by serde implementations. Their
+    /// text can quote the input: it is cut at 1 KiB, and then ends with `…`.
     #[error("{0}")]
     Message(String),
 }
 
+/// Takes the first KiB of a text and stops its writer there.
+struct Cut(String);
+
+impl Write for Cut {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = s.floor_char_boundary(1024 - self.0.len());
+        self.0.push_str(&s[..end]);
+        if end < s.len() {
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+fn message(msg: &impl Display) -> Error {
+    let mut text = Cut(String::new());
+    if write!(text, "{msg}").is_err() {
+        text.0.push('…');
+    }
+    Error::Message(text.0)
+}
+
 impl serde::ser::Error for Error {
     fn custom<T: Display>(msg: T) -> Self {
-        Error::Message(msg.to_string())
+        message(&msg)
     }
 }
 
 impl serde::de::Error for Error {
     fn custom<T: Display>(msg: T) -> Self {
-        Error::Message(msg.to_string())
+        message(&msg)
     }
 }
 
