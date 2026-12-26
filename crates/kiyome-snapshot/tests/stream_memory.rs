@@ -3,11 +3,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test-only
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 
 use kiyome_snapshot::{
     ArchiveError, Configuration, Limits, RecordReader, SnapshotMeta, StateBin, StateBinError,
-    read_archive_streamed, write_archive_with,
+    read_archive, read_archive_streamed, write_archive_with,
 };
 
 #[global_allocator]
@@ -50,6 +50,19 @@ fn the_stream_is_not_held() {
         })
     });
     assert_eq!(read.unwrap().1, 4096);
+    assert!(held < 2 * MIB, "{held} bytes");
+
+    // A GNU long link of 1 GiB before the members.
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::GNULongLink);
+    link.set_size(1 << 30);
+    link.set_cksum();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(link.as_bytes()).unwrap();
+    io::copy(&mut io::repeat(b'x').take(1 << 30), &mut gz).unwrap();
+    let hostile = gz.finish().unwrap();
+    let (read, held) = growth(|| read_archive(hostile.as_slice()));
+    assert!(matches!(read, Err(ArchiveError::Unexpected(_))), "{read:?}");
     assert!(held < 2 * MIB, "{held} bytes");
 
     // A record of 8 MiB, and a small one after it.

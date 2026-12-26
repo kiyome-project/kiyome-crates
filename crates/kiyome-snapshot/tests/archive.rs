@@ -13,7 +13,8 @@ use std::io::Read;
 
 use kiyome_snapshot::{
     ArchiveError, Configuration, Limits, Server, SnapshotMeta, StateBin, read_archive,
-    read_archive_with_limits, snapshot_id, write_archive, write_archive_with,
+    read_archive_streamed, read_archive_with_limits, snapshot_id, write_archive,
+    write_archive_with,
 };
 use sha2::{Digest, Sha256};
 
@@ -517,36 +518,63 @@ fn lying_header_is_bounded() {
     );
 }
 
+// req: SNAP-001, ARC-6 (the tar reader would hold the data of such an entry, or read on for it)
 #[test]
-fn long_name_entry_is_capped() {
-    // req: SNAP-001
-    // A GNU long-name entry is buffered by the tar reader before any member
-    // check; the cap on the whole stream stops it.
-    let mut tar = Vec::new();
-    let mut h = tar::Header::new_gnu();
-    h.set_entry_type(tar::EntryType::GNULongName);
-    h.set_size(200_000);
-    h.set_cksum();
-    tar.extend_from_slice(h.as_bytes());
-    tar.extend(std::iter::repeat_n(b'a', 200_000));
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    std::io::Write::write_all(&mut gz, &tar).unwrap();
-    let archive = gz.finish().unwrap();
-    let limits = Limits {
-        state_bin: 10,
-        small_member: 10,
+fn entries_that_describe_others_are_refused_unread() {
+    for kind in [
+        tar::EntryType::GNULongName,
+        tar::EntryType::GNULongLink,
+        tar::EntryType::XHeader,
+        tar::EntryType::XGlobalHeader,
+        tar::EntryType::GNUSparse,
+    ] {
+        for mut header in [tar::Header::new_gnu(), tar::Header::new_ustar()] {
+            header.set_path("meta.json").unwrap();
+            header.set_entry_type(kind);
+            header.set_size(200_000);
+            header.set_cksum();
+            // The data is not even there.
+            let e = err(&gz(header.as_bytes()));
+            assert!(
+                matches!(&e, ArchiveError::Unexpected(name) if name == "meta.json"),
+                "{kind:?}: {e:?}"
+            );
+        }
+    }
+}
+
+// req: SNAP-001 (over 8 GiB the size is not octal; the archive ends after the header)
+#[test]
+fn a_size_over_8_gib_is_read() {
+    let size = (9 << 30) + 1;
+    let meta = SnapshotMeta::new(1, 1, 0, Configuration::default(), 1);
+    let mut archive = Vec::new();
+    let cut = |_: &mut dyn std::io::Write| Err(std::io::ErrorKind::Other.into());
+    write_archive_with(&mut archive, &meta, size, 0, cut).unwrap_err();
+    let mut called = false;
+    let mut read = |state_bin| {
+        let limits = Limits {
+            state_bin,
+            ..Limits::DEFAULT
+        };
+        called = false;
+        let result = read_archive_streamed(archive.as_slice(), limits, |_| {
+            called = true;
+            Ok::<_, ArchiveError>(())
+        });
+        (called, result.unwrap_err())
     };
-    let e = read_archive_with_limits(archive.as_slice(), limits).unwrap_err();
-    assert!(
-        matches!(
-            e,
+    assert!(matches!(read(size), (true, ArchiveError::Tar(_))));
+    assert!(matches!(
+        read(size - 1),
+        (
+            false,
             ArchiveError::TooLarge {
-                member: "archive",
+                member: "state.bin",
                 ..
             }
-        ),
-        "{e}"
-    );
+        )
+    ));
 }
 
 /// `write_archive_with` given `state` in pieces of `piece` bytes, flushing
