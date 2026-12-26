@@ -939,7 +939,7 @@ mod limits {
                 let time = |bytes: usize| {
                     let text = unit.repeat(bytes / unit.len()) + end;
                     let item = json!({"Output": text});
-                    (0..5)
+                    (0..25)
                         .map(|_| {
                             let start = std::time::Instant::now();
                             filter.matches(&item).unwrap();
@@ -948,7 +948,7 @@ mod limits {
                         .min()
                         .unwrap()
                 };
-                let (short, long) = (time(4 << 10), time(64 << 10));
+                let (short, long) = (time(1 << 10), time(16 << 10));
                 assert!(
                     long < 64 * short,
                     "{pattern} on {unit}…{end}: {short:?}, {long:?}"
