@@ -878,6 +878,14 @@ mod limits {
             "(?P<>a)",
             "(?P<x",
             "(?P<x>a",
+            // The `?` after a name begins no other group, and what is no name for Go is none.
+            "(?P<x>?:a)",
+            "(?<x>?x)a",
+            "(?P<x>?P<n>a)",
+            "(?P<x>(?i)?:a)",
+            r"(?P<x>\Q\E?:a)",
+            "(?P<a.b>x)",
+            "(?P<a[>b])",
             // Go takes these (`parse_limited`).
             "(?)a",
             r"a(?i)\Q\E*",
@@ -1046,6 +1054,9 @@ mod limits {
             let err = parsed(most * 5 / 4 + 1).unwrap_err().to_string();
             assert!(err.contains("too many wide classes"), "{unit}: {err}");
         }
+        // With the flag `x` the crate would read one range over all, from the blank on.
+        let hidden = "[! - \u{10ffff}]".repeat(1500);
+        assert!(limited(&format!("(?P<a>?xi)(?:{hidden}){{0}}")).is_err());
         // Once for equal patterns, and together for others.
         let terms = |f: fn(usize) -> String| {
             let terms: Vec<_> = (0..16)
