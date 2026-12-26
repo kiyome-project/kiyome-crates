@@ -390,13 +390,13 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// `.`, `\pL` and `(?i)` know Unicode in both (unsu
 /// `docs/protocol/http-api.md` §9.25, <https://pkg.go.dev/regexp/syntax>).
 ///
-/// Differences that stay, found by comparing with Go 1.26.11, are such as
-/// these. Taken here and refused by Go: a repeat of a repeat (`x**`), more than
-/// 1000 repeats (`a{1001}`), other names of properties (`\p{Script=Greek}`,
-/// `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`). Refused here and taken
-/// by Go: octal escapes (`\101`), `\p{^L}`, a repeat after flags (`a(?i)*`) or a
-/// `?` after `\Q\E`, two groups of one name, `(?P<1>a)`, `(?)` and a flag given
-/// twice (`(?ii)`).
+/// Differences that stay, found by comparing with Go 1.26.11 and 1.27.2, are
+/// such as these. Taken here and refused by Go: a repeat of a repeat (`x**`),
+/// more than 1000 repeats (`a{1001}`), other names of properties
+/// (`\p{Script=Greek}`, `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`).
+/// Refused here and taken by Go: a `?` after `\Q\E`, a repeat after flags and
+/// `\Q\E` (`a(?i)\Q\E*`) or after flags that follow such a repeat
+/// (`a(?i)*(?i)*`), and `(?)`.
 ///
 /// The regular expressions of one filter have a budget together, for the time
 /// that they take to compile: 16 KiB of text without wide sets. Each `\p` takes
@@ -463,10 +463,13 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
         .map_or(usize::MAX, |at| pattern.len() - at);
     // The groups that are open.
     let mut groups = 0_usize;
+    // Where the flags directly before `rest`, such as `(?i)(?s)`, begin in `out`.
+    let mut flags = None;
     let mut rest = pattern;
     while let Some(c) = rest.chars().next() {
+        let flags_before = flags.take();
         if let Some(set) = take_set(&mut rest, work)? {
-            out.push_str(set);
+            out.push_str(&set);
         } else if let Some(text) = rest.strip_prefix(r"\Q") {
             let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
             // The `?` would be read with what is before the `\Q\E`, as in `a+?`.
@@ -489,12 +492,21 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
         } else if let Some(items) = rest.strip_prefix('[') {
             rest = items;
             take_brackets(&mut rest, &mut out, last_name, work)?;
+        } else if rest.starts_with("(?") {
+            let at = out.len();
+            if take_flags(&mut rest, &mut out)? {
+                flags = flags_before.or(Some(at));
+            } else {
+                groups += 1;
+            }
+        } else if let Some((at, (repeat, after))) = flags_before.zip(split_repeat(rest)) {
+            // For Go it repeats what is before the flags. A `?` there could make another repeat
+            // one that is not greedy; to be greedy or not makes no difference to a search.
+            out.insert_str(at, if repeat == "?" { "{0,1}" } else { repeat });
+            rest = after.strip_prefix('?').unwrap_or(after);
         } else {
             rest = rest.strip_prefix(c).unwrap_or_default();
             match c {
-                '(' if has_other_flags(rest) => {
-                    return Err("invalid or unsupported Perl syntax");
-                }
                 '(' => groups += 1,
                 ')' => groups = groups.checked_sub(1).ok_or("unexpected )")?,
                 '{' if !is_repeat(rest) => out.push('\\'),
@@ -520,15 +532,55 @@ fn add_work(work: &mut u32, more: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether a group with `group` after its `(` has a flag that Go has not, or
-/// what is no flag, such as `\Q`.
-fn has_other_flags(group: &str) -> bool {
-    group.strip_prefix('?').is_some_and(|group| {
-        let after = group.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '-');
-        let flags = group.strip_suffix(after).unwrap_or_default();
-        let name = after.starts_with('<') && matches!(flags, "" | "P");
-        flags.contains(['x', 'u', 'R']) || !(name || after.starts_with([':', ')']))
-    })
+/// Takes the `(?` of a group with its flags or its name from the front of `rest`, and says whether
+/// that was the whole group, as `(?i)` is.
+fn take_flags(rest: &mut &str, out: &mut String) -> Result<bool, &'static str> {
+    let group = rest.strip_prefix("(?").unwrap_or_default();
+    let after = group.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '-');
+    let flags = group.strip_suffix(after).unwrap_or_default();
+    *rest = after;
+    if let Some(name) = after
+        .strip_prefix('<')
+        .filter(|_| matches!(flags, "" | "P"))
+    {
+        // The crate refuses a name that comes twice, and a search needs none.
+        let end = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(after) = end.strip_prefix('>').filter(|_| end.len() < name.len()) {
+            *rest = after;
+            out.push('(');
+        } else {
+            out.push_str("(?P");
+        }
+        return Ok(false);
+    }
+    // Flags that Go has not, or what is no flag, such as `\Q`.
+    if flags.contains(['x', 'u', 'R']) || !after.starts_with([':', ')']) {
+        return Err("invalid or unsupported Perl syntax");
+    }
+    out.push_str("(?");
+    // The crate refuses a flag that comes twice; the last one counts.
+    out.extend(
+        flags
+            .char_indices()
+            .filter(|&(at, c)| c == '-' || flags.rfind(c) == Some(at))
+            .map(|(_, c)| c),
+    );
+    let Some(after) = after.strip_prefix(')') else {
+        return Ok(false);
+    };
+    *rest = after;
+    out.push(')');
+    Ok(true)
+}
+
+/// Splits the repeat off that `rest` begins with, without the `?` of one that is not greedy.
+fn split_repeat(rest: &str) -> Option<(&str, &str)> {
+    let end = match rest.split_at_checked(1)? {
+        ("*" | "+" | "?", _) => 1,
+        ("{", after) if is_repeat(after) => rest.find('}')? + 1,
+        _ => return None,
+    };
+    rest.split_at_checked(end)
 }
 
 /// Whether `{` with `rest` after it is a repeat: `{2}`, `{2,}` or `{2,3}`, but
@@ -570,7 +622,7 @@ fn take_brackets(
             if set.starts_with("[^") || set.starts_with('\\') {
                 size = size.saturating_add(WIDE);
             }
-            out.push_str(set);
+            out.push_str(&set);
             continue;
         }
         let name = rest
@@ -608,7 +660,7 @@ fn take_brackets(
 
 /// Takes what is no single character, and the same in brackets and out of
 /// them, from the front of `rest`.
-fn take_set<'a>(rest: &mut &'a str, work: &mut u32) -> Result<Option<&'a str>, &'static str> {
+fn take_set<'a>(rest: &mut &'a str, work: &mut u32) -> Result<Option<Cow<'a, str>>, &'static str> {
     let Some((go, after)) = rest.split_at_checked(2) else {
         return Ok(None);
     };
@@ -629,12 +681,18 @@ fn take_set<'a>(rest: &mut &'a str, work: &mut u32) -> Result<Option<&'a str>, &
             };
             *rest = after;
             add_work(work, WIDE)?;
+            // The crate has no `^` in a name: `\p{^L}` is `\P{L}`.
+            let set = match set.get(2..).and_then(|name| name.strip_prefix("{^")) {
+                Some(name) if go == r"\p" => format!(r"\P{{{name}").into(),
+                Some(name) => format!(r"\p{{{name}").into(),
+                None => set.into(),
+            };
             return Ok(Some(set));
         }
         _ => return Ok(None),
     };
     *rest = after;
-    Ok(Some(set))
+    Ok(Some(set.into()))
 }
 
 /// Takes one character, escaped or not, from the front of `rest`, and escapes
@@ -648,6 +706,14 @@ fn take_char(rest: &mut &str) -> Result<(String, u32), &'static str> {
         c = chars
             .next()
             .ok_or("trailing backslash at end of expression")?;
+        // An octal code; one digit but 0 is none.
+        let digits = rest.bytes().skip(1).take(3);
+        let digits = digits.map_while(|b| char::from(b).to_digit(8));
+        let (len, point) = digits.fold((0, 0), |(len, point), digit| (len + 1, point * 8 + digit));
+        if len > 1 || c == '0' {
+            *rest = rest.get(1 + len..).unwrap_or_default();
+            return Ok((format!(r"\x{{{point:x}}}"), point));
+        }
         let code = match c {
             'a' | 'f' | 'n' | 'r' | 't' | 'v' => 2,
             'x' if chars.as_str().starts_with('{') => rest.find('}').ok_or(INVALID)? + 1,
