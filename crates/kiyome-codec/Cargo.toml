@@ -13,6 +13,8 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+dhat.workspace = true
+indexmap.workspace = true
 proptest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_bytes.workspace = true

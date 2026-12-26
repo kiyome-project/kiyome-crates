@@ -56,8 +56,32 @@ pub struct Options {
     /// chosen with that tradeoff in mind. Pre-allocation is capped by the input
     /// and the budget either way, but a one-byte `{}` still builds a
     /// defaulted struct, so the memory one input byte produces depends on
-    /// the target type: products cap memory themselves.
+    /// the target type: [`Options::max_bytes`] bounds it.
     pub max_elements: Option<u64>,
+    /// Decode budget in bytes of memory, or `None` for no limit. Over it the
+    /// decode stops with [`Error::ByteBudget`](crate::Error::ByteBudget)
+    /// before it takes the memory. Read where [`Options::max_elements`] is.
+    ///
+    /// Charged are, by their size in Rust and not on the wire:
+    /// - each element of a list, and each value behind a pointer (a `T` in an
+    ///   `Option<Box<T>>`), once: what lies inside another value, as a field
+    ///   does in its struct, is not charged again;
+    /// - each entry of a map twice, and its first one six times, with key and
+    ///   value rounded up to 8 bytes, for a map takes more than its entries,
+    ///   above all a small one;
+    /// - the length of each string and byte slice, but not of field names and
+    ///   of what is ignored.
+    ///
+    /// The heap that a decode takes, as the allocator is asked for it, stays
+    /// within twice the budget and what open lists hold room for, for derived
+    /// types of structs, `Vec`, `IndexMap`, `HashMap`, `BTreeMap`, boxes and
+    /// [`Value`](crate::Value). That room is four elements for each list, or
+    /// one for each 4 KiB of the budget over all of them. It can be more for
+    /// sets, for boxes of 8 bytes or less, for what a type's defaults put
+    /// on the heap, and for what serde decodes from a buffer of its own (an
+    /// untagged or internally tagged enum, a flattened field). An allocator
+    /// adds some bytes to each allocation, which are not counted.
+    pub max_bytes: Option<u64>,
     /// The most structs inside each other that one decode may build, or
     /// `None` for no limit but [`MAX_DEPTH`](crate::MAX_DEPTH). One more stops
     /// the decode with [`Error::StructDepth`](crate::Error::StructDepth) before
@@ -79,6 +103,7 @@ impl Options {
         Self {
             positive_signed_as_unsigned: true,
             max_elements: None,
+            max_bytes: None,
             max_struct_depth: None,
         }
     }
