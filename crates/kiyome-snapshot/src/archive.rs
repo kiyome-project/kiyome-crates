@@ -153,7 +153,8 @@ pub enum ArchiveError {
     /// A required file is missing.
     #[error("snapshot archive has no {0}")]
     Missing(&'static str),
-    /// A file other than `meta.json`, `state.bin` and `SHA256SUMS`.
+    /// A file other than `meta.json`, `state.bin` and `SHA256SUMS`, or an entry of a type that
+    /// [`read_archive_with_limits`] refuses, under any name.
     #[error("snapshot archive has an unexpected file {0:?}")]
     Unexpected(String),
     /// A file appears twice.
@@ -413,7 +414,8 @@ pub fn read_archive<R: Read>(input: R) -> Result<Archive, ArchiveError> {
 /// first entry that is not one of the three members fails the read unread.
 /// So does an entry that describes others or a sparse file (GNU `L`, `K` and
 /// `S`, PAX `x` and `g`), whatever its name: the tar reader would hold its data
-/// in memory, and neither the products' own archives nor ours have any.
+/// in memory. Ours have none; Go's tar writer, by which others may be made, adds an
+/// `x` entry only to a member of 8 GiB or more.
 ///
 /// # Errors
 /// An [`ArchiveError`] for input that is not gzip/tar, misses or duplicates
