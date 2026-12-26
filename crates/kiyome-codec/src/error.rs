@@ -37,6 +37,14 @@ pub enum Error {
         /// The budget.
         limit: u64,
     },
+    /// The decode would take more memory than
+    /// [`Options::max_bytes`](crate::Options::max_bytes) or a
+    /// [`Budget`](crate::Budget) allows.
+    #[error("input decodes to more than the budget of {limit} bytes")]
+    ByteBudget {
+        /// The budget.
+        limit: u64,
+    },
     /// Any other error, including those raised by serde implementations.
     #[error("{0}")]
     Message(String),

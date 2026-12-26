@@ -7,6 +7,8 @@
 //! accept their fields in any order and ignore unknown ones (unless the type
 //! says otherwise). Extension values are rejected: Nomad does not send them.
 
+use std::mem::{size_of, take};
+
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 
 use crate::error::{Error, Result};
@@ -15,24 +17,50 @@ use crate::ser::Options;
 /// Nesting limit, so hostile input cannot exhaust the stack.
 pub const MAX_DEPTH: usize = 256;
 
+/// The elements of a list or a map that a type may always take memory for before
+/// they are there: as many as a `Vec` takes at first.
+const HINT_MIN: u64 = 4;
+
 /// A decode budget shared across calls of
 /// [`from_slice_partial_budget`](crate::from_slice_partial_budget), in the
-/// units of [`Options::max_elements`]. Each call takes the units it uses,
-/// also when it fails; after [`Error::Budget`] none are left. Passing
+/// units of [`Options::max_elements`] and the bytes of [`Options::max_bytes`].
+/// Each call takes what it uses, also when it fails; after [`Error::Budget`]
+/// no units are left, after [`Error::ByteBudget`] no bytes. Passing
 /// `&mut Budget` shares it; a clone is an independent snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
     left: u64,
     limit: u64,
+    /// No limit is `u64::MAX`, which input cannot reach.
+    bytes: u64,
+    max_bytes: u64,
+    /// The most structs inside each other; no limit is `usize::MAX`.
+    max_structs: usize,
 }
 
 impl Budget {
-    /// A budget of `units`.
+    /// A budget of `units`, with no other limit.
     #[must_use]
     pub const fn new(units: u64) -> Self {
         Self {
             left: units,
             limit: units,
+            bytes: u64::MAX,
+            max_bytes: u64::MAX,
+            max_structs: usize::MAX,
+        }
+    }
+
+    /// The decode limits of `opts`. [`Options::max_struct_depth`] holds for
+    /// each call alone.
+    #[must_use]
+    pub fn with_options(opts: Options) -> Self {
+        let max_bytes = opts.max_bytes.unwrap_or(u64::MAX);
+        Self {
+            bytes: max_bytes,
+            max_bytes,
+            max_structs: opts.max_struct_depth.unwrap_or(usize::MAX),
+            ..Self::new(opts.max_elements.unwrap_or(u64::MAX))
         }
     }
 
@@ -40,6 +68,12 @@ impl Budget {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.left
+    }
+
+    /// Bytes not used yet; `u64::MAX` or little less without a limit.
+    #[must_use]
+    pub const fn remaining_bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
@@ -53,8 +87,9 @@ pub struct Deserializer<'de> {
     budget: Budget,
     /// The structs around the current position.
     structs: usize,
-    /// The most of them; no limit is `usize::MAX`, which input cannot reach.
-    max_structs: usize,
+    /// The size of the place that the next value goes to, which is charged
+    /// already or a part of what is: 0 if there is none.
+    place: usize,
 }
 
 impl<'de> Deserializer<'de> {
@@ -65,15 +100,12 @@ impl<'de> Deserializer<'de> {
     }
 
     /// A deserializer at the start of `input` with the decode budget of
-    /// `opts` ([`Options::max_elements`]) and its limit on structs inside each
-    /// other. The budget belongs to the deserializer and covers every value
-    /// decoded through it, not one value each.
+    /// `opts` ([`Options::max_elements`], [`Options::max_bytes`]) and its limit
+    /// on structs inside each other. The budget belongs to the deserializer and
+    /// covers every value decoded through it, not one value each.
     #[must_use]
     pub fn with_options(input: &'de [u8], opts: Options) -> Self {
-        Self {
-            max_structs: opts.max_struct_depth.unwrap_or(usize::MAX),
-            ..Self::with_budget(input, Budget::new(opts.max_elements.unwrap_or(u64::MAX)))
-        }
+        Self::with_budget(input, Budget::with_options(opts))
     }
 
     /// A deserializer at the start of `input` that counts against `budget`.
@@ -84,7 +116,7 @@ impl<'de> Deserializer<'de> {
             depth: 0,
             budget,
             structs: 0,
-            max_structs: usize::MAX,
+            place: 0,
         }
     }
 
@@ -159,9 +191,70 @@ impl<'de> Deserializer<'de> {
         self.take(n).map(Some)
     }
 
-    /// Units left of the budget, as a pre-allocation cap.
+    /// The pre-allocation cap of the budget: the units left, and an element for
+    /// each 4 KiB left, for the size of one is not known here. Half of it on
+    /// each level, so that it holds for all the open lists together.
     fn budget_left(&self) -> usize {
-        usize::try_from(self.budget.left).unwrap_or(usize::MAX)
+        let b = &self.budget;
+        let units = if b.max_bytes == u64::MAX {
+            b.left
+        } else {
+            let depth = u32::try_from(self.depth).unwrap_or(u32::MAX);
+            let hint = (b.bytes >> 12).checked_shr(depth).unwrap_or(0);
+            b.left.min(hint.max(HINT_MIN))
+        };
+        usize::try_from(units).unwrap_or(usize::MAX)
+    }
+
+    /// Counts bytes against the budget.
+    #[inline]
+    fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        if bytes > self.budget.bytes {
+            return Err(self.out_of_bytes());
+        }
+        self.budget.bytes -= bytes;
+        Ok(())
+    }
+
+    #[cold]
+    fn out_of_bytes(&mut self) -> Error {
+        self.budget.bytes = 0;
+        Error::ByteBudget {
+            limit: self.budget.max_bytes,
+        }
+    }
+
+    /// Charges `times` the place of a `T`, which the next value goes to.
+    #[inline]
+    fn charge_place<T>(&mut self, times: usize) -> Result<()> {
+        self.place = size_of::<T>();
+        self.charge_bytes(size_of::<T>() * times)
+    }
+
+    /// [`Self::charge_place`] for a key or a value of a map: with its padding beside the other.
+    #[inline]
+    fn charge_entry<T>(&mut self, times: usize) -> Result<()> {
+        self.place = size_of::<T>();
+        self.charge_bytes(size_of::<T>().next_multiple_of(8) * times)
+    }
+
+    /// Charges a `T` that does not fit into its place: it is behind a pointer.
+    #[inline]
+    fn charge_value<T>(&mut self) -> Result<()> {
+        // Not worth the time for a number, which is hardly behind a pointer.
+        if size_of::<T>() > take(&mut self.place).max(size_of::<usize>()) {
+            self.charge_bytes(size_of::<T>())?;
+        }
+        Ok(())
+    }
+
+    /// Charges what a visitor that makes a `T` may copy of `raw`.
+    #[inline]
+    fn charge_copy<T>(&mut self, raw: &[u8]) -> Result<()> {
+        // What is smaller than a pointer keeps none: the name of a field, or what is ignored.
+        let keeps = size_of::<T>() >= size_of::<usize>();
+        self.charge_bytes(raw.len() * usize::from(keeps))
     }
 
     /// Counts one unit against the budget.
@@ -184,18 +277,22 @@ impl<'de> Deserializer<'de> {
         Ok(())
     }
 
-    fn collection<V: Visitor<'de>>(&mut self, visitor: V, n: usize, map: bool) -> Result<V::Value> {
+    fn collection<const FIELDS: bool, V: Visitor<'de>>(
+        &mut self,
+        visitor: V,
+        n: usize,
+        map: bool,
+    ) -> Result<V::Value> {
         self.enter()?;
+        let access = Access::<FIELDS> {
+            de: self,
+            remaining: n,
+            first: true,
+        };
         let value = if map {
-            visitor.visit_map(Access {
-                de: self,
-                remaining: n,
-            })?
+            visitor.visit_map(access)?
         } else {
-            visitor.visit_seq(Access {
-                de: self,
-                remaining: n,
-            })?
+            visitor.visit_seq(access)?
         };
         self.depth -= 1;
         Ok(value)
@@ -214,13 +311,27 @@ impl<'de> Deserializer<'de> {
     }
 }
 
-/// Elements of an array, or entries of a map.
-struct Access<'a, 'de> {
+/// Elements of an array, or entries of a map. The `FIELDS` of a struct are a
+/// part of it and cost no bytes.
+struct Access<'a, 'de, const FIELDS: bool> {
     de: &'a mut Deserializer<'de>,
     remaining: usize,
+    /// No entry of the map is there yet.
+    first: bool,
 }
 
-impl<'de> de::SeqAccess<'de> for Access<'_, 'de> {
+impl<const FIELDS: bool> Access<'_, '_, FIELDS> {
+    /// How often the size of a key or a value is charged ([`Options::max_bytes`]).
+    fn times(&self) -> usize {
+        match (FIELDS, self.first) {
+            (true, _) => 0,
+            (false, true) => 6,
+            (false, false) => 2,
+        }
+    }
+}
+
+impl<'de, const FIELDS: bool> de::SeqAccess<'de> for Access<'_, 'de, FIELDS> {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
@@ -229,6 +340,7 @@ impl<'de> de::SeqAccess<'de> for Access<'_, 'de> {
         }
         self.remaining -= 1;
         self.de.charge()?;
+        self.de.charge_place::<T::Value>(usize::from(!FIELDS))?;
         seed.deserialize(&mut *self.de).map(Some)
     }
 
@@ -243,7 +355,7 @@ impl<'de> de::SeqAccess<'de> for Access<'_, 'de> {
     }
 }
 
-impl<'de> de::MapAccess<'de> for Access<'_, 'de> {
+impl<'de, const FIELDS: bool> de::MapAccess<'de> for Access<'_, 'de, FIELDS> {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
@@ -252,10 +364,13 @@ impl<'de> de::MapAccess<'de> for Access<'_, 'de> {
         }
         self.remaining -= 1;
         self.de.charge()?;
+        self.de.charge_entry::<K::Value>(self.times())?;
         seed.deserialize(&mut *self.de).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        self.de.charge_entry::<V::Value>(self.times())?;
+        self.first = false;
         seed.deserialize(&mut *self.de)
     }
 
@@ -303,7 +418,7 @@ impl<'de> de::VariantAccess<'de> for Enum<'_, 'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        de::Deserializer::deserialize_map(&mut *self.de, visitor)
+        self.de.any::<true, V>(visitor)
     }
 }
 
@@ -315,12 +430,13 @@ macro_rules! forward_to_any {
     };
 }
 
-impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
-    type Error = Error;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+impl<'de> Deserializer<'de> {
+    /// Decodes a value of any type; `FIELDS` says that its elements are the fields of a struct.
+    fn any<const FIELDS: bool, V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.charge_value::<V::Value>()?;
         let tag = self.byte()?;
         if let Some(raw) = self.raw_payload(tag)? {
+            self.charge_copy::<V::Value>(raw)?;
             // bin is always bytes; raw is a string when it is UTF-8.
             if matches!(tag, 0xc4..=0xc6) {
                 return visitor.visit_borrowed_bytes(raw);
@@ -332,8 +448,8 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         }
         match tag {
             0x00..=0x7f => visitor.visit_u64(u64::from(tag)),
-            0x80..=0x8f => self.collection(visitor, usize::from(tag & 0x0f), true),
-            0x90..=0x9f => self.collection(visitor, usize::from(tag & 0x0f), false),
+            0x80..=0x8f => self.collection::<FIELDS, V>(visitor, usize::from(tag & 0x0f), true),
+            0x90..=0x9f => self.collection::<FIELDS, V>(visitor, usize::from(tag & 0x0f), false),
             0xc0 => visitor.visit_unit(),
             0xc2 => visitor.visit_bool(false),
             0xc3 => visitor.visit_bool(true),
@@ -349,24 +465,32 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             0xd3 => visitor.visit_i64(self.u64()?.cast_signed()),
             0xdc => {
                 let n = self.len(2)?;
-                self.collection(visitor, n, false)
+                self.collection::<FIELDS, V>(visitor, n, false)
             }
             0xdd => {
                 let n = self.len(4)?;
-                self.collection(visitor, n, false)
+                self.collection::<FIELDS, V>(visitor, n, false)
             }
             0xde => {
                 let n = self.len(2)?;
-                self.collection(visitor, n, true)
+                self.collection::<FIELDS, V>(visitor, n, true)
             }
             0xdf => {
                 let n = self.len(4)?;
-                self.collection(visitor, n, true)
+                self.collection::<FIELDS, V>(visitor, n, true)
             }
             0xe0..=0xff => visitor.visit_i64(i64::from(tag.cast_signed())),
             0xc7..=0xc9 | 0xd4..=0xd8 => Err(self.ext_type(tag)?),
             other => Err(Error::InvalidTag(other)),
         }
+    }
+}
+
+impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.any::<false, V>(visitor)
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -383,6 +507,8 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         let start = self.pos;
         self.pos += 1;
         if let Some(raw) = self.raw_payload(tag)? {
+            self.charge_value::<V::Value>()?;
+            self.charge_copy::<V::Value>(raw)?;
             return visitor.visit_borrowed_bytes(raw);
         }
         self.pos = start;
@@ -407,6 +533,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
+        self.charge_value::<V::Value>()?;
         if self.peek()? == 0x81 {
             self.pos += 1;
             self.enter()?;
@@ -461,11 +588,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        if self.structs == self.max_structs {
-            return Err(Error::StructDepth(self.max_structs));
+        if self.structs == self.budget.max_structs {
+            return Err(Error::StructDepth(self.structs));
         }
         self.structs += 1;
-        let value = self.deserialize_any(visitor)?;
+        let value = self.any::<true, V>(visitor)?;
         self.structs -= 1;
         Ok(value)
     }

@@ -1113,7 +1113,9 @@ dependencies = [
 name = "kiyome-codec"
 version = "0.16.0"
 dependencies = [
+ "dhat",
  "flate2",
+ "indexmap",
  "proptest",
  "serde",
  "serde_bytes",
