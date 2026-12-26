@@ -758,6 +758,8 @@ mod limits {
             // Boundaries, and punctuation that is only escaped.
             (r"^é\bk", "ék", "kk"),
             (r"^é\B.$", "éé", "ék"),
+            (r"\B|é", "aéb", "a"),
+            (r"\B|\W", "aéb", "a"),
             (r"^\<\w\>$", "<a>", "a"),
         ] {
             let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX)
@@ -783,6 +785,9 @@ mod limits {
             r"[z-a\d]",
             r"[\b]",
             r"[\Qa\E]",
+            // For the crate a repeat that is not greedy, for Go an optional one.
+            r"^\w{2}\Q\E?$",
+            r"a+\Q\E\Q\E?",
             r"[+-\d]",
             r"[.-\pL]",
             "[[:foo:]]",
