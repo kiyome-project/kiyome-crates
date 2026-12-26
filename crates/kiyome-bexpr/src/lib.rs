@@ -58,7 +58,7 @@ const WIDE: u32 = 1 << 18;
 /// The most work of all regular expressions of one [`parse_limited`], in code
 /// points: with `(?i)` the crate `regex` looks up the other case of each one of
 /// each set, before it knows any size. The slowest filters of 64 KiB found take
-/// some 60 to 120 ms; without this limit one took 43 s.
+/// some 0.25 s, such as 16 terms of 485 `\d`; without this limit one took 43 s.
 const WORK_MAX: u32 = 16 * WIDE;
 /// What a byte of a pattern counts as: without sets the slowest patterns, such
 /// as many `a?`, take 4 ms for 1 KiB, whatever their size limit.
@@ -390,7 +390,13 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// The regular expressions of one filter have a budget together, for the time
 /// that they take to compile: 16 KiB of text without wide sets. Each `\p` takes
 /// 1 KiB of it, and so do brackets with `\p`, `\D`, `\W`, `\S` or `[:^x:]`, for
-/// each of them, or with ranges of 2^18 code points.
+/// each of them, or with ranges of 2^18 code points. So does `[^\W_]`, for which
+/// `[[:alnum:]]` is the way out: it has no wide set.
+///
+/// This limits the parse only. A match takes time in proportion to the text and
+/// to `regex_size`: at the worst found, some 10 s for each MiB with
+/// [`SMALL_REGEX`] and some 35 s with 256 KiB. With text from clients use
+/// [`Filter::matches_while`] with a deadline.
 ///
 /// # Errors
 /// As [`parse`], also for a regular expression over a limit. What the error
