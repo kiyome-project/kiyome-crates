@@ -96,7 +96,7 @@ jobs:
       - name: Test the product
         if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
-        run: cargo nextest run --workspace
+        run: cargo nextest run --workspace --no-fail-fast
       - name: Product gates
         if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
