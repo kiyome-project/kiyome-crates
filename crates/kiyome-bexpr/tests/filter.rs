@@ -778,6 +778,31 @@ mod limits {
             (r"\B|é", "aéb", "a"),
             (r"\B|\W", "aéb", "a"),
             (r"^\<\w\>$", "<a>", "a"),
+            // Octal codes, of up to three digits.
+            (r"^\1011\0$", "A1\0", "A1"),
+            (r"^\12\08$", "\n\08", "\n8"),
+            (r"^[\101-\103\0]$", "B", "1"),
+            (r"^\351$", "é", "\u{e8}"),
+            // A `^` in the name of a property.
+            (r"^\p{^L}$", "5", "a"),
+            (r"^\P{^Lu}$", "A", "a"),
+            (r"^[\p{^L}a]$", "a", "b"),
+            (r"^[^\p{^L}]$", "b", "5"),
+            // A repeat after flags is one of what is before them.
+            (r"^a(?i)*b$", "aaB", "Ab"),
+            (r"^(a(?i)+b)$", "aaB", "b"),
+            (r"^ab(?i)(?s)*?.$", "a\n", "b"),
+            (r"^ab+(?i)?$", "a", "aB"),
+            (r"^ab{2}(?i){2,3}c$", "abbbbC", "abbC"),
+            (r"^a(?i){2$", "a{2", "aa"),
+            (r"^\Qa.\E(?i)*b$", "a..B", "axb"),
+            // A flag that comes twice: the last one counts.
+            (r"^(?ii)a$", "A", "b"),
+            (r"^(?i-i)a$", "a", "A"),
+            (r"^(?si-si:a)$", "a", "A"),
+            // Two groups of one name, and names that are numbers.
+            (r"^(?P<x>a)(?<x>b)(?P<1>c)$", "abc", "ab"),
+            (r"^(?P<x>a)*(?P<x>b)?$", "aab", "bb"),
         ] {
             let filter = limited(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
             assert_eq!(
@@ -832,6 +857,31 @@ mod limits {
             r"\x4",
             r"\p{L",
             r"\E",
+            // One digit but 0 is no octal code.
+            r"\1",
+            r"\18",
+            r"\8",
+            r"[\1]",
+            r"\p{^^L}",
+            r"\p{^}",
+            r"\p{a{^L}",
+            r"\p^L",
+            // Flags with nothing before them to repeat, and a repeat of a repeat.
+            "(?i)*",
+            "a|(?i)*",
+            "((?i)*)",
+            "a(?i)**",
+            "(?i-)a",
+            "(?i--i)a",
+            "(?-i-i)a",
+            "(?P<x>*)",
+            "(?P<>a)",
+            "(?P<x",
+            "(?P<x>a",
+            // Go takes these (`parse_limited`).
+            "(?)a",
+            r"a(?i)\Q\E*",
+            "a(?i)*(?i)*",
         ] {
             assert!(matched(pattern, true).is_err(), "{pattern}");
         }
@@ -980,6 +1030,9 @@ mod limits {
             (r"\PL", 15),
             // For `\p` and for the brackets.
             (r"[a\p{Any}]", 7),
+            (r"\p{^L}", 15),
+            (r"[a\P{^Any}]", 7),
+            (r"\PL(?i)+", 15),
             (r"[\D]", 15),
             ("[[:^alpha:]]", 15),
             ("[!-\u{10ffff}]", 15),
