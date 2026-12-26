@@ -28,6 +28,11 @@ jobs:
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        # Some 90 minutes each, with 2600 mutants. The score holds for each shard.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     container:
       image: ${{ needs.image.outputs.ref }}
       credentials:
@@ -37,9 +42,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Mutation testing (COV-8)
-        run: devenv/scripts/mutants.sh
+        # Round-robin: the slow mutants are those of one crate.
+        run: devenv/scripts/mutants.sh --shard ${{ matrix.shard }}/14 --sharding round-robin
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: mutants
+          name: mutants-${{ matrix.shard }}
           path: mutants.out/
