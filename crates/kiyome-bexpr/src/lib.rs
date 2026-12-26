@@ -392,8 +392,8 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 ///
 /// Differences that stay, found by comparing with Go 1.26.11 and 1.27.2, are
 /// such as these. Taken here and refused by Go: a repeat of a repeat (`x**`),
-/// more than 1000 repeats (`a{1001}`), other names of properties
-/// (`\p{Script=Greek}`, `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`).
+/// more than 1000 repeats (`a{1001}`) and other names of properties
+/// (`\p{Script=Greek}`, `\p{Latn}`, `\p{Dash}`).
 /// Refused here and taken by Go: a `?` after `\Q\E`, a repeat after flags and
 /// `\Q\E` (`a(?i)\Q\E*`) or after flags that follow such a repeat
 /// (`a(?i)*(?i)*`), and `(?)`.
@@ -543,14 +543,12 @@ fn take_flags(rest: &mut &str, out: &mut String) -> Result<bool, &'static str> {
         .strip_prefix('<')
         .filter(|_| matches!(flags, "" | "P"))
     {
-        // The crate refuses a name that comes twice, and a search needs none.
+        // The crate refuses a name that comes twice, and a search needs none. Not only a `(`: a
+        // `?` after the name would begin another group, with flags that nobody checked.
         let end = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        if let Some(after) = end.strip_prefix('>').filter(|_| end.len() < name.len()) {
-            *rest = after;
-            out.push('(');
-        } else {
-            out.push_str("(?P");
-        }
+        let after = end.strip_prefix('>').filter(|_| end.len() < name.len());
+        *rest = after.ok_or("invalid named capture")?;
+        out.push_str("(?:");
         return Ok(false);
     }
     // Flags that Go has not, or what is no flag, such as `\Q`.
