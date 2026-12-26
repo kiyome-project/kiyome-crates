@@ -788,6 +788,9 @@ mod limits {
             // For the crate a repeat that is not greedy, for Go an optional one.
             r"^\w{2}\Q\E?$",
             r"a+\Q\E\Q\E?",
+            // Parentheses that would fit together with those around a `\B`.
+            r"a)|(?:\Bb",
+            r"\B(a",
             r"[+-\d]",
             r"[.-\pL]",
             "[[:foo:]]",
@@ -857,6 +860,72 @@ mod limits {
             wrong.len(),
             &wrong[..wrong.len().min(20)]
         );
+    }
+
+    // req: API-005 (`\B` in every place of a pattern: `is_match` of the crate alone can miss a
+    // match in text that is not ASCII, its `find` does not)
+    #[test]
+    fn a_non_boundary_matches_as_find_says() {
+        let texts = [
+            "", "a", "é", "aé", "éa", "aéb", "éé", "a b", " é ", "a\né", "aa", "AÉ", "€x", "x€",
+        ];
+        for pattern in [
+            r"\B",
+            r"\B|é",
+            r"é|\B",
+            r"\B|[^\w]",
+            r"a|b\B",
+            r"\Ba|x",
+            r"(?i)é\B",
+            r"(?i)a|\Bé",
+            r"(?s)a.é\B|b",
+            r"\B$",
+            r"\Aé\B|b",
+            r"(?m)^\B|a$",
+            r"a\B\z",
+            r"(?P<x>\B)(?P<y>é)(b)",
+            r"(?:\B|a)*é",
+            r"[^x]*x|\B",
+            r"\B{2}",
+        ] {
+            let filter = parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX)
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let re = regex::Regex::new(
+                &pattern
+                    .replace(r"\B", r"(?-u:\B)")
+                    .replace(r"[^\w]", "[^0-9A-Za-z_]"),
+            )
+            .unwrap();
+            for text in texts {
+                assert_eq!(
+                    filter.matches(&json!({"Output": text})),
+                    Ok(re.find(text).is_some()),
+                    "{pattern} on {text:?}"
+                );
+            }
+        }
+    }
+
+    // req: API-005, ARC-6 (16 times the text takes some 16 times as long, not 256 times)
+    #[test]
+    fn a_non_boundary_takes_linear_time() {
+        for pattern in [r"[^x]*x|\B", r"é[^x]*x|\B", r"(?:[^x]*x)?\B"] {
+            let filter =
+                parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX).unwrap();
+            let time = |chars: usize| {
+                let item = json!({"Output": "aé".repeat(chars)});
+                (0..5)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        filter.matches(&item).unwrap();
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let (short, long) = (time(2 << 10), time(32 << 10));
+            assert!(long < 64 * short, "{pattern}: {short:?}, {long:?}");
+        }
     }
 
     // req: API-005, ARC-6 (what takes the crate seconds before it knows a size is refused first,
