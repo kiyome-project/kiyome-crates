@@ -70,5 +70,6 @@ jobs:
           path: shards
       - name: Mutation score of all shards (COV-8)
         run: |
+          test "$(find shards -name outcomes.json -size +0 | wc -l)" -eq 14
           jq -s '{caught: map(.caught) | add, missed: map(.missed) | add, timeout: map(.timeout) | add, outcomes: map(.outcomes) | add}' shards/*/outcomes.json > outcomes.json
           cargo xtask mutation-score --outcomes outcomes.json --min 85
