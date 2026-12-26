@@ -80,7 +80,8 @@ pub struct Options {
     /// sets, for boxes of 8 bytes or less, for what a type's defaults put
     /// on the heap, and for what serde decodes from a buffer of its own (an
     /// untagged or internally tagged enum, a flattened field). An allocator
-    /// adds some bytes to each allocation, which are not counted.
+    /// adds some bytes to each allocation, which are not counted, and neither
+    /// is the text of an error, which is cut at 1 KiB.
     pub max_bytes: Option<u64>,
     /// The most structs inside each other that one decode may build, or
     /// `None` for no limit but [`MAX_DEPTH`](crate::MAX_DEPTH). One more stops
