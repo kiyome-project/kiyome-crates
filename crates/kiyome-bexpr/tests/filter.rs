@@ -775,6 +775,11 @@ mod limits {
                 "{pattern}"
             );
         }
+    }
+
+    // req: API-005 (what Go refuses, or what the translation cannot say)
+    #[test]
+    fn limited_expressions_refuse_what_is_not_of_go() {
         for pattern in [
             r"[\w",
             r"a\",
@@ -791,6 +796,11 @@ mod limits {
             // Parentheses that would fit together with those around a `\B`.
             r"a)|(?:\Bb",
             r"\B(a",
+            // Flags out of literal text, with which a `#` would begin a comment.
+            "(?\\Qx\\E)z#((\n)|(?:\\B",
+            "(?i\\Qx\\E)z#((\n)|(?:\\B",
+            r"(?\:a)",
+            r"(?i<x>a)",
             r"[+-\d]",
             r"[.-\pL]",
             "[[:foo:]]",
@@ -906,25 +916,44 @@ mod limits {
         }
     }
 
-    // req: API-005, ARC-6 (16 times the text takes some 16 times as long, not 256 times)
+    // req: API-005, ARC-6 (16 times the text takes some 16 times as long, not 256 times, also when
+    // the first empty match inside a character is at the end)
     #[test]
-    fn a_non_boundary_takes_linear_time() {
-        for pattern in [r"[^x]*x|\B", r"é[^x]*x|\B", r"(?:[^x]*x)?\B"] {
-            let filter =
-                parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX).unwrap();
-            let time = |chars: usize| {
-                let item = json!({"Output": "aé".repeat(chars)});
-                (0..5)
-                    .map(|_| {
-                        let start = std::time::Instant::now();
-                        filter.matches(&item).unwrap();
-                        start.elapsed()
-                    })
-                    .min()
-                    .unwrap()
-            };
-            let (short, long) = (time(2 << 10), time(32 << 10));
-            assert!(long < 64 * short, "{pattern}: {short:?}, {long:?}");
+    fn a_search_takes_linear_time() {
+        let limited = |pattern: &str| {
+            parse_limited(&format!("Output matches `{pattern}`"), SMALL_REGEX).unwrap()
+        };
+        let unlimited = |pattern: &str| parse(&format!("Output matches `{pattern}`")).unwrap();
+        for (pattern, filter) in [
+            (r"\B", limited(r"\B")),
+            (r"[^x]*x|\B", limited(r"[^x]*x|\B")),
+            (r"[^x]*x|\B", unlimited(r"[^x]*x|\B")),
+            (r"[^x]*x|(?-u:\B)", unlimited(r"[^x]*x|(?-u:\B)")),
+            (r"(?-u:\B)", unlimited(r"(?-u:\B)")),
+            (
+                r"(?-u:\b{start-half}\b{end-half})",
+                unlimited(r"(?-u:\b{start-half}\b{end-half})"),
+            ),
+        ] {
+            for (unit, end) in [("aé", ""), ("a ", "aé"), ("a", "é")] {
+                let time = |bytes: usize| {
+                    let text = unit.repeat(bytes / unit.len()) + end;
+                    let item = json!({"Output": text});
+                    (0..5)
+                        .map(|_| {
+                            let start = std::time::Instant::now();
+                            filter.matches(&item).unwrap();
+                            start.elapsed()
+                        })
+                        .min()
+                        .unwrap()
+                };
+                let (short, long) = (time(4 << 10), time(64 << 10));
+                assert!(
+                    long < 64 * short,
+                    "{pattern} on {unit}…{end}: {short:?}, {long:?}"
+                );
+            }
         }
     }
 
