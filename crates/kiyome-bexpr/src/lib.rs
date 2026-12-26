@@ -23,7 +23,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use regex::{Regex, RegexBuilder};
+// Not the ones for `str`: these start again one byte later for each empty match inside a
+// character, and then a search takes quadratic time.
+use regex::bytes::{Regex, RegexBuilder};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde_json::Value;
 
@@ -58,7 +60,7 @@ const WIDE: u32 = 1 << 18;
 /// The most work of all regular expressions of one [`parse_limited`], in code
 /// points: with `(?i)` the crate `regex` looks up the other case of each one of
 /// each set, before it knows any size. The slowest filters of 64 KiB found take
-/// some 0.25 s, such as 16 terms of 485 `\d`; without this limit one took 43 s.
+/// up to 0.3 s, such as 16 terms of 485 `\d`; without this limit one took 43 s.
 const WORK_MAX: u32 = 16 * WIDE;
 /// What a byte of a pattern counts as: without sets the slowest patterns, such
 /// as many `a?`, take 4 ms for 1 KiB, whatever their size limit.
@@ -285,10 +287,10 @@ impl Filter {
     fn search(&self, field: Option<&Value>, pattern: &str) -> Result<bool, &'static str> {
         match field {
             None => Ok(false),
-            // Never `find`: one search of it can take quadratic time ([`from_go`]).
-            Some(Value::String(s)) => {
-                Ok(self.regexes.get(pattern).is_some_and(|re| re.is_match(s)))
-            }
+            Some(Value::String(s)) => Ok(self
+                .regexes
+                .get(pattern)
+                .is_some_and(|re| re.is_match(s.as_bytes()))),
             Some(_) => Err("matches needs a string"),
         }
     }
@@ -357,6 +359,14 @@ fn contains(field: Option<&Value>, value: &str) -> Result<bool, &'static str> {
 
 /// Parses `src` (module docs).
 ///
+/// Not for filters of clients that are not trusted: one of 64 KiB can take some
+/// 43 s to parse, where [`parse_limited`] takes up to 0.3 s. A match takes time in
+/// proportion to the text, at the worst found 30 to 75 s for each MiB.
+///
+/// Regular expressions match the bytes of the text. This differs from
+/// characters only without Unicode: `(?-u:\B)` also matches inside an `é`, and
+/// `(?-u:\W)` is taken and matches one byte of it.
+///
 /// # Errors
 /// [`FilterError::Parse`] when it is not an expression, or a `matches`
 /// value is not a regular expression.
@@ -382,10 +392,10 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// Differences that stay, found by comparing with Go 1.26.11, are such as
 /// these. Taken here and refused by Go: a repeat of a repeat (`x**`), more than
 /// 1000 repeats (`a{1001}`), other names of properties (`\p{Script=Greek}`,
-/// `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`), and `(?\:a)`. Refused
-/// here and taken by Go: octal escapes (`\101`), `\p{^L}`, a repeat after flags
-/// (`a(?i)*`) or a `?` after `\Q\E`, two groups of one name, `(?P<1>a)`, `(?)`
-/// and a flag given twice (`(?ii)`).
+/// `\p{Latn}`, `\p{Dash}`) and of groups (`(?P<a.b>x)`). Refused here and taken
+/// by Go: octal escapes (`\101`), `\p{^L}`, a repeat after flags (`a(?i)*`) or a
+/// `?` after `\Q\E`, two groups of one name, `(?P<1>a)`, `(?)` and a flag given
+/// twice (`(?ii)`).
 ///
 /// The regular expressions of one filter have a budget together, for the time
 /// that they take to compile: 16 KiB of text without wide sets. Each `\p` takes
@@ -395,7 +405,7 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 ///
 /// This limits the parse only. A match takes time in proportion to the text and
 /// to `regex_size`: at the worst found, some 10 s for each MiB with
-/// [`SMALL_REGEX`] and some 35 s with 256 KiB. With text from clients use
+/// [`SMALL_REGEX`] and 30 to 75 s with 256 KiB. With text from clients use
 /// [`Filter::matches_while`] with a deadline.
 ///
 /// # Errors
@@ -467,9 +477,8 @@ fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
         }
     }
     if out.contains(r"\B") {
-        // The empty match of `\B` between the bytes of an `é` is none. Having found one,
-        // `is_match` can miss a later match, and `find` starts again for each. This goes from
-        // character to character itself.
+        // The empty match of `\B` between the bytes of an `é` is none: go from character to
+        // character.
         out = format!(r"\A(?s:.)*?(?:{out})");
     }
     Ok(out)
@@ -484,13 +493,14 @@ fn add_work(work: &mut u32, more: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether a group with `group` after its `(` has a flag that Go has not.
+/// Whether a group with `group` after its `(` has a flag that Go has not, or
+/// what is no flag, such as `\Q`.
 fn has_other_flags(group: &str) -> bool {
-    group.strip_prefix('?').is_some_and(|flags| {
-        flags
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
-            .any(|c| matches!(c, 'x' | 'u' | 'R'))
+    group.strip_prefix('?').is_some_and(|group| {
+        let after = group.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '-');
+        let flags = group.strip_suffix(after).unwrap_or_default();
+        let name = after.starts_with('<') && matches!(flags, "" | "P");
+        flags.contains(['x', 'u', 'R']) || !(name || after.starts_with([':', ')']))
     })
 }
 
