@@ -58,6 +58,16 @@ pub struct Options {
     /// defaulted struct, so the memory one input byte produces depends on
     /// the target type: products cap memory themselves.
     pub max_elements: Option<u64>,
+    /// The most structs inside each other that one decode may build, or
+    /// `None` for no limit but [`MAX_DEPTH`](crate::MAX_DEPTH). One more stops
+    /// the decode with [`Error::StructDepth`](crate::Error::StructDepth) before
+    /// any of it is read. Read where [`Options::max_elements`] is.
+    ///
+    /// For a type that contains itself: each level of it takes far more stack
+    /// than one of a free value. Maps, arrays and options between two structs
+    /// do not count, and neither do types whose `Deserialize` does not ask for
+    /// a struct, such as enums and structs with a `flatten` field.
+    pub max_struct_depth: Option<usize>,
 }
 
 impl Options {
@@ -67,6 +77,7 @@ impl Options {
         Self {
             positive_signed_as_unsigned: true,
             max_elements: None,
+            max_struct_depth: None,
         }
     }
 }
