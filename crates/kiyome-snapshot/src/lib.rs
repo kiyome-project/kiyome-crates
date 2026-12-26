@@ -11,7 +11,7 @@ pub mod state_bin;
 
 pub use archive::{
     Archive, ArchiveError, Configuration, EndError, Limits, Server, SnapshotMeta,
-    check_archive_end, read_archive, read_archive_with_limits, snapshot_id, write_archive,
-    write_archive_with,
+    check_archive_end, read_archive, read_archive_streamed, read_archive_with_limits, snapshot_id,
+    write_archive, write_archive_with,
 };
-pub use state_bin::{Record, Records, StateBin, StateBinError};
+pub use state_bin::{Record, RecordReader, Records, StateBin, StateBinError};

@@ -423,7 +423,82 @@ pub fn read_archive_with_limits<R: Read>(
     input: R,
     limits: Limits,
 ) -> Result<Archive, ArchiveError> {
-    let mut files: [Option<Vec<u8>>; 3] = [None, None, None];
+    let (meta, state_bin) = read_archive_streamed(input, limits, |state| {
+        let mut data = Vec::new();
+        state.read_to_end(&mut data)?;
+        Ok::<_, ArchiveError>(data)
+    })?;
+    Ok(Archive { meta, state_bin })
+}
+
+/// Reads and verifies as [`read_archive_with_limits`], and gives `state.bin` to `state` as a
+/// stream instead of holding it ([`RecordReader`](crate::RecordReader) splits it).
+///
+/// `state` runs before the checksums are known, and before `meta.json` is read if that member
+/// comes later: what it returns counts only when the whole archive holds. It need not read to
+/// the end, and is not called for an archive without a `state.bin` or with one over its limit.
+///
+/// # Errors
+/// As [`read_archive_with_limits`], also when `state` fails; the error of `state` for an archive
+/// that is valid. When the input fails inside `state.bin`, the stream fails with an error of the
+/// same kind, and the answer is the archive's error, whatever `state` makes of it.
+pub fn read_archive_streamed<R: Read, T, E: From<ArchiveError>>(
+    input: R,
+    limits: Limits,
+    state: impl FnOnce(&mut dyn Read) -> Result<T, E>,
+) -> Result<(SnapshotMeta, T), E> {
+    let (meta, state) = read_members(input, limits, state)?;
+    Ok((meta, state?))
+}
+
+/// The member `state.bin` on its way to its reader: hashed, counted, and with the failure of the
+/// input kept, so that a reader cannot hide it.
+struct StateReader<R> {
+    inner: R,
+    hash: Sha256,
+    read: u64,
+    failure: Option<io::Error>,
+}
+
+impl<R: Read> Read for StateReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            // The tar reader would take the 0 for the end of the member.
+            return Ok(0);
+        }
+        let copy = |e: &io::Error| io::Error::new(e.kind(), e.to_string());
+        if let Some(e) = &self.failure {
+            return Err(copy(e));
+        }
+        let read = self.inner.read(buf);
+        match &read {
+            Ok(n) => {
+                let data = buf.get(..*n).unwrap_or_default();
+                self.hash.update(data);
+                self.read = self.read.saturating_add(len(data));
+            }
+            // Whoever reads tries again.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let copy = copy(e);
+                self.failure = read.err();
+                return Err(copy);
+            }
+        }
+        read
+    }
+}
+
+/// `meta.json` of a valid archive, and what `state` made of `state.bin`.
+fn read_members<R: Read, T>(
+    input: R,
+    limits: Limits,
+    state: impl FnOnce(&mut dyn Read) -> T,
+) -> Result<(SnapshotMeta, T), ArchiveError> {
+    let mut state = Some(state);
+    // What `state` returned, and the length and checksum of `state.bin`.
+    let mut read_state = None;
+    let mut small: [Option<Vec<u8>>; 2] = [None, None];
     let gzip_failed = Rc::new(Cell::new(false));
     let exceeded = Rc::new(Cell::new(false));
     // The tar reader buffers GNU long-name and PAX entries itself, past the
@@ -456,26 +531,42 @@ pub fn read_archive_with_limits<R: Read>(
         let mut entry = entry.map_err(fail)?;
         entries += 1;
         let name = entry.path().map_err(fail)?.to_string_lossy().into_owned();
+        let too_large = |member, limit| ArchiveError::TooLarge { member, limit };
+        if name == STATE {
+            let state = state.take().ok_or(ArchiveError::Duplicate(STATE))?;
+            let limit = limits.state_bin;
+            if entry.size() > limit {
+                return Err(too_large(STATE, limit));
+            }
+            let mut data = StateReader {
+                inner: entry.take(limit.saturating_add(1)),
+                hash: Sha256::new(),
+                read: 0,
+                failure: None,
+            };
+            let answer = state(&mut data);
+            // The rest counts too; a failure is kept in `data`.
+            let _ = io::copy(&mut data, &mut io::sink());
+            if let Some(e) = data.failure {
+                return Err(fail(e));
+            }
+            if data.read > limit {
+                return Err(too_large(STATE, limit));
+            }
+            read_state = Some((answer, data.read, hex(&data.hash.finalize())));
+            continue;
+        }
         let (slot, name) = match name.as_str() {
-            META => (&mut files[0], META),
-            STATE => (&mut files[1], STATE),
-            SUMS => (&mut files[2], SUMS),
+            META => (&mut small[0], META),
+            SUMS => (&mut small[1], SUMS),
             _ => return Err(ArchiveError::Unexpected(name)),
         };
         if slot.is_some() {
             return Err(ArchiveError::Duplicate(name));
         }
-        let limit = if name == STATE {
-            limits.state_bin
-        } else {
-            limits.small_member
-        };
-        let too_large = || ArchiveError::TooLarge {
-            member: name,
-            limit,
-        };
+        let limit = limits.small_member;
         if entry.size() > limit {
-            return Err(too_large());
+            return Err(too_large(name, limit));
         }
         let mut data = Vec::new();
         (&mut entry)
@@ -483,7 +574,7 @@ pub fn read_archive_with_limits<R: Read>(
             .read_to_end(&mut data)
             .map_err(fail)?;
         if len(&data) > limit {
-            return Err(too_large());
+            return Err(too_large(name, limit));
         }
         *slot = Some(data);
     }
@@ -491,26 +582,23 @@ pub fn read_archive_with_limits<R: Read>(
         // Gzip that holds no tar entry at all: a cut or empty tar.
         return Err(ArchiveError::Tar(std::io::ErrorKind::UnexpectedEof.into()));
     }
-    let [meta_json, state, sums] = files;
+    let [meta_json, sums] = small;
     let meta_json = meta_json.ok_or(ArchiveError::Missing(META))?;
-    let state = state.ok_or(ArchiveError::Missing(STATE))?;
+    let (state, actual, state_hash) = read_state.ok_or(ArchiveError::Missing(STATE))?;
     let sums = sums.ok_or(ArchiveError::Missing(SUMS))?;
 
-    verify_sums(&sums, &meta_json, &state)?;
+    verify_sums(&sums, &meta_json, &state_hash)?;
     let meta: SnapshotMeta = serde_json::from_slice(&meta_json)?;
     if meta.version != META_VERSION {
         return Err(ArchiveError::Version(meta.version));
     }
-    if meta.size != len(&state) {
+    if meta.size != actual {
         return Err(ArchiveError::Size {
             meta: meta.size,
-            actual: len(&state),
+            actual,
         });
     }
-    Ok(Archive {
-        meta,
-        state_bin: state,
-    })
+    Ok((meta, state))
 }
 
 /// A reader that notes whether its gzip decoder failed, so that
@@ -542,7 +630,7 @@ impl<R: Read> Read for Watched<R> {
     }
 }
 
-fn verify_sums(sums: &[u8], meta_json: &[u8], state: &[u8]) -> Result<(), ArchiveError> {
+fn verify_sums(sums: &[u8], meta_json: &[u8], state_hash: &str) -> Result<(), ArchiveError> {
     let text = std::str::from_utf8(sums).map_err(|_| ArchiveError::Sums("not UTF-8".to_owned()))?;
     let mut listed: Vec<(&str, &str)> = Vec::new();
     for line in text.lines() {
@@ -561,7 +649,7 @@ fn verify_sums(sums: &[u8], meta_json: &[u8], state: &[u8]) -> Result<(), Archiv
     if !meta_hex.eq_ignore_ascii_case(&sha256_hex(meta_json)) {
         return Err(ArchiveError::Checksum(META));
     }
-    if !state_hex.eq_ignore_ascii_case(&sha256_hex(state)) {
+    if !state_hex.eq_ignore_ascii_case(state_hash) {
         return Err(ArchiveError::Checksum(STATE));
     }
     Ok(())
