@@ -854,6 +854,62 @@ mod limits {
         );
     }
 
+    // req: API-005, ARC-6 (what takes the crate seconds before it knows a size is refused first,
+    // counted over the whole filter)
+    #[test]
+    fn regexes_that_take_long_to_compile_are_refused() {
+        // Each unit, and how many of it a filter may have; `{0}` keeps the compiled size small.
+        for (unit, most) in [
+            (r"\p{Any}", 15),
+            (r"\PL", 15),
+            // For `\p` and for the brackets.
+            (r"[a\p{Any}]", 7),
+            (r"[\D]", 15),
+            ("[[:^alpha:]]", 15),
+            ("[!-\u{10ffff}]", 15),
+            (r"[!-\x{ffff}]", 60),
+            ("[ -\u{fff}]", 700),
+            // No set, but many bytes.
+            ("(?:a?b)", 2300),
+        ] {
+            let parsed = |n| {
+                parse_limited(
+                    &format!("Name matches `(?i)(?:{}){{0}}`", unit.repeat(n)),
+                    SMALL_REGEX,
+                )
+            };
+            assert!(parsed(most).is_ok(), "{unit}: {:?}", parsed(most));
+            let err = parsed(most * 5 / 4 + 1).unwrap_err().to_string();
+            assert!(err.contains("too many wide classes"), "{unit}: {err}");
+        }
+        // Once for equal patterns, and together for others.
+        let terms = |f: fn(usize) -> String| {
+            let terms: Vec<_> = (0..16)
+                .map(|i| format!("Name matches `(?i){}`", f(i)))
+                .collect();
+            parse_limited(&terms.join(" or "), SMALL_REGEX)
+        };
+        assert!(terms(|_| r"[\pL-]".into()).is_ok());
+        assert!(terms(|i| format!(r"{i}[\pL-]")).is_err());
+        assert!(terms(|i| format!(r"^{i}[^.]+[а-яё][a-zà-ÿ]web")).is_ok());
+        assert!(terms(|i| format!(r"^\pL{{{i}}}$")).is_err());
+        assert!(
+            parse_limited(
+                r"Name matches `(?i)web` or Name matches `^\pL+$` or Name matches `^[\pL\d-]+$`",
+                SMALL_REGEX
+            )
+            .is_ok()
+        );
+        // `parse` has no such limit.
+        assert!(
+            parse(&format!(
+                "Name matches `(?:{}){{0}}`",
+                r"\p{Any}".repeat(20)
+            ))
+            .is_ok()
+        );
+    }
+
     // req: API-005 (at most MAX_REGEXES distinct patterns per filter)
     #[test]
     fn distinct_regex_count_is_capped() {

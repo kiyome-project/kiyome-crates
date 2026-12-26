@@ -51,6 +51,18 @@ const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// `^\pL$` needs 43 KiB and `^.{1,64}$` 66 KiB.
 pub const SMALL_REGEX: usize = 68 * 1024;
 
+/// What a set that can be nearly all of Unicode counts as in [`WORK_MAX`], such
+/// as `\p{Any}`.
+const WIDE: u32 = 1 << 18;
+/// The most work of all regular expressions of one [`parse_limited`], in code
+/// points: with `(?i)` the crate `regex` looks up the other case of each one of
+/// each set, before it knows any size. The slowest filters of 64 KiB found take
+/// some 60 to 120 ms; without this limit one took 43 s.
+const WORK_MAX: u32 = 16 * WIDE;
+/// What a byte of a pattern counts as: without sets the slowest patterns, such
+/// as many `a?`, take 4 ms for 1 KiB, whatever their size limit.
+const WORK_BYTE: u32 = WIDE >> 10;
+
 /// A parsed filter expression.
 #[derive(Debug, Clone)]
 pub struct Filter {
@@ -371,8 +383,13 @@ pub fn parse(src: &str) -> Result<Filter, FilterError> {
 /// after flags (`a(?i)*`) and two groups of one name are refused here and taken
 /// by Go.
 ///
+/// The regular expressions of one filter have a budget together, for the time
+/// that they take to compile: 16 KiB of text without wide sets. Each `\p` takes
+/// 1 KiB of it, and so do brackets with `\p`, `\D`, `\W`, `\S` or `[:^x:]`, for
+/// each of them, or with ranges of 2^18 code points.
+///
 /// # Errors
-/// As [`parse`], also for a regular expression over the limit. What the error
+/// As [`parse`], also for a regular expression over a limit. What the error
 /// shows of the expression is its translation for the crate `regex`.
 pub fn parse_limited(src: &str, regex_size: usize) -> Result<Filter, FilterError> {
     parse_with(src, regex_size, true)
@@ -386,15 +403,20 @@ const CLASS_NAMES: [&str; 14] = [
 
 /// The regular expression `pattern` of Go for the crate `regex`
 /// ([`parse_limited`]).
-fn from_go(pattern: &str) -> Result<String, &'static str> {
+///
+/// Adds to `work` what the crate has to do for it ([`WORK_MAX`]), rather too
+/// much than too little, and as if every pattern had `(?i)`.
+fn from_go(pattern: &str, work: &mut u32) -> Result<String, &'static str> {
     let mut out = String::with_capacity(pattern.len());
+    let bytes = u32::try_from(pattern.len()).unwrap_or(u32::MAX);
+    add_work(work, bytes.saturating_mul(WORK_BYTE))?;
     // The length from the last `:]` on: with less left, there is none to find.
     let last_name = pattern
         .rfind(":]")
         .map_or(usize::MAX, |at| pattern.len() - at);
     let mut rest = pattern;
     while let Some(c) = rest.chars().next() {
-        if let Some(set) = take_set(&mut rest) {
+        if let Some(set) = take_set(&mut rest, work)? {
             out.push_str(set);
         } else if let Some(text) = rest.strip_prefix(r"\Q") {
             let (text, after) = text.split_once(r"\E").unwrap_or((text, ""));
@@ -410,10 +432,10 @@ fn from_go(pattern: &str) -> Result<String, &'static str> {
             out.push(')');
             rest = after;
         } else if c == '\\' {
-            out.push_str(&take_char(&mut rest)?);
+            out.push_str(&take_char(&mut rest)?.0);
         } else if let Some(items) = rest.strip_prefix('[') {
             rest = items;
-            take_brackets(&mut rest, &mut out, last_name)?;
+            take_brackets(&mut rest, &mut out, last_name, work)?;
         } else {
             rest = rest.strip_prefix(c).unwrap_or_default();
             if c == '(' && has_other_flags(rest) {
@@ -426,6 +448,15 @@ fn from_go(pattern: &str) -> Result<String, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// Counts work that the crate `regex` has with a pattern.
+fn add_work(work: &mut u32, more: u32) -> Result<(), &'static str> {
+    *work = work.saturating_add(more);
+    if *work > WORK_MAX {
+        return Err("the filter's regular expressions are too long or have too many wide classes");
+    }
+    Ok(())
 }
 
 /// Whether a group with `group` after its `(` has a flag that Go has not.
@@ -454,17 +485,29 @@ fn is_repeat(rest: &str) -> bool {
 }
 
 /// Takes the items of `[…]` and its end from the front of `rest`.
-fn take_brackets(rest: &mut &str, out: &mut String, last_name: usize) -> Result<(), &'static str> {
+fn take_brackets(
+    rest: &mut &str,
+    out: &mut String,
+    last_name: usize,
+    work: &mut u32,
+) -> Result<(), &'static str> {
     out.push('[');
     if let Some(items) = rest.strip_prefix('^') {
         out.push('^');
         *rest = items;
     }
+    // Written after the sets: the crate sorts all that it has for each set it adds.
+    let mut chars = String::new();
+    // The code points, those of a set twice if it is there twice.
+    let mut size = 0_u32;
     // A `]` is an item if it comes first.
     let mut first = true;
     while first || !rest.starts_with(']') {
         first = false;
-        if let Some(set) = take_set(rest) {
+        if let Some(set) = take_set(rest, work)? {
+            if set.starts_with("[^") || set.starts_with('\\') {
+                size = size.saturating_add(WIDE);
+            }
             out.push_str(set);
             continue;
         }
@@ -473,6 +516,9 @@ fn take_brackets(rest: &mut &str, out: &mut String, last_name: usize) -> Result<
             .filter(|name| name.len() >= last_name)
             .and_then(|name| name.split_once(":]"));
         if let Some((name, after)) = name {
+            if name.starts_with('^') {
+                size = size.saturating_add(WIDE);
+            }
             if !CLASS_NAMES.contains(&name.strip_prefix('^').unwrap_or(name)) {
                 return Err("invalid character class range");
             }
@@ -482,22 +528,28 @@ fn take_brackets(rest: &mut &str, out: &mut String, last_name: usize) -> Result<
             *rest = after;
             continue;
         }
-        out.push_str(&take_char(rest)?);
+        let (from, low) = take_char(rest)?;
+        chars.push_str(&from);
         if let Some(to) = rest.strip_prefix('-').filter(|to| !to.starts_with(']')) {
             *rest = to;
-            out.push('-');
-            out.push_str(&take_char(rest)?);
+            let (to, high) = take_char(rest)?;
+            chars.push('-');
+            chars.push_str(&to);
+            size = size.saturating_add(high.saturating_sub(low).min(WIDE));
         }
     }
     *rest = rest.strip_prefix(']').unwrap_or_default();
+    out.push_str(&chars);
     out.push(']');
-    Ok(())
+    add_work(work, size)
 }
 
 /// Takes what is no single character, and the same in brackets and out of
 /// them, from the front of `rest`.
-fn take_set<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    let (go, after) = rest.split_at_checked(2)?;
+fn take_set<'a>(rest: &mut &'a str, work: &mut u32) -> Result<Option<&'a str>, &'static str> {
+    let Some((go, after)) = rest.split_at_checked(2) else {
+        return Ok(None);
+    };
     let set = match go {
         r"\d" => "[0-9]",
         r"\D" => "[^0-9]",
@@ -507,22 +559,26 @@ fn take_set<'a>(rest: &mut &'a str) -> Option<&'a str> {
         r"\S" => r"[^\t\n\f\r ]",
         r"\p" | r"\P" => {
             let name = match after.strip_prefix('{') {
-                Some(name) => name.find('}')? + 2,
-                None => 1,
+                Some(name) => name.find('}').map(|end| end + 2),
+                None => Some(1),
             };
-            let (set, after) = rest.split_at_checked(2 + name)?;
+            let Some((set, after)) = name.and_then(|name| rest.split_at_checked(2 + name)) else {
+                return Ok(None);
+            };
             *rest = after;
-            return Some(set);
+            add_work(work, WIDE)?;
+            return Ok(Some(set));
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     *rest = after;
-    Some(set)
+    Ok(Some(set))
 }
 
 /// Takes one character, escaped or not, from the front of `rest`, and escapes
-/// what the crate could read as more than that.
-fn take_char(rest: &mut &str) -> Result<String, &'static str> {
+/// what the crate could read as more than that. The number is its code point, 0
+/// for `\n` and the like, and for a code that the crate will refuse.
+fn take_char(rest: &mut &str) -> Result<(String, u32), &'static str> {
     const INVALID: &str = "invalid escape sequence";
     let mut chars = rest.chars();
     let mut c = chars.next().ok_or("missing closing ]")?;
@@ -540,11 +596,13 @@ fn take_char(rest: &mut &str) -> Result<String, &'static str> {
         if code > 0 {
             let (code, after) = rest.split_at_checked(code).ok_or(INVALID)?;
             *rest = after;
-            return Ok(code.to_owned());
+            let hex = code.trim_start_matches(r"\x").trim_matches(['{', '}']);
+            let point = u32::from_str_radix(hex, 16).unwrap_or_default();
+            return Ok((code.to_owned(), point));
         }
     }
     *rest = chars.as_str();
-    Ok(regex::escape(c.encode_utf8(&mut [0; 4])))
+    Ok((regex::escape(c.encode_utf8(&mut [0; 4])), c.into()))
 }
 
 fn parse_with(src: &str, regex_size: usize, go_regexes: bool) -> Result<Filter, FilterError> {
@@ -556,6 +614,7 @@ fn parse_with(src: &str, regex_size: usize, go_regexes: bool) -> Result<Filter, 
         regexes: HashMap::new(),
         regex_size,
         go_regexes,
+        work: 0,
         depth: 0,
         terms: Vec::new(),
         first: Vec::new(),
@@ -759,6 +818,8 @@ struct Parser {
     regex_size: usize,
     /// Whether a regular expression is one of Go ([`from_go`]).
     go_regexes: bool,
+    /// The work of its regular expressions so far ([`WORK_MAX`]).
+    work: u32,
     /// Open parentheses and `not`s around the current position.
     depth: usize,
     /// Matches read so far.
@@ -924,7 +985,7 @@ impl Parser {
                 ));
             }
             let pattern = if self.go_regexes {
-                Cow::Owned(from_go(&value).map_err(|e| parse_error(at, e))?)
+                Cow::Owned(from_go(&value, &mut self.work).map_err(|e| parse_error(at, e))?)
             } else {
                 Cow::Borrowed(&value)
             };
