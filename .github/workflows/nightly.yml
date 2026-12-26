@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Some 90 minutes each, with 2600 mutants. The score holds for each shard.
+        # Some 90 minutes each, with 2600 mutants.
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     container:
       image: ${{ needs.image.outputs.ref }}
@@ -49,3 +49,26 @@ jobs:
         with:
           name: mutants-${{ matrix.shard }}
           path: mutants.out/
+
+  mutation-score:
+    needs: [image, mutants]
+    # Also after a shard ran out of time, which alone leaves the run "cancelled", not failed.
+    if: always()
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Every shard ran to its end
+        run: test "${{ needs.mutants.result }}" = success
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: mutants-*
+          path: shards
+      - name: Mutation score of all shards (COV-8)
+        run: |
+          jq -s '{caught: map(.caught) | add, missed: map(.missed) | add, timeout: map(.timeout) | add, outcomes: map(.outcomes) | add}' shards/*/outcomes.json > outcomes.json
+          cargo xtask mutation-score --outcomes outcomes.json --min 85
