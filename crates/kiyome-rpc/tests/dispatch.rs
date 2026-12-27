@@ -4,8 +4,10 @@
 
 mod support;
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -410,6 +412,115 @@ fn total_connections_are_capped() {
         drop(held.pop());
         s.wait_reports(2).await;
         assert_eq!(exchange(&[0x04, 9]).await, vec![9], "a slot is free again");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+/// turmoil's network, whose accepted connections come from the addresses in the list, in turn.
+#[derive(Clone, Default)]
+struct Peers(Arc<Mutex<VecDeque<IpAddr>>>);
+
+impl Peers {
+    /// Connects as `ip`: the open connection, or `None` if the server refused it.
+    async fn dial(&self, ip: &str) -> Option<turmoil::net::TcpStream> {
+        self.0.lock().unwrap().push_back(ip.parse().unwrap());
+        let mut c = connect().await;
+        c.write_all(&[0x04, 1]).await.ok()?;
+        let mut b = [0u8];
+        c.read_exact(&mut b).await.ok()?;
+        Some(c)
+    }
+}
+
+impl Net for Peers {
+    type Stream = turmoil::net::TcpStream;
+    type Listener = turmoil::net::TcpListener;
+
+    async fn accept(&self, l: &Self::Listener) -> io::Result<(Self::Stream, std::net::SocketAddr)> {
+        let (stream, peer) = l.accept().await?;
+        let ip = self.0.lock().unwrap().pop_front().unwrap();
+        Ok((stream, (ip, peer.port()).into()))
+    }
+
+    fn connect(&self, addr: &str) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        TurmoilNet.connect(addr)
+    }
+}
+
+/// At most two connections in all and two of an address; those of 192.0.2.9 are not counted while
+/// the flag is set. Also what the hook was asked.
+fn uncounted() -> (ListenerConfig, Arc<AtomicBool>, Arc<Mutex<Vec<IpAddr>>>) {
+    let (on, asked) = (Arc::new(AtomicBool::new(true)), Arc::default());
+    let (flag, ips) = (Arc::clone(&on), Arc::<Mutex<Vec<_>>>::clone(&asked));
+    let cfg = ListenerConfig {
+        max_conns: NonZeroUsize::new(2),
+        uncounted: Some(Arc::new(move |ip| {
+            ips.lock().unwrap().push(ip);
+            flag.load(Ordering::SeqCst) && ip == IpAddr::from([192, 0, 2, 9])
+        })),
+        ..capped(2)
+    };
+    (cfg, on, asked)
+}
+
+// req: ARC-6
+#[test]
+fn uncounted_addresses_have_room_beside_strangers() {
+    let mut sim = sim();
+    let (cfg, _, asked) = uncounted();
+    assert!(format!("{cfg:?}").contains("uncounted: true"));
+    let net = Peers::default();
+    let s = Server::start(&mut sim, net.clone(), cfg);
+    sim.client("client", async move {
+        let first = net.dial("192.0.2.1").await.unwrap();
+        let _second = net.dial("192.0.2.2").await.unwrap();
+        assert!(net.dial("192.0.2.3").await.is_none());
+        // Both forms are one address, for the hook and for the count per address.
+        let named = net.dial("::ffff:192.0.2.9").await.unwrap();
+        let _other = net.dial("192.0.2.9").await.unwrap();
+        assert!(net.dial("::ffff:192.0.2.9").await.is_none());
+        let refused = [Some(Closed::AtCapacity), Some(Closed::TooManyConns)];
+        assert_eq!(closed(&s), refused);
+        // The place it leaves is not a stranger's, but its address may come again.
+        drop(named);
+        s.wait_reports(3).await;
+        assert!(net.dial("192.0.2.3").await.is_none());
+        let _named = net.dial("192.0.2.9").await.unwrap();
+        // A stranger's place is.
+        drop(first);
+        s.wait_reports(5).await;
+        let _third = net.dial("192.0.2.3").await.unwrap();
+        assert!(net.dial("192.0.2.4").await.is_none());
+        let want = [1, 2, 3, 9, 9, 9, 3, 9, 3, 4].map(|n| IpAddr::from([192, 0, 2, n]));
+        assert_eq!(*asked.lock().unwrap(), want, "asked once each");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+// req: ARC-6
+#[test]
+fn a_place_is_given_back_as_it_was_taken() {
+    let mut sim = sim();
+    let (cfg, on, _) = uncounted();
+    let net = Peers::default();
+    let s = Server::start(&mut sim, net.clone(), cfg);
+    sim.client("client", async move {
+        // Not counted when it came, but it would be by now; and the other way round.
+        for (round, before) in [(0, true), (1, false)] {
+            let first = net.dial("192.0.2.1").await.unwrap();
+            on.store(before, Ordering::SeqCst);
+            let named = net.dial("192.0.2.9").await.unwrap();
+            on.store(!before, Ordering::SeqCst);
+            drop(named);
+            s.wait_reports(4 * round + 1).await;
+            // One place is free, no more and no less.
+            let second = net.dial("192.0.2.2").await.unwrap();
+            assert!(net.dial("192.0.2.3").await.is_none());
+            drop((first, second));
+            s.wait_reports(4 * round + 4).await;
+        }
         Ok(())
     });
     sim.run().unwrap();
