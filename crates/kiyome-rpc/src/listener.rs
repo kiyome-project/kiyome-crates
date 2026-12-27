@@ -20,7 +20,7 @@ use crate::net::{BoxIo, Net};
 use crate::tls::{self, Routed, Tls};
 
 /// Listener settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ListenerConfig {
     /// One deadline from accept for the type byte, a TLS handshake and the inner byte.
     pub handshake_timeout: Duration,
@@ -32,12 +32,19 @@ pub struct ListenerConfig {
     pub tls: Option<Arc<rustls::ServerConfig>>,
     /// Refuse plain bytes the table does not allow when TLS is required.
     pub require_tls: bool,
-    /// Most open connections from one IP address; more close with [`Closed::TooManyConns`].
+    /// Most open connections from one IP address; more close with [`Closed::TooManyConns`]. An
+    /// IPv4-mapped IPv6 address counts as the IPv4 one.
     pub max_conns_per_ip: Option<NonZeroUsize>,
     /// Most open connections in all; more close with [`Closed::AtCapacity`]. Both caps are checked
     /// before a connection gets a task. A product should set at least one: without a cap, every
     /// peer can hold a task and a socket per connection until the handshake deadline.
     pub max_conns: Option<NonZeroUsize>,
+    /// Names the peers that `max_conns` neither refuses nor counts, such as a cluster's own
+    /// servers, which strangers must not lock out; `max_conns_per_ip` holds for them as for all.
+    /// Asked once per connection, when it is accepted; an IPv4-mapped IPv6 address comes as IPv4,
+    /// as the count per address has it. It runs in the accept loop: it must be cheap and must not
+    /// block or panic. Default: none.
+    pub uncounted: Option<Arc<dyn Fn(IpAddr) -> bool + Send + Sync>>,
     /// How long `stop` waits for handlers to end after it cancels [`Conn::draining`]; the
     /// connections still open then are cut. Zero cuts them at once (ruling: M4c-Q5).
     pub drain: Duration,
@@ -54,8 +61,23 @@ impl Default for ListenerConfig {
             require_tls: false,
             max_conns_per_ip: None,
             max_conns: None,
+            uncounted: None,
             drain: Duration::ZERO,
         }
+    }
+}
+
+impl Debug for ListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListenerConfig")
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("tls", &self.tls)
+            .field("require_tls", &self.require_tls)
+            .field("max_conns_per_ip", &self.max_conns_per_ip)
+            .field("max_conns", &self.max_conns)
+            .field("uncounted", &self.uncounted.is_some())
+            .field("drain", &self.drain)
+            .finish()
     }
 }
 
@@ -242,7 +264,9 @@ pub async fn serve<N: Net, R, H: Handler<R>>(
                 continue;
             }
         };
-        let slot = match open.take(peer.ip(), caps) {
+        let ip = peer.ip().to_canonical();
+        let counted = !ctx.cfg.uncounted.as_ref().is_some_and(|hook| hook(ip));
+        let slot = match open.take(ip, counted, caps) {
             Ok(slot) => slot,
             Err(closed) => {
                 drop(stream);
@@ -355,7 +379,7 @@ pub(crate) async fn first_byte<S: AsyncRead + Unpin>(stream: &mut S) -> Result<u
     }
 }
 
-/// Open connections, in all and per IP address.
+/// Open connections, in all (but for [`ListenerConfig::uncounted`]) and per IP address.
 #[derive(Default)]
 struct Counts {
     total: usize,
@@ -370,18 +394,22 @@ struct Open(Arc<Mutex<Counts>>);
 struct Slot {
     counts: Arc<Mutex<Counts>>,
     ip: IpAddr,
+    /// Whether it is in `total`, as decided when it was taken.
+    counted: bool,
 }
 
 impl Open {
-    /// A slot for `ip`, or the reason it is refused under `(per_ip, total)` caps.
+    /// A slot for `ip`, or the reason it is refused under `(per_ip, total)` caps; the total holds
+    /// only for a `counted` one.
     fn take(
         &self,
         ip: IpAddr,
+        counted: bool,
         caps: (Option<NonZeroUsize>, Option<NonZeroUsize>),
     ) -> Result<Slot, Closed> {
         let (per_ip, total) = caps;
         let mut c = lock(&self.0);
-        if total.is_some_and(|cap| c.total >= cap.get()) {
+        if counted && total.is_some_and(|cap| c.total >= cap.get()) {
             return Err(Closed::AtCapacity);
         }
         let n = c.per_ip.entry(ip).or_insert(0);
@@ -389,10 +417,11 @@ impl Open {
             return Err(Closed::TooManyConns);
         }
         *n += 1;
-        c.total += 1;
+        c.total += usize::from(counted);
         Ok(Slot {
             counts: Arc::clone(&self.0),
             ip,
+            counted,
         })
     }
 }
@@ -400,7 +429,7 @@ impl Open {
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut c = lock(&self.counts);
-        c.total -= 1;
+        c.total -= usize::from(self.counted);
         if let Some(n) = c.per_ip.get_mut(&self.ip) {
             *n -= 1;
             if *n == 0 {
