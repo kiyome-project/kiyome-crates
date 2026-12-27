@@ -101,6 +101,15 @@ pub struct Options {
     /// inside an untagged or internally tagged enum or a flattened field, which
     /// serde decodes from a buffer of its own.
     pub max_struct_depth: Option<usize>,
+    /// The most levels (lists, maps, structs and enums with content) inside
+    /// each other that one decode may read, also in what it skips. `None` and
+    /// anything larger are [`MAX_DEPTH`](crate::MAX_DEPTH). One more stops the
+    /// decode with [`Error::TooDeep`](crate::Error::TooDeep). Read where
+    /// [`Options::max_elements`] is.
+    ///
+    /// For a product that sends what it has read inside levels of its own,
+    /// which the reader must still take.
+    pub max_depth: Option<usize>,
 }
 
 impl Options {
@@ -112,6 +121,7 @@ impl Options {
             max_elements: None,
             max_bytes: None,
             max_struct_depth: None,
+            max_depth: None,
         }
     }
 }

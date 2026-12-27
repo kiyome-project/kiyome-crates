@@ -14,7 +14,7 @@ use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use crate::error::{Error, Result};
 use crate::ser::Options;
 
-/// Nesting limit, so hostile input cannot exhaust the stack.
+/// Nesting limit, so hostile input cannot exhaust the stack; [`Options::max_depth`] lowers it.
 pub const MAX_DEPTH: usize = 256;
 
 /// The elements of a list or a map that a type may always take memory for before
@@ -36,6 +36,8 @@ pub struct Budget {
     max_bytes: u64,
     /// The most structs inside each other; no limit is `usize::MAX`.
     max_structs: usize,
+    /// The most levels inside each other, at most [`MAX_DEPTH`].
+    max_depth: usize,
 }
 
 impl Budget {
@@ -48,11 +50,12 @@ impl Budget {
             bytes: u64::MAX,
             max_bytes: u64::MAX,
             max_structs: usize::MAX,
+            max_depth: MAX_DEPTH,
         }
     }
 
-    /// The decode limits of `opts`. [`Options::max_struct_depth`] holds for
-    /// each call alone.
+    /// The decode limits of `opts`. [`Options::max_struct_depth`] and
+    /// [`Options::max_depth`] hold for each call alone.
     #[must_use]
     pub fn with_options(opts: Options) -> Self {
         let max_bytes = opts.max_bytes.unwrap_or(u64::MAX);
@@ -60,6 +63,7 @@ impl Budget {
             bytes: max_bytes,
             max_bytes,
             max_structs: opts.max_struct_depth.unwrap_or(usize::MAX),
+            max_depth: opts.max_depth.unwrap_or(MAX_DEPTH).min(MAX_DEPTH),
             ..Self::new(opts.max_elements.unwrap_or(u64::MAX))
         }
     }
@@ -100,8 +104,8 @@ impl<'de> Deserializer<'de> {
     }
 
     /// A deserializer at the start of `input` with the decode budget of
-    /// `opts` ([`Options::max_elements`], [`Options::max_bytes`]) and its limit
-    /// on structs inside each other. The budget belongs to the deserializer and
+    /// `opts` ([`Options::max_elements`], [`Options::max_bytes`]) and its limits
+    /// on structs and levels inside each other. The budget belongs to the deserializer and
     /// covers every value decoded through it, not one value each.
     #[must_use]
     pub fn with_options(input: &'de [u8], opts: Options) -> Self {
@@ -273,8 +277,8 @@ impl<'de> Deserializer<'de> {
     fn enter(&mut self) -> Result<()> {
         self.charge()?;
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(Error::TooDeep(MAX_DEPTH));
+        if self.depth > self.budget.max_depth {
+            return Err(Error::TooDeep(self.budget.max_depth));
         }
         Ok(())
     }
