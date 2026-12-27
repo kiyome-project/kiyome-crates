@@ -43,7 +43,7 @@ pub struct ListenerConfig {
     /// servers, which strangers must not lock out; `max_conns_per_ip` holds for them as for all.
     /// Asked once per connection, when it is accepted; an IPv4-mapped IPv6 address comes as IPv4,
     /// as the count per address has it. It runs in the accept loop: it must be cheap and must not
-    /// block or panic. Default: none.
+    /// block or panic. Without `max_conns_per_ip` such a peer has no limit at all. Default: none.
     pub uncounted: Option<Arc<dyn Fn(IpAddr) -> bool + Send + Sync>>,
     /// How long `stop` waits for handlers to end after it cancels [`Conn::draining`]; the
     /// connections still open then are cut. Zero cuts them at once (ruling: M4c-Q5).
@@ -87,7 +87,7 @@ pub struct Conn<R> {
     pub route: R,
     /// The stream after the type byte.
     pub io: BoxIo,
-    /// The dialling peer.
+    /// The dialling peer, as the socket has it: an IPv4-mapped IPv6 address stays one.
     pub peer: SocketAddr,
     /// Set when the connection came through TLS.
     pub tls: Option<TlsInfo>,
