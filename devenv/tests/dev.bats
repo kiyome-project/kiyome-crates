@@ -114,6 +114,8 @@ logged() {
     run "$WS/dev" fuzz codec
     [ "$(tail -n 1 "$LOG")" = codec ]
     logged fuzz
+    # shellcheck disable=SC2016 # the container expands it
+    grep -qF -- 'fuzz run --target "$(uname -m)-unknown-linux-gnu"' "$LOG"
     run "$WS/dev" fuzz
     [ "$status" -eq 1 ]
 }
