@@ -9,12 +9,39 @@
     clippy::indexing_slicing
 )] // test-only
 
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read, Write as _};
 
-use kiyome_snapshot::{Configuration, EndError, SnapshotMeta, check_archive_end, write_archive};
+use kiyome_snapshot::{
+    Configuration, EndError, SnapshotMeta, check_archive_end_streamed, write_archive,
+};
 
 const MIB: u64 = 1 << 20;
 const BOUND: u64 = 64 << 10;
+
+/// A stream that gives a few bytes at a time, and at its end what `end` says.
+struct Trickle<'a> {
+    data: &'a [u8],
+    end: Option<io::ErrorKind>,
+}
+
+impl Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let few = buf.len().min(7);
+        match (self.data.read(&mut buf[..few])?, self.end) {
+            (0, Some(kind)) if few > 0 => Err(kind.into()),
+            (n, _) => Ok(n),
+        }
+    }
+}
+
+/// The answer for `archive`, the same for a slice and for a stream of it.
+fn check_archive_end(archive: &[u8], bound: u64) -> Result<(), EndError> {
+    let answer = kiyome_snapshot::check_archive_end(archive, bound);
+    let end = None;
+    let streamed = check_archive_end_streamed(Trickle { data: archive, end }, bound);
+    assert_eq!(format!("{streamed:?}"), format!("{answer:?}"));
+    answer
+}
 
 fn archive(state_bin: &[u8]) -> Vec<u8> {
     let meta = SnapshotMeta::new(2, 5, 0, Configuration::default(), 0);
@@ -145,12 +172,63 @@ fn member_out_of_order_is_refused() {
         ),
         "{err:?}"
     );
+    // The order of the names, as `tar c *` has it.
+    let sorted = rebuilt(&[
+        ("SHA256SUMS", b'0'),
+        ("meta.json", b'0'),
+        ("state.bin", b'0'),
+    ]);
+    let err = check_archive_end(&sorted, BOUND).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EndError::Member { expected: "meta.json", found, kind: b'0' } if found == "SHA256SUMS"
+        ),
+        "{err:?}"
+    );
     let missing = rebuilt(&[("meta.json", b'0'), ("state.bin", b'0')]);
     let err = check_archive_end(&missing, BOUND).unwrap_err();
     assert!(
         matches!(&err, EndError::Member { expected: "SHA256SUMS", found, kind: 0 } if found.is_empty()),
         "{err:?}"
     );
+}
+
+// req: SNAP-001, ARC-6
+#[test]
+fn a_member_that_is_no_regular_file_is_refused() {
+    // Links, devices, a directory, a FIFO and a contiguous file, under each name.
+    for wanted in b'1'..=b'7' {
+        for at in 0..GOOD.len() {
+            let mut layout = GOOD;
+            layout[at].1 = wanted;
+            let err = check_archive_end(&rebuilt(&layout), BOUND).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    EndError::Member { expected, found, kind }
+                        if *expected == GOOD[at].0 && found == expected && *kind == wanted
+                ),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+// req: SNAP-001, ARC-6
+#[test]
+fn an_error_of_the_stream_is_kept() {
+    let whole = archive(b"state");
+    // In the header of gzip, in the members, and behind the last byte.
+    for cut in [0, 5, 100, whole.len()] {
+        let data = &whole[..cut];
+        let end = Some(io::ErrorKind::PermissionDenied);
+        let err = check_archive_end_streamed(Trickle { data, end }, BOUND).unwrap_err();
+        assert!(
+            matches!(&err, EndError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "{cut}: {err:?}"
+        );
+    }
 }
 
 // req: SNAP-001, ARC-6
