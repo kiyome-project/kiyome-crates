@@ -266,10 +266,22 @@ EOF
 }
 
 # req: DEV-004
-@test "NETWORK clears the host's DNS search domains by default" {
+@test "the host's DNS search domains stay out, with and without NETWORK" {
     NETWORK=ref_default run "$WS/dev" true
     [ "$status" -eq 0 ]
     grep -xF -A1 -- --dns-search "$LOG" | grep -qxF .
+    : >"$LOG"
+    run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --dns-search "$LOG" | grep -qxF .
+}
+
+# req: DEV-004
+@test "NETWORK=none has no --dns-search, which podman refuses there" {
+    NETWORK=none run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --network "$LOG" | grep -qxF none
+    run ! logged --dns-search
 }
 
 # req: DEV-004
@@ -283,9 +295,12 @@ EOF
 }
 
 # req: DEV-004
-@test "no --dns-search without NETWORK or DNS_SEARCH" {
-    run "$WS/dev" true
-    run ! logged --dns-search
+@test "IP needs NETWORK" {
+    IP=10.0.0.1 run "$WS/dev" true
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"IP= needs NETWORK="* ]]
+    DNS_SEARCH=example.test IP=10.0.0.1 run "$WS/dev" true
+    [ "$status" -eq 2 ]
 }
 
 # req: DEV-004
