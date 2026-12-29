@@ -633,7 +633,7 @@ fn verify_sums(sums: &[u8], meta_json: &[u8], state_hash: &str) -> Result<(), Ar
     Ok(())
 }
 
-/// Why [`check_archive_end`] refused an archive.
+/// Why [`check_archive_end`] or [`check_archive_end_streamed`] refused an archive.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EndError {
@@ -683,9 +683,18 @@ pub enum EndError {
 /// # Errors
 /// An [`EndError`] naming the first thing that does not hold.
 pub fn check_archive_end(archive: &[u8], bound: u64) -> Result<(), EndError> {
-    use std::io::{self, Read as _};
+    check_archive_end_streamed(archive, bound)
+}
+
+/// Checks as [`check_archive_end`], for an `archive` that comes as a stream, such as a file, and
+/// holds none of it. It reads `archive` to its end if the tar holds, so that it can count the bytes
+/// behind the gzip stream.
+///
+/// # Errors
+/// As [`check_archive_end`]. An error of `archive` itself is [`EndError::Io`] with the same kind.
+pub fn check_archive_end_streamed<R: Read>(archive: R, bound: u64) -> Result<(), EndError> {
     let cap = bound.saturating_add(1 << 20);
-    let mut gz = flate2::bufread::GzDecoder::new(archive);
+    let mut gz = flate2::bufread::GzDecoder::new(io::BufReader::new(archive));
     let mut tar = (&mut gz).take(cap.saturating_add(1));
     // An error once the cap is used up is the cap's.
     let fail = |left: u64, e: io::Error| {
@@ -737,9 +746,9 @@ pub fn check_archive_end(archive: &[u8], bound: u64) -> Result<(), EndError> {
     if unread > 0 {
         return Err(EndError::Unread(unread));
     }
-    match gz.into_inner().len() {
+    match io::copy(&mut gz.into_inner(), &mut io::sink())? {
         0 => Ok(()),
-        n => Err(EndError::AfterGzip(u64::try_from(n).unwrap_or(u64::MAX))),
+        n => Err(EndError::AfterGzip(n)),
     }
 }
 

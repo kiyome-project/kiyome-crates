@@ -7,7 +7,7 @@ use std::io::{self, Read, Write as _};
 
 use kiyome_snapshot::{
     ArchiveError, Configuration, Limits, RecordReader, SnapshotMeta, StateBin, StateBinError,
-    read_archive, read_archive_streamed, write_archive_with,
+    check_archive_end_streamed, read_archive, read_archive_streamed, write_archive_with,
 };
 
 #[global_allocator]
@@ -51,6 +51,9 @@ fn the_stream_is_not_held() {
     });
     assert_eq!(read.unwrap().1, 4096);
     assert!(held < 2 * MIB, "{held} bytes");
+    let (end, held) = growth(|| check_archive_end_streamed(archive.as_slice(), 257 << 20));
+    end.unwrap();
+    assert!(held < MIB, "{held} bytes");
 
     // A GNU long link of 1 GiB before the members.
     let mut link = tar::Header::new_gnu();
