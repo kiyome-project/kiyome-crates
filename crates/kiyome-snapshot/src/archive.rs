@@ -688,7 +688,7 @@ pub fn check_archive_end(archive: &[u8], bound: u64) -> Result<(), EndError> {
 
 /// Checks as [`check_archive_end`], for an `archive` that comes as a stream, such as a file, and
 /// holds none of it. It reads `archive` to its end if the tar holds, so that it can count the bytes
-/// behind the gzip stream.
+/// behind the gzip stream. `bound` does not count those: who reads from a peer limits the stream.
 ///
 /// # Errors
 /// As [`check_archive_end`]. An error of `archive` itself is [`EndError::Io`] with the same kind.

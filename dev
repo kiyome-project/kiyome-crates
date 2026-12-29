@@ -14,7 +14,8 @@
 #   compose <args>            podman compose with devenv/compose.yaml
 #   <any command...>          run that command in the container
 # Env: NETWORK=<podman network> joins it; IP=<addr> (needs NETWORK=) sets a static address;
-#      DNS_SEARCH=<domain> sets --dns-search (default ".": the host's search domains stay out);
+#      DNS_SEARCH=<domain> sets --dns-search (default ".": the host's search domains stay out).
+#      Podman adds a domain to those of the host, it does not replace them, but on an --internal network;
 #      MEMORY=<size> limits the container's memory, without swap.
 set -eu
 
