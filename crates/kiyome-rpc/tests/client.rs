@@ -976,6 +976,52 @@ fn dropped_held_reply_releases_its_charge() {
     });
 }
 
+// req: WIRE-004, ARC-6
+#[test]
+fn a_call_notes_whether_its_request_went_out() {
+    let conns = run_plain(|| async {
+        let pool = Pool::new(
+            TurmoilNet,
+            PoolConfig {
+                max_streams: 1,
+                connect_timeout: Duration::from_secs(2),
+                call_timeout: Duration::from_secs(2),
+                ..cfg(plain())
+            },
+        );
+        // Whether it was sent, and the result, if it came within 1 s.
+        let call = async |addr, method| {
+            let sent = AtomicBool::new(false);
+            let reply = pool.call_noting_sent(addr, method, &BODY, &sent);
+            let reply = tokio::time::timeout(Duration::from_secs(1), reply).await;
+            (sent.into_inner(), reply.map(|r| r.map(|r| r.to_vec())))
+        };
+        let refused = call("server:1", "Test.Echo").await;
+        assert!(matches!(refused, (false, Ok(Err(CallError::Io(_))))));
+        turmoil::hold("client", "server");
+        // Dropped while it dials.
+        let held = call(ADDR, "Test.Echo").await;
+        assert!(matches!(held, (false, Err(_))), "{held:?}");
+        turmoil::release("client", "server");
+        let echo = call(ADDR, "Test.Echo").await;
+        assert!(matches!(echo, (true, Ok(Ok(body))) if body == BODY));
+        let error = call(ADDR, "PreparedQuery.Get").await;
+        assert!(matches!(error, (true, Ok(Err(CallError::Remote(_))))));
+        // The only stream is taken: the second one waits for it, until it is dropped.
+        let (hang, waits) = tokio::join!(call(ADDR, "Test.Hang"), async {
+            sleep(TICK).await;
+            let sent = AtomicBool::new(false);
+            let waits = pool.call_noting_sent(ADDR, "Test.Echo", &BODY, &sent);
+            assert!(tokio::time::timeout(100 * TICK, waits).await.is_err());
+            sent.into_inner()
+        });
+        assert!(matches!(hang, (true, Err(_))));
+        assert!(!waits);
+    });
+    // One stream for all that went out.
+    assert_eq!(conns.iter().map(|c| c.syn.len()).sum::<usize>(), 1);
+}
+
 /// Runs `client` against the [`Liar`] server and returns what the server saw.
 fn run_liar<F>(client: impl FnOnce() -> F + 'static) -> Vec<Seen>
 where

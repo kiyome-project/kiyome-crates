@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use std::io;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -308,13 +308,30 @@ impl<N: Net> Pool<N> {
         method: &str,
         body: &[u8],
     ) -> Result<HeldReply, CallError> {
-        let mut sent = None;
+        self.call_noting_sent(addr, method, body, &AtomicBool::new(false))
+            .await
+    }
+
+    /// As [`call_held`](Pool::call_held), and sets `sent` just before the first byte of the request
+    /// goes out. While it is not set the server has got nothing of the request, so another one can
+    /// be asked, also after a timeout or when the caller dropped the call.
+    ///
+    /// # Errors
+    /// See [`CallError`].
+    pub async fn call_noting_sent(
+        &self,
+        addr: &str,
+        method: &str,
+        body: &[u8],
+        sent: &AtomicBool,
+    ) -> Result<HeldReply, CallError> {
+        let mut on = None;
         let call = tokio::time::timeout(
             self.cfg.call_timeout,
-            self.attempt(addr, method, body, &mut sent),
+            self.attempt(addr, method, body, sent, &mut on),
         );
         let Ok(reply) = call.await else {
-            if let Some((session, received)) = sent {
+            if let Some((session, received)) = on {
                 session.kill_if_silent(received);
             }
             return Err(CallError::Timeout);
@@ -322,13 +339,15 @@ impl<N: Net> Pool<N> {
         reply
     }
 
-    /// One call; `sent` records the session and its byte count once the request goes out.
+    /// One call; once the request goes out, `sent` is set and `on` records the session and its byte
+    /// count.
     async fn attempt(
         &self,
         addr: &str,
         method: &str,
         body: &[u8],
-        sent: &mut Option<(Arc<Session>, u64)>,
+        sent: &AtomicBool,
+        on: &mut Option<(Arc<Session>, u64)>,
     ) -> Result<HeldReply, CallError> {
         let (mut session, mut permit) = self.checkout(addr).await?;
         let mut stream = if let Ok(stream) = session.stream(&self.cfg).await {
@@ -348,7 +367,8 @@ impl<N: Net> Pool<N> {
         let mut out =
             kiyome_codec::to_vec_with(&head, self.cfg.header_options).map_err(CallError::Header)?;
         out.extend_from_slice(body);
-        *sent = Some((Arc::clone(&session), session.received()));
+        *on = Some((Arc::clone(&session), session.received()));
+        sent.store(true, Ordering::Release);
         // rpc.md §3: the header and body values back to back, then flush. The reads below write
         // them.
         stream.get_mut().start(out);
