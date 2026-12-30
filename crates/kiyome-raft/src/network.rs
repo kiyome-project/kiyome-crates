@@ -35,6 +35,8 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::elections;
+
 /// Largest accepted frame (snapshots are sent in chunks below this).
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
@@ -180,6 +182,9 @@ pub enum Request<C: RaftTypeConfig> {
     Vote(VoteRequest<C::NodeId>),
     /// One chunk of an `InstallSnapshot` stream.
     Snapshot(InstallSnapshotRequest<C>),
+    /// Would the node vote for the sender? Holds the vote request that would follow. Only
+    /// [`elections`](crate::elections()) sends it; a version before 0.19 closes the connection on it.
+    PreVote(VoteRequest<C::NodeId>),
 }
 
 /// The first byte of every [`Envelope`] frame, counted in its length (ruling: M4d-Q74).
@@ -245,6 +250,8 @@ pub enum Response<C: RaftTypeConfig> {
     Snapshot(
         Result<InstallSnapshotResponse<C::NodeId>, RaftError<C::NodeId, InstallSnapshotError>>,
     ),
+    /// Reply to [`Request::PreVote`].
+    PreVote(Result<bool, Fatal<C::NodeId>>),
 }
 
 /// Refuses `envelope` unless it is for node `me` (ruling: M4d-Q70).
@@ -321,11 +328,13 @@ where
 /// This uses openraft's switch `Raft::runtime_config().elect()`, which cannot be read or counted.
 /// So nothing else may set it on a node that uses `respond`: at the end it is what
 /// [`Config::enable_elect`](openraft::Config::enable_elect) says. `Raft::trigger().elect()` ignores
-/// the switch and calls an election at any time.
+/// the switch and calls an election at any time. [`elections`](crate::elections()) pauses during an
+/// install by itself.
 pub async fn respond<C: RaftTypeConfig>(raft: &Raft<C>, request: Request<C>) -> Response<C> {
     match request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
+        Request::PreVote(rpc) => elections::answer(raft, &rpc).await,
         Request::Snapshot(rpc) => {
             hear(raft, rpc.vote.clone()).await;
             if !rpc.done {
@@ -504,6 +513,20 @@ where
         }
     }
 
+    /// Whether the peer would grant `question` its vote, or why it did not say.
+    pub(crate) async fn pre_vote(
+        &mut self,
+        question: VoteRequest<C::NodeId>,
+        ttl: Duration,
+    ) -> io::Result<bool> {
+        let request = Request::PreVote(question);
+        match self.call(request, &RPCOption::new(ttl)).await {
+            Ok(Response::PreVote(answer)) => answer.map_err(io::Error::other),
+            Ok(_) => Err(unexpected()),
+            Err(CallError::Unreachable(e) | CallError::Network(e)) => Err(e),
+        }
+    }
+
     fn rpc_error<E>(e: CallError) -> RPCError<C::NodeId, C::Node, E>
     where
         E: std::error::Error,
@@ -575,11 +598,12 @@ where
     }
 
     fn unexpected<E: std::error::Error>() -> RPCError<C::NodeId, C::Node, E> {
-        RPCError::Network(NetworkError::new(&io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected response type",
-        )))
+        RPCError::Network(NetworkError::new(&unexpected()))
     }
+}
+
+fn unexpected() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unexpected response type")
 }
 
 impl<C, K> RaftNetwork<C> for StreamNetwork<C, K>
@@ -731,6 +755,8 @@ mod tests {
     use super::*;
     use crate::kv::{KvConfig, KvRequest};
 
+    const TTL: Duration = Duration::from_secs(1);
+
     type Responder = Arc<dyn Fn(Envelope<KvConfig>) -> Option<Response<KvConfig>> + Send + Sync>;
 
     /// Connects to an in-process peer that answers with `respond` (or hangs on `None`).
@@ -806,6 +832,7 @@ mod tests {
                     Request::Snapshot(_) => Response::Snapshot(Ok(InstallSnapshotResponse {
                         vote: Vote::new(1, 2),
                     })),
+                    Request::PreVote(_) => Response::PreVote(Ok(true)),
                 })
             }),
             false,
@@ -827,6 +854,35 @@ mod tests {
                 .unwrap()
                 .vote,
             Vote::new(1, 2)
+        );
+        let question = VoteRequest::new(Vote::new(1, 1), None);
+        assert!(net.pre_vote(question, TTL).await.unwrap());
+    }
+
+    // req: RFT-004
+    #[test]
+    fn the_question_moves_no_older_frame() {
+        let first = |bytes: Result<Vec<u8>, _>| *bytes.unwrap().first().unwrap();
+        let vote = || VoteRequest::new(Vote::new(1, 1), None);
+        let requests: [Request<KvConfig>; 4] = [
+            Request::Append(append()),
+            Request::Vote(vote()),
+            Request::Snapshot(snapshot()),
+            Request::PreVote(vote()),
+        ];
+        assert_eq!(
+            requests.map(|r| first(postcard::to_stdvec(&r))),
+            [0, 1, 2, 3]
+        );
+        let responses: [Response<KvConfig>; 4] = [
+            Response::Append(Err(fatal())),
+            Response::Vote(Err(fatal())),
+            Response::Snapshot(Err(fatal())),
+            Response::PreVote(Ok(true)),
+        ];
+        assert_eq!(
+            responses.map(|r| first(postcard::to_stdvec(&r))),
+            [0, 1, 2, 3]
         );
     }
 
@@ -860,6 +916,7 @@ mod tests {
                     Request::Append(_) => Response::Append(Err(fatal())),
                     Request::Vote(_) => Response::Vote(Err(fatal())),
                     Request::Snapshot(_) => Response::Snapshot(Err(fatal())),
+                    Request::PreVote(_) => Response::PreVote(Err(Fatal::Stopped)),
                 })
             }),
             false,
@@ -879,6 +936,8 @@ mod tests {
             net.install_snapshot(snapshot(), option()).await,
             Err(RPCError::RemoteError(_))
         ));
+        let question = VoteRequest::new(Vote::new(1, 1), None);
+        assert!(net.pre_vote(question, TTL).await.is_err());
     }
 
     #[tokio::test]
@@ -906,6 +965,9 @@ mod tests {
             net.install_snapshot(snapshot(), option()).await,
             Err(RPCError::Network(_))
         ));
+        let question = VoteRequest::new(Vote::new(1, 1), None);
+        let err = net.pre_vote(question, TTL).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

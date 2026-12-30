@@ -15,6 +15,7 @@ redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
+tracing.workspace = true
 
 [dev-dependencies]
 fjall.workspace = true

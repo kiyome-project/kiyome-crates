@@ -53,6 +53,7 @@ tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros"] }
 tokio-rustls = "0.26.6"
 tokio-util = { version = "0.7.20", features = ["rt", "compat"] }
 toml = "1.1.8"
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 ureq = { version = "3.4.2", default-features = false }
 uuid = { version = "1.28.0", features = ["v4"] }
 walkdir = "2.5.0"
