@@ -36,6 +36,7 @@ use openraft::{
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::elections;
 
@@ -402,10 +403,14 @@ pub struct StreamNetworkFactory<C, K> {
     _types: PhantomData<fn() -> C>,
 }
 
+/// How long a node that has got a snapshot chunk may leave all of them unanswered before it no longer
+/// counts as one that installs. During the install of the last one it answers nothing.
+const HANGS: Duration = Duration::from_mins(10);
+
 /// Whether nodes take a snapshot from this one, for [`elections`](crate::elections()).
 #[derive(Debug, Default)]
 struct Transfers {
-    /// The chunks that a node has got and not yet answered.
+    /// The chunks that a node has got and not yet answered, for no longer than [`HANGS`].
     waiting: AtomicUsize,
     /// Whether there was one since the last look.
     any: AtomicBool,
@@ -483,6 +488,7 @@ where
             target,
             addr: node.addr.clone(),
             sent_chunk: false,
+            unanswered: None,
             transfers: Arc::clone(&self.transfers),
             _types: PhantomData,
         }
@@ -501,6 +507,8 @@ pub struct StreamNetwork<C: RaftTypeConfig, K> {
     addr: String,
     /// Whether the last request was a snapshot chunk, for `backoff`.
     sent_chunk: bool,
+    /// When the peer got the first snapshot chunk after the last one that it answered.
+    unanswered: Option<Instant>,
     transfers: Arc<Transfers>,
     _types: PhantomData<fn() -> C>,
 }
@@ -535,14 +543,31 @@ where
     ) -> Result<Response<C>, CallError> {
         self.sent_chunk = matches!(request, Request::Snapshot(_));
         let exchange = async {
-            let mut stream = self.connector.connect(&self.addr).await?;
+            let connected = self.connector.connect(&self.addr).await;
+            if connected.is_err() {
+                self.unanswered = None; // It does not run, so it does not hang.
+            }
+            let mut stream = connected?;
             let envelope = Envelope {
                 target: self.target.clone(),
                 request,
             };
             write_frame(&mut stream, &envelope).await?;
-            let _waiting = self.sent_chunk.then(|| Waiting::new(&self.transfers));
-            read_frame(&mut stream).await
+            let mut answer = pin!(read_frame(&mut stream));
+            if !self.sent_chunk {
+                return answer.await;
+            }
+            let since = *self.unanswered.get_or_insert_with(Instant::now);
+            let left = HANGS.saturating_sub(since.elapsed());
+            let waiting = (!left.is_zero()).then(|| Waiting::new(&self.transfers));
+            let in_time = tokio::time::timeout(left, answer.as_mut()).await;
+            drop(waiting);
+            let answer = match in_time {
+                Ok(answer) => answer?,
+                Err(_) => answer.await?,
+            };
+            self.unanswered = None;
+            Ok(answer)
         };
         match tokio::time::timeout(option.hard_ttl(), exchange).await {
             Ok(response) => response.map_err(CallError::Unreachable),
@@ -894,6 +919,68 @@ mod tests {
         );
         let question = VoteRequest::new(Vote::new(1, 1), None);
         assert!(net.pre_vote(question, TTL).await.unwrap());
+    }
+
+    // req: RFT-004
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_answers_no_chunk_for_long_takes_no_snapshot() {
+        const MINUTE: Duration = Duration::from_mins(1);
+        let hangs = Arc::new(AtomicBool::new(true));
+        let hanging = Arc::clone(&hangs);
+        let respond: Responder = Arc::new(move |_| {
+            let answer = Response::Snapshot(Ok(InstallSnapshotResponse {
+                vote: Vote::new(1, 1),
+            }));
+            (!hanging.load(Ordering::Relaxed)).then_some(answer)
+        });
+        let refuse = false;
+        let mut factory = StreamNetworkFactory::<KvConfig, _>::new(Fake { respond, refuse });
+        // One long wait, and one retry after the other.
+        for ttl in [60 * MINUTE, MINUTE / 60] {
+            hangs.store(true, Ordering::Relaxed);
+            let mut net = factory.new_client(2, &BasicNode::new("peer")).await;
+            let begun = Instant::now();
+            let send = async {
+                while begun.elapsed() < 30 * MINUTE {
+                    let _ = net.install_snapshot(snapshot(), RPCOption::new(ttl)).await;
+                }
+            };
+            let look = async {
+                let mut looks = Vec::new();
+                for _ in 0..12 {
+                    tokio::time::sleep(MINUTE).await;
+                    looks.push(factory.sent_snapshot());
+                }
+                looks
+            };
+            tokio::select! {
+                () = send => unreachable!(),
+                looks = look => {
+                    assert_eq!(looks[..9], [true; 9], "{ttl:?}");
+                    assert_eq!(looks[10..], [false; 2], "{ttl:?}");
+                }
+            }
+            // It answers, then installs for long.
+            hangs.store(false, Ordering::Relaxed);
+            net.install_snapshot(snapshot(), option()).await.unwrap();
+            hangs.store(true, Ordering::Relaxed);
+            net.install_snapshot(snapshot(), option())
+                .await
+                .unwrap_err();
+            assert!(factory.sent_snapshot());
+            // It stops, and starts again.
+            tokio::time::sleep(10 * MINUTE).await;
+            net.connector.refuse = true;
+            net.install_snapshot(snapshot(), option())
+                .await
+                .unwrap_err();
+            net.connector.refuse = false;
+            assert!(!factory.sent_snapshot());
+            net.install_snapshot(snapshot(), option())
+                .await
+                .unwrap_err();
+            assert!(factory.sent_snapshot());
+        }
     }
 
     // req: RFT-004

@@ -40,6 +40,8 @@ const LEASE: Duration = Duration::from_millis(MAX);
 /// The lease and the longest election timeout.
 const LONGEST_WAIT: Duration = Duration::from_millis(2 * MAX);
 
+const FREEZE: Duration = Duration::from_millis(5 * MAX);
+
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -111,6 +113,8 @@ struct Cluster {
     barred: Ids,
     /// Those that take connections and answer nothing.
     hung: Ids,
+    /// Those for which [`FREEZE`] passes at once, as after a pause of their process.
+    frozen: Ids,
     /// Hosts to stop, and to start again if true, before the next step.
     switched: Arc<Mutex<Vec<(u64, bool)>>>,
     dir: Arc<TempDir>,
@@ -122,6 +126,7 @@ impl Cluster {
             nodes: Arc::default(),
             barred: Arc::default(),
             hung: Arc::default(),
+            frozen: Arc::default(),
             switched: Arc::default(),
             dir: Arc::new(tempfile::tempdir().unwrap()),
         }
@@ -129,11 +134,12 @@ impl Cluster {
 
     fn add(&self, sim: &mut turmoil::Sim<'_>, id: u64, timer: Timer) {
         let (nodes, barred) = (Arc::clone(&self.nodes), Arc::clone(&self.barred));
-        let hung = Arc::clone(&self.hung);
+        let (hung, frozen) = (Arc::clone(&self.hung), Arc::clone(&self.frozen));
         let path = self.dir.path().join(host(id));
         sim.host(host(id), move || {
             let (nodes, path) = (Arc::clone(&nodes), path.clone());
             let (barred, hung) = (Arc::clone(&barred), Arc::clone(&hung));
+            let frozen = Arc::clone(&frozen);
             async move {
                 let store = RedbLogStore::<KvConfig>::open(&path)?;
                 let network = StreamNetworkFactory::new(Net::Turmoil);
@@ -157,6 +163,14 @@ impl Cluster {
                     ));
                 }
                 nodes.lock().unwrap().insert(id, raft.clone());
+                tokio::spawn(async move {
+                    loop {
+                        sleep(TICK).await;
+                        if frozen.lock().unwrap().remove(&id) {
+                            tokio::time::advance(FREEZE).await;
+                        }
+                    }
+                });
                 let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
                 loop {
                     let (mut stream, _) = listener.accept().await?;
@@ -607,10 +621,16 @@ fn a_joint_membership_needs_a_majority_of_both_halves() {
 /// Gives the node `id` of `voters`, which does not run yet, a vote of `term` for itself and entries 0
 /// to `last` of term 1.
 async fn prepare(dir: &Path, id: u64, term: u64, last: u64, voters: u64) {
-    let mut store = RedbLogStore::<KvConfig>::open(dir.join(host(id))).unwrap();
-    store.save_vote(&Vote::new(term, id)).await.unwrap();
     let membership = Membership::new(vec![(1..=voters).collect()], members(1..=voters));
-    let entries = (0..=last).map(|index| Entry {
+    let log = vec![membership; usize::try_from(last).unwrap() + 1];
+    store(dir, id, Vote::new(term, id), &log).await;
+}
+
+/// Gives the node `id`, which does not run yet, `vote` and a log of term 1.
+async fn store(dir: &Path, id: u64, vote: Vote<u64>, log: &[Membership<u64, BasicNode>]) {
+    let mut store = RedbLogStore::<KvConfig>::open(dir.join(host(id))).unwrap();
+    store.save_vote(&vote).await.unwrap();
+    let entries = (0..).zip(log).map(|(index, membership)| Entry {
         log_id: LogId::new(CommittedLeaderId::new(1, 3), index),
         payload: EntryPayload::Membership(membership.clone()),
     });
@@ -739,6 +759,130 @@ fn a_leader_that_stepped_down_accepts_the_one_elected_meanwhile() {
             });
         }
     }
+}
+
+// The process of the leader alone stood still, so no other can have been elected.
+// req: RFT-004
+#[test]
+fn a_leader_that_was_frozen_leads_on() {
+    for n in [2, 3] {
+        run(15, n, Timer::Elections, async move |c| {
+            c.form(n, 1).await?;
+            let term = c.term(1);
+            for _ in 0..3 {
+                c.frozen.lock().unwrap().insert(1);
+                for _ in 0..200 {
+                    sleep(TICK / 5).await;
+                    assert_eq!(c.state(1), ServerState::Leader);
+                }
+                assert!(c.frozen.lock().unwrap().is_empty());
+                assert_eq!(c.term(1), term);
+            }
+            Ok(())
+        });
+    }
+}
+
+// Voter 1 alone has the entry that removes 2, and wins with it. The others still know 2, and elect it in
+// the same term, as it has not heard of that term.
+// req: RFT-004
+#[test]
+fn a_leader_that_stepped_down_accepts_one_whose_removal_is_not_committed() {
+    let cluster = Cluster::new();
+    let halves = |halves: &[&[u64]]| {
+        let ids: Vec<BTreeSet<u64>> = halves.iter().map(|h| h.iter().copied().collect()).collect();
+        let all: BTreeSet<u64> = ids.iter().flatten().copied().collect();
+        Membership::new(ids, members(all))
+    };
+    let log = [
+        halves(&[&[1, 2, 3, 4]]),
+        halves(&[&[1, 2, 3, 4], &[1, 3, 4]]),
+        halves(&[&[1, 3, 4]]),
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        for id in 1..=4 {
+            let has = if id == 1 { 3 } else { 2 };
+            store(cluster.dir.path(), id, Vote::new(1, 3), &log[..has]).await;
+        }
+    });
+    let mut sim = sim(16);
+    for id in 1..=4 {
+        cluster.add(&mut sim, id, Timer::Elections);
+    }
+    let c = cluster.clone();
+    sim.client("test", async move {
+        c.barred.lock().unwrap().extend([2, 3, 4]);
+        cut_off(2, &[1, 3, 4]);
+        c.started(4).await;
+        while c.state(1) != ServerState::Leader {
+            sleep(TICK / 50).await;
+        }
+        let term = c.term(1);
+        // Before its first append is there.
+        cut_off(1, &[3, 4]);
+        reconnect(2, &[3, 4]);
+        c.barred.lock().unwrap().remove(&2);
+        assert_eq!(c.elects(&[2, 3, 4], None).await?.0, 2);
+        assert_eq!(c.term(2), term);
+        sleep(4 * LEASE).await;
+        assert_eq!(c.state(1), ServerState::Follower);
+        reconnect(1, &[2, 3, 4]);
+        for _ in 0..200 {
+            sleep(TICK).await;
+            assert_eq!((c.state(2), c.term(2)), (ServerState::Leader, term));
+        }
+        Ok(())
+    });
+    cluster.run(sim).unwrap();
+}
+
+// Leader 2 steps down with a vote that names 3, which still leads in an earlier term. openraft leaves
+// 3 a leader then, but with a vote of its own that nobody granted: a state that it does not make itself.
+// req: RFT-004
+#[test]
+fn a_leader_named_by_the_vote_of_a_step_down_holds_up_no_election() {
+    let seen = Ids::default();
+    for seed in 0..10 {
+        let seen = Arc::clone(&seen);
+        run(seed, 3, Timer::Elections, async move |c| {
+            c.form(3, 3).await?;
+            // So that it still leads when 2 has stepped down.
+            c.barred.lock().unwrap().extend([1, 3]);
+            cut_off(3, &[1, 2]);
+            assert_eq!(c.elects(&[1, 2], Some(3)).await?.0, 2);
+            c.stop(1);
+            while c.state(2) == ServerState::Leader {
+                sleep(TICK / 5).await;
+            }
+            let old = c.raft(3);
+            let write = tokio::spawn(async move { old.client_write(set()).await });
+            let named = Vote::new(c.term(2), 3);
+            assert_eq!(c.raft(2).metrics().borrow().vote, named);
+            assert_eq!(c.state(3), ServerState::Leader);
+            c.barred.lock().unwrap().remove(&3);
+            reconnect(3, &[2]);
+            let begun = Instant::now();
+            while c.leader(&[2, 3]).is_none() || c.term(2) != c.term(3) {
+                let metrics = c.raft(3).metrics().borrow().clone();
+                if metrics.state == ServerState::Leader && metrics.vote == named {
+                    seen.lock().unwrap().insert(seed);
+                }
+                assert!(begun.elapsed() < 3 * LEASE + 3 * LONGEST_WAIT);
+                sleep(TICK / 50).await;
+            }
+            sleep(LONGEST_WAIT).await;
+            let leader = c.leader(&[2, 3]).unwrap();
+            c.raft(leader).client_write(set()).await?;
+            timeout(LONGEST_WAIT, write).await??.unwrap_err();
+            Ok(())
+        });
+    }
+    let seen = seen.lock().unwrap();
+    assert!(
+        !seen.is_empty(),
+        "the state does not occur any more: this test shows nothing"
+    );
 }
 
 // Nobody else was elected meanwhile.
