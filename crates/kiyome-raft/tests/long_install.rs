@@ -22,7 +22,7 @@ use kiyome_raft::durable::pair;
 use kiyome_raft::kv::{KvConfig, KvRequest, KvResponse, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{Connector, Request, Response, StreamNetworkFactory, serve};
-use kiyome_raft::respond;
+use kiyome_raft::{elections, respond};
 use openraft::error::{Fatal, RaftError};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
@@ -125,7 +125,7 @@ impl Connector for Nodes {
     }
 }
 
-/// Node `id` with an empty log in `dir`. `durable` wraps its stores in [`pair`].
+/// Node `id` with an empty log in `dir`, and its network. `durable` wraps its stores in [`pair`].
 async fn start(
     dir: &Path,
     nodes: &Nodes,
@@ -133,16 +133,17 @@ async fn start(
     config: Config,
     machine: Slow,
     durable: bool,
-) -> Raft<KvConfig> {
+) -> (Raft<KvConfig>, StreamNetworkFactory<KvConfig, Nodes>) {
     let log = RedbLogStore::<KvConfig>::open(dir.join(format!("{id}.redb"))).unwrap();
     let config = Arc::new(config.validate().unwrap());
     let network = StreamNetworkFactory::new(nodes.clone());
-    if durable {
+    let raft = if durable {
         let (log, machine) = pair(log, machine).await.unwrap();
-        Raft::new(id, config, network, log, machine).await.unwrap()
+        Raft::new(id, config, network.clone(), log, machine).await
     } else {
-        Raft::new(id, config, network, log, machine).await.unwrap()
-    }
+        Raft::new(id, config, network.clone(), log, machine).await
+    };
+    (raft.unwrap(), network)
 }
 
 fn members() -> BTreeMap<u64, BasicNode> {
@@ -153,7 +154,7 @@ fn members() -> BTreeMap<u64, BasicNode> {
 
 /// Voter 3 of a group whose other members are not reached, and which only requests change.
 async fn voter(dir: &Path, config: Config, machine: Slow, durable: bool) -> Raft<KvConfig> {
-    let raft = start(dir, &Nodes::default(), 3, config, machine, durable).await;
+    let (raft, _) = start(dir, &Nodes::default(), 3, config, machine, durable).await;
     let entry = Entry {
         log_id: log_id(0),
         payload: EntryPayload::Membership(Membership::new(vec![[1, 2, 3].into()], members())),
@@ -389,7 +390,10 @@ async fn write(leader: &Raft<KvConfig>, count: usize) {
 
 /// Voters 1 and 2 have a leader, which purged its log, when voter 3 starts and installs what the
 /// leader has. The leader gives up on a chunk after `gives_up` ms.
-async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag) {
+///
+/// With `asks` the nodes use [`elections`] in place of openraft's timer. The other voter is then
+/// dead, so that the leader has no quorum but with the voter that installs.
+async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bool) {
     let dir = tempfile::tempdir().unwrap();
     let nodes = Nodes::default();
     let add = async |id: u64| {
@@ -399,9 +403,14 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag) {
             snapshot_policy: SnapshotPolicy::Never,
             max_in_snapshot_log_to_keep: 0,
             purge_batch_size: 1,
+            enable_elect: !asks,
             ..Config::default()
         };
-        let raft = start(dir.path(), &nodes, id, config, machine.clone(), durable).await;
+        let started = start(dir.path(), &nodes, id, config, machine.clone(), durable).await;
+        let (raft, network) = started;
+        if asks {
+            tokio::spawn(elections(raft.clone(), network, || true));
+        }
         let mut running = nodes.0.lock().unwrap();
         running.insert(id.to_string(), raft.clone());
         (raft, machine)
@@ -430,6 +439,11 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag) {
         }
     }
     write(leader, lag.later).await;
+    if asks {
+        let (dead, other) = if leads_two { ("1", &one) } else { ("2", &two) };
+        nodes.0.lock().unwrap().remove(dead);
+        other.0.shutdown().await.unwrap();
+    }
     let (three, machine) = add(3).await;
     sleep(5 * INSTALL).await;
     assert_eq!(machine.installs.load(Ordering::Relaxed), lag.snapshots);
@@ -437,7 +451,9 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag) {
     for raft in [&one.0, &two.0, &three] {
         let metrics = raft.metrics().borrow().clone();
         assert_eq!(metrics.vote, before.vote, "node {}", metrics.id);
-        raft.shutdown().await.unwrap();
+    }
+    for raft in [&one.0, &two.0, &three] {
+        let _ = raft.shutdown().await;
     }
 }
 
@@ -448,8 +464,10 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag) {
 async fn a_group_keeps_its_leader_while_a_voter_installs() {
     for (later, snapshots) in [(0, 1), (3, 1), (0, 2), (3, 2)] {
         for (durable, gives_up) in [(false, 200), (false, 10_000), (true, 200), (true, 10_000)] {
-            println!("{later} later, {snapshots} snapshots, {durable}, {gives_up} ms");
-            group_keeps_its_leader(durable, gives_up, Lag { later, snapshots }).await;
+            for asks in [false, true] {
+                println!("{later} later, {snapshots} snapshots, {durable}, {gives_up} ms, {asks}");
+                group_keeps_its_leader(durable, gives_up, Lag { later, snapshots }, asks).await;
+            }
         }
     }
 }
