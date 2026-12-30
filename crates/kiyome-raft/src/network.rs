@@ -185,7 +185,7 @@ pub enum Request<C: RaftTypeConfig> {
     /// One chunk of an `InstallSnapshot` stream.
     Snapshot(InstallSnapshotRequest<C>),
     /// Would the node vote for the sender? Holds the vote request that would follow. Only
-    /// [`elections`](crate::elections()) sends it; a version before 0.19 closes the connection on it.
+    /// [`elections`](crate::elections()) sends it; a version before 0.20 closes the connection on it.
     PreVote(VoteRequest<C::NodeId>),
 }
 
