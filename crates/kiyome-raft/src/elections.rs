@@ -28,7 +28,14 @@
 //! openraft lets it lead on: its heartbeats renew the leases of the voters that they reach, and those
 //! refuse their votes to every other. With [`elections`] it steps down when no quorum has answered
 //! it for three times [`Config::election_timeout_max`]. It takes back its place only by an election,
-//! after the same question. A single voter never steps down.
+//! after the same question. A single voter never steps down, and neither does a leader while a node
+//! installs its snapshot: until the end of a long install that node answers nothing, and it can be
+//! the one that makes the quorum. A node that has got a part of the snapshot and answers none for
+//! **ten minutes** hangs, so it counts no longer. A server whose installs take longer than that
+//! can lose its leader when the leader has no quorum without it.
+//!
+//! This does not cure slow links. Where every leader loses its quorum again and again, the cluster
+//! changes its leader every three such timeouts or more, instead of keeping one that nobody can use.
 //!
 //! # A leader that is gone
 //!
@@ -68,6 +75,8 @@ struct Seen<C: RaftTypeConfig> {
     heard: Option<InstantOf<C>>,
     state: ServerState,
     members: Arc<EffectiveMembership<C::NodeId, C::Node>>,
+    /// The last membership that is committed: the same, unless a change of it is under way.
+    committed: Arc<EffectiveMembership<C::NodeId, C::Node>>,
     snapshot: LogIdOf<C>,
     applied: LogIdOf<C>,
     last_log: LogIdOf<C>,
@@ -88,6 +97,7 @@ impl<C: RaftTypeConfig> Seen<C> {
             heard: state.vote_last_modified(),
             state: state.server_state,
             members: Arc::clone(state.membership_state.effective()),
+            committed: Arc::clone(state.membership_state.committed()),
             snapshot: state.snapshot_meta.last_log_id.clone(),
             applied: None,
             last_log: None,
@@ -155,7 +165,8 @@ pub(crate) async fn answer<C: RaftTypeConfig>(
 }
 
 /// The vote with which the leader of `vote`, one of several `nodes`, steps down: the least one, of
-/// another node, that is above its own.
+/// another node, that is above its own. `nodes` are all that can lead, so also one whose removal is
+/// not committed yet: the others may not know of that.
 ///
 /// The node keeps it, so it must not be above that of a leader elected meanwhile, which would then
 /// step down in turn. openraft orders votes by term and node ID, so each such leader has the same
@@ -220,15 +231,18 @@ where
     let first = Seen::now(raft).await?;
     // When a quorum last answered this leader, or it had a reason not to count.
     let mut supported = InstantOf::<C>::now();
+    let mut looked = supported;
     loop {
         C::AsyncRuntime::sleep(Duration::from_millis(config.heartbeat_interval)).await;
         let seen = Seen::now(raft).await?;
         let voters: BTreeSet<_> = seen.members.voter_ids().collect();
 
-        let looked = InstantOf::<C>::now();
+        // After a freeze no voter has had the time to answer yet.
+        let frozen = looked.elapsed() > lease(config);
+        looked = InstantOf::<C>::now();
         // openraft sends no heartbeat to a node that takes a snapshot.
         let sends_snapshot = factory.sent_snapshot();
-        if seen.state != ServerState::Leader || !may_elect() || sends_snapshot {
+        if seen.state != ServerState::Leader || !may_elect() || sends_snapshot || frozen {
             supported = looked;
         } else {
             let answered = seen.answered.map(|ago| looked - ago);
@@ -237,7 +251,8 @@ where
         if seen.state == ServerState::Leader {
             silent.clear();
             if voters.len() > 1 && supported.elapsed() > 3 * lease(config) {
-                let nodes = seen.members.nodes().map(|(id, _)| id.clone()).collect();
+                let nodes = seen.members.nodes().chain(seen.committed.nodes());
+                let nodes = nodes.map(|(id, _)| id.clone()).collect();
                 let vote = resignation(&seen.vote, &nodes);
                 tracing::info!(%vote, "no quorum has answered this leader for long: it steps down");
                 // Refused if it has appended an entry since: the next look tries again.
