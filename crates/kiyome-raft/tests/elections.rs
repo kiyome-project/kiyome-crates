@@ -784,6 +784,23 @@ fn a_leader_that_was_frozen_leads_on() {
     }
 }
 
+// Only the time between the freezes counts, but all of it.
+// req: RFT-004
+#[test]
+fn a_leader_without_a_quorum_steps_down_however_often_it_was_frozen() {
+    run(17, 3, Timer::Elections, async |c| {
+        c.form(3, 1).await?;
+        cut_off(1, &[2, 3]);
+        for _ in 0..3 {
+            assert_eq!(c.state(1), ServerState::Leader);
+            c.frozen.lock().unwrap().insert(1);
+            sleep(3 * LEASE / 2).await;
+        }
+        assert_eq!(c.state(1), ServerState::Follower);
+        Ok(())
+    });
+}
+
 // Voter 1 alone has the entry that removes 2, and wins with it. The others still know 2, and elect it in
 // the same term, as it has not heard of that term.
 // req: RFT-004

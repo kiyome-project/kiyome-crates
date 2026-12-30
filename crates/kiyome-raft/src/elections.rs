@@ -35,7 +35,8 @@
 //! installs its snapshot: until the end of a long install that node answers nothing, and it can be
 //! the one that makes the quorum. A node that has got a part of the snapshot and answers none for
 //! **ten minutes** hangs, so it counts no longer. A server whose installs take longer than that
-//! can lose its leader when the leader has no quorum without it.
+//! can lose its leader when the leader has no quorum without it. One that crashes in each install and
+//! starts again never reaches the ten minutes, so it keeps such a leader for as long as that goes on.
 //!
 //! This does not cure slow links. Where every leader loses its quorum again and again, the cluster
 //! changes its leader every three such timeouts or more, instead of keeping one that nobody can use.
@@ -240,12 +241,15 @@ where
         let seen = Seen::now(raft).await?;
         let voters: BTreeSet<_> = seen.members.voter_ids().collect();
 
-        // After a freeze no voter has had the time to answer yet.
-        let frozen = looked.elapsed() > lease(config);
+        // No voter could answer during a freeze, so that time does not count.
+        let gap = looked.elapsed();
+        if gap > lease(config) {
+            supported += gap;
+        }
         looked = InstantOf::<C>::now();
         // openraft sends no heartbeat to a node that takes a snapshot.
         let sends_snapshot = factory.sent_snapshot();
-        if seen.state != ServerState::Leader || !may_elect() || sends_snapshot || frozen {
+        if seen.state != ServerState::Leader || !may_elect() || sends_snapshot {
             supported = looked;
         } else {
             let answered = seen.answered.map(|ago| looked - ago);
