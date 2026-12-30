@@ -15,6 +15,8 @@ use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use openraft::error::{
@@ -396,7 +398,34 @@ async fn install<C: RaftTypeConfig>(raft: Raft<C>, rpc: InstallSnapshotRequest<C
 pub struct StreamNetworkFactory<C, K> {
     connector: K,
     max_frame: u32,
+    transfers: Arc<Transfers>,
     _types: PhantomData<fn() -> C>,
+}
+
+/// Whether nodes take a snapshot from this one, for [`elections`](crate::elections()).
+#[derive(Debug, Default)]
+struct Transfers {
+    /// The chunks that a node has got and not yet answered.
+    waiting: AtomicUsize,
+    /// Whether there was one since the last look.
+    any: AtomicBool,
+}
+
+/// One of [`Transfers::waiting`].
+struct Waiting<'a>(&'a Transfers);
+
+impl<'a> Waiting<'a> {
+    fn new(transfers: &'a Transfers) -> Self {
+        transfers.waiting.fetch_add(1, Ordering::Relaxed);
+        transfers.any.store(true, Ordering::Relaxed);
+        Self(transfers)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl<C, K> StreamNetworkFactory<C, K> {
@@ -405,8 +434,16 @@ impl<C, K> StreamNetworkFactory<C, K> {
         Self {
             connector,
             max_frame: MAX_FRAME,
+            transfers: Arc::default(),
             _types: PhantomData,
         }
+    }
+
+    /// Whether a client of this factory or of a clone of it had a snapshot chunk at its peer since
+    /// the last call.
+    pub(crate) fn sent_snapshot(&self) -> bool {
+        self.transfers.any.swap(false, Ordering::Relaxed)
+            || self.transfers.waiting.load(Ordering::Relaxed) > 0
     }
 
     /// Bounds the `AppendEntries` frames the clients send (ruling: M4c-Q7, M4c-Q29). A value
@@ -446,6 +483,7 @@ where
             target,
             addr: node.addr.clone(),
             sent_chunk: false,
+            transfers: Arc::clone(&self.transfers),
             _types: PhantomData,
         }
     }
@@ -463,6 +501,7 @@ pub struct StreamNetwork<C: RaftTypeConfig, K> {
     addr: String,
     /// Whether the last request was a snapshot chunk, for `backoff`.
     sent_chunk: bool,
+    transfers: Arc<Transfers>,
     _types: PhantomData<fn() -> C>,
 }
 
@@ -502,6 +541,7 @@ where
                 request,
             };
             write_frame(&mut stream, &envelope).await?;
+            let _waiting = self.sent_chunk.then(|| Waiting::new(&self.transfers));
             read_frame(&mut stream).await
         };
         match tokio::time::timeout(option.hard_ttl(), exchange).await {
@@ -746,9 +786,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use openraft::storage::SnapshotMeta;
     use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId};
 
