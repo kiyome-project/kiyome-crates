@@ -8,8 +8,10 @@
 //!
 //! # Switching a product to it
 //!
-//! It is an option. A product that does not call [`elections`] and leaves
-//! [`Config::enable_elect`] on behaves as before, and sends nothing new. One that wants it:
+//! It is an option, and needs the feature `pre-vote` of this crate. Without that the crate has neither
+//! [`elections`] nor its messages. With it a product that does not call [`elections`] and leaves
+//! [`Config::enable_elect`] on elects as before and sends nothing new, but it answers. One that wants
+//! more:
 //!
 //! - sets [`Config::enable_elect`] to `false` and runs [`elections`] from the start of Raft to its
 //!   end. With one but not the other a node would elect by two timers, or never: [`elections`] ends
@@ -17,11 +19,12 @@
 //!   as at a Raft error.
 //! - holds elections back with `may_elect`: `Raft::runtime_config().tick(false)` no longer does.
 //!
-//! A server of a version before 0.20 closes the connection on the question, which counts as a no. So
-//! **first bring all servers of a cluster to a version that answers** ([`respond`] and
-//! [`serve`](crate::network::serve) do), **then switch**. While fewer than a majority answer, a
-//! cluster that loses its leader gets no new one. The log names each voter that did not answer, at
-//! WARN. A server that is not switched yet can still depose a leader, so switch all of them.
+//! A server built without the feature, or with a version before 0.20, closes the connection on the
+//! question, which counts as a no. So **first bring all servers of a cluster to a build with the
+//! feature, which answers** ([`respond`] and [`serve`](crate::network::serve) do), **then switch**.
+//! While fewer than a majority answer, a cluster that loses its leader gets no new one. The log names
+//! each voter that did not answer, at WARN. A server that is not switched yet can still depose a leader,
+//! so switch all of them.
 //!
 //! # A leader without a quorum
 //!

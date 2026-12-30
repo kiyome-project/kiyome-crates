@@ -38,6 +38,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
+#[cfg(feature = "pre-vote")]
 use crate::elections;
 
 /// Largest accepted frame (snapshots are sent in chunks below this).
@@ -185,8 +186,9 @@ pub enum Request<C: RaftTypeConfig> {
     Vote(VoteRequest<C::NodeId>),
     /// One chunk of an `InstallSnapshot` stream.
     Snapshot(InstallSnapshotRequest<C>),
+    #[cfg(feature = "pre-vote")]
     /// Would the node vote for the sender? Holds the vote request that would follow. Only
-    /// [`elections`](crate::elections()) sends it; a version before 0.20 closes the connection on it.
+    /// `elections` sends it; a build without the feature `pre-vote` closes the connection on it.
     PreVote(VoteRequest<C::NodeId>),
 }
 
@@ -253,6 +255,7 @@ pub enum Response<C: RaftTypeConfig> {
     Snapshot(
         Result<InstallSnapshotResponse<C::NodeId>, RaftError<C::NodeId, InstallSnapshotError>>,
     ),
+    #[cfg(feature = "pre-vote")]
     /// Reply to [`Request::PreVote`].
     PreVote(Result<bool, Fatal<C::NodeId>>),
 }
@@ -331,12 +334,13 @@ where
 /// This uses openraft's switch `Raft::runtime_config().elect()`, which cannot be read or counted.
 /// So nothing else may set it on a node that uses `respond`: at the end it is what
 /// [`Config::enable_elect`](openraft::Config::enable_elect) says. `Raft::trigger().elect()` ignores
-/// the switch and calls an election at any time. [`elections`](crate::elections()) pauses during an
+/// the switch and calls an election at any time. `elections` pauses during an
 /// install by itself.
 pub async fn respond<C: RaftTypeConfig>(raft: &Raft<C>, request: Request<C>) -> Response<C> {
     match request {
         Request::Append(rpc) => Response::Append(raft.append_entries(rpc).await),
         Request::Vote(rpc) => Response::Vote(raft.vote(rpc).await),
+        #[cfg(feature = "pre-vote")]
         Request::PreVote(rpc) => elections::answer(raft, &rpc).await,
         Request::Snapshot(rpc) => {
             hear(raft, rpc.vote.clone()).await;
@@ -407,7 +411,7 @@ pub struct StreamNetworkFactory<C, K> {
 /// counts as one that installs. During the install of the last one it answers nothing.
 const HANGS: Duration = Duration::from_mins(10);
 
-/// Whether nodes take a snapshot from this one, for [`elections`](crate::elections()).
+/// Whether nodes take a snapshot from this one, for `elections`.
 #[derive(Debug, Default)]
 struct Transfers {
     /// The chunks that a node has got and not yet answered, for no longer than [`HANGS`].
@@ -444,6 +448,7 @@ impl<C, K> StreamNetworkFactory<C, K> {
         }
     }
 
+    #[cfg(feature = "pre-vote")]
     /// Whether a client of this factory or of a clone of it had a snapshot chunk at its peer since
     /// the last call.
     pub(crate) fn sent_snapshot(&self) -> bool {
@@ -578,6 +583,7 @@ where
         }
     }
 
+    #[cfg(feature = "pre-vote")]
     /// Whether the peer would grant `question` its vote, or why it did not say.
     pub(crate) async fn pre_vote(
         &mut self,
@@ -817,6 +823,7 @@ mod tests {
     use super::*;
     use crate::kv::{KvConfig, KvRequest};
 
+    #[cfg(feature = "pre-vote")]
     const TTL: Duration = Duration::from_secs(1);
 
     type Responder = Arc<dyn Fn(Envelope<KvConfig>) -> Option<Response<KvConfig>> + Send + Sync>;
@@ -894,6 +901,7 @@ mod tests {
                     Request::Snapshot(_) => Response::Snapshot(Ok(InstallSnapshotResponse {
                         vote: Vote::new(1, 2),
                     })),
+                    #[cfg(feature = "pre-vote")]
                     Request::PreVote(_) => Response::PreVote(Ok(true)),
                 })
             }),
@@ -917,10 +925,14 @@ mod tests {
                 .vote,
             Vote::new(1, 2)
         );
-        let question = VoteRequest::new(Vote::new(1, 1), None);
-        assert!(net.pre_vote(question, TTL).await.unwrap());
+        #[cfg(feature = "pre-vote")]
+        {
+            let question = VoteRequest::new(Vote::new(1, 1), None);
+            assert!(net.pre_vote(question, TTL).await.unwrap());
+        }
     }
 
+    #[cfg(feature = "pre-vote")]
     // req: RFT-004
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_answers_no_chunk_for_long_takes_no_snapshot() {
@@ -982,6 +994,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pre-vote")]
     // req: RFT-004
     #[test]
     fn the_question_moves_no_older_frame() {
@@ -1039,6 +1052,7 @@ mod tests {
                     Request::Append(_) => Response::Append(Err(fatal())),
                     Request::Vote(_) => Response::Vote(Err(fatal())),
                     Request::Snapshot(_) => Response::Snapshot(Err(fatal())),
+                    #[cfg(feature = "pre-vote")]
                     Request::PreVote(_) => Response::PreVote(Err(Fatal::Stopped)),
                 })
             }),
@@ -1059,8 +1073,11 @@ mod tests {
             net.install_snapshot(snapshot(), option()).await,
             Err(RPCError::RemoteError(_))
         ));
-        let question = VoteRequest::new(Vote::new(1, 1), None);
-        assert!(net.pre_vote(question, TTL).await.is_err());
+        #[cfg(feature = "pre-vote")]
+        {
+            let question = VoteRequest::new(Vote::new(1, 1), None);
+            assert!(net.pre_vote(question, TTL).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -1088,9 +1105,12 @@ mod tests {
             net.install_snapshot(snapshot(), option()).await,
             Err(RPCError::Network(_))
         ));
-        let question = VoteRequest::new(Vote::new(1, 1), None);
-        let err = net.pre_vote(question, TTL).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        #[cfg(feature = "pre-vote")]
+        {
+            let question = VoteRequest::new(Vote::new(1, 1), None);
+            let err = net.pre_vote(question, TTL).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test]

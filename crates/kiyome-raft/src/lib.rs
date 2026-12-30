@@ -3,7 +3,7 @@
 //! - [`log_store`]: durable Raft log, vote and commit pointer on redb.
 //! - [`durable`]: a log purge that waits for the snapshot covering it.
 //! - [`network`]: Raft RPCs over any byte stream ([`network::Connector`]).
-//! - [`elections`](mod@elections): elections that do not depose a leader with a quorum; an option.
+//! - `elections`, with the feature `pre-vote`: elections that do not depose a leader with a quorum.
 //! - [`kv`]: a reference key-value state machine used by tests and the
 //!   Phase 0 consensus spike.
 //!
@@ -30,11 +30,13 @@
 #![allow(clippy::unused_async_trait_impl)]
 
 pub mod durable;
+#[cfg(feature = "pre-vote")]
 pub mod elections;
 pub mod kv;
 pub mod log_store;
 pub mod network;
 
+#[cfg(feature = "pre-vote")]
 pub use elections::elections;
 pub use network::respond;
 pub use openraft;

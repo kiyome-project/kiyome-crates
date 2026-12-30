@@ -54,6 +54,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p kiyome-core --no-default-features -- -D warnings
+      # Without `pre-vote`, which the crate's own tests turn on.
+      - run: cargo clippy -p kiyome-raft -- -D warnings
       # Two steps, not a pipe: a failing `cargo tree` must fail the guard.
       - run: |
           cargo tree -p kiyome-core --no-default-features -e normal > "$RUNNER_TEMP/core-tree"

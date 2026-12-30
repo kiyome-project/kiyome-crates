@@ -3,6 +3,7 @@
 //!
 //! The clusters run on turmoil's simulated network.
 
+#![cfg(feature = "pre-vote")]
 #![allow(clippy::unwrap_used, clippy::panic)] // test-only crate
 
 use std::collections::{BTreeMap, BTreeSet};
