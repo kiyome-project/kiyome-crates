@@ -17,7 +17,7 @@
 //!   as at a Raft error.
 //! - holds elections back with `may_elect`: `Raft::runtime_config().tick(false)` no longer does.
 //!
-//! A server of a version before 0.19 closes the connection on the question, which counts as a no. So
+//! A server of a version before 0.20 closes the connection on the question, which counts as a no. So
 //! **first bring all servers of a cluster to a version that answers** ([`respond`] and
 //! [`serve`](crate::network::serve) do), **then switch**. While fewer than a majority answer, a
 //! cluster that loses its leader gets no new one. The log names each voter that did not answer, at
