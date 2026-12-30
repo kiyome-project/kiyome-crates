@@ -23,7 +23,7 @@ use kiyome_raft::durable::pair;
 use kiyome_raft::kv::{KvConfig, KvRequest, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{Connector, Request, Response, StreamNetworkFactory, serve};
-use kiyome_raft::{elections, respond};
+use kiyome_raft::respond;
 use openraft::error::{Fatal, RaftError};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
@@ -34,7 +34,6 @@ use openraft::{
     RaftMetrics, ServerState, SnapshotPolicy, Vote,
 };
 use slow::{INSTALL, Slow};
-use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 /// From the leader's last word: the lease, 300 ms, and an election timeout of 150 to 300 ms.
@@ -334,7 +333,7 @@ async fn write(leader: &Raft<KvConfig>, count: usize) {
 /// Voters 1 and 2 have a leader, which purged its log, when voter 3 starts and installs what the
 /// leader has. The leader gives up on a chunk after `gives_up` ms.
 ///
-/// With `asks` the nodes use [`elections`] in place of openraft's timer. The other voter is then
+/// With `asks` the nodes use `elections` in place of openraft's timer. The other voter is then
 /// dead, so that the leader has no quorum but with the voter that installs.
 async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bool) {
     let dir = tempfile::tempdir().unwrap();
@@ -350,15 +349,16 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bo
             ..Config::default()
         };
         let started = start(dir.path(), &nodes, id, config, machine.clone(), durable).await;
-        let (raft, network) = started;
+        #[cfg(feature = "pre-vote")]
         if asks {
-            tokio::spawn(elections(
-                raft.clone(),
-                network,
+            tokio::spawn(kiyome_raft::elections(
+                started.0.clone(),
+                started.1,
                 || true,
-                watch::Sender::new(None),
+                tokio::sync::watch::Sender::new(None),
             ));
         }
+        let raft = started.0;
         let mut running = nodes.0.lock().unwrap();
         running.insert(id.to_string(), raft.clone());
         (raft, machine)
@@ -419,7 +419,7 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bo
 async fn a_group_keeps_its_leader_while_a_voter_installs() {
     for (later, snapshots) in [(0, 1), (3, 1), (0, 2), (3, 2)] {
         for (durable, gives_up) in [(false, 200), (false, 10_000), (true, 200), (true, 10_000)] {
-            for asks in [false, true] {
+            for asks in [false, cfg!(feature = "pre-vote")] {
                 println!("{later} later, {snapshots} snapshots, {durable}, {gives_up} ms, {asks}");
                 group_keeps_its_leader(durable, gives_up, Lag { later, snapshots }, asks).await;
             }
