@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+mod slow;
 
 use kiyome_raft::kv::{KvConfig, KvRequest, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
@@ -17,13 +19,15 @@ use kiyome_raft::network::{
     Connector, Envelope, Request, Response, StreamNetworkFactory, read_frame, write_frame,
 };
 use kiyome_raft::{elections, respond};
-use openraft::raft::{AppendEntriesRequest, VoteRequest};
-use openraft::storage::{RaftLogStorage, RaftLogStorageExt};
+use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
+use openraft::storage::{RaftLogStorage, RaftLogStorageExt, RaftStateMachine};
 use openraft::{
     BasicNode, ChangeMembers, CommittedLeaderId, Config, Entry, EntryPayload, LogId, Membership,
-    Raft, ServerState, Vote,
+    Raft, RaftSnapshotBuilder, ServerState, Vote,
 };
+use slow::{INSTALL, Slow};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, sleep, timeout};
 
 const PORT: u16 = 9000;
@@ -37,15 +41,39 @@ const LONGEST_WAIT: Duration = Duration::from_millis(2 * MAX);
 
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Clone, Copy)]
-struct TurmoilConnector;
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 
-impl Connector for TurmoilConnector {
-    type Stream = turmoil::net::TcpStream;
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
-    fn connect(&self, addr: &str) -> impl Future<Output = std::io::Result<Self::Stream>> + Send {
-        turmoil::net::TcpStream::connect(addr.to_owned())
+/// How a node reaches the others. One type for all tests, as coverage counts each instantiation of
+/// [`elections`] by itself.
+#[derive(Clone)]
+enum Net {
+    /// Over turmoil's simulated network.
+    Turmoil,
+    /// Voters 1 and 2 as node 3 reaches them.
+    Peers(Peers),
+}
+
+impl Connector for Net {
+    type Stream = Box<dyn Stream>;
+
+    async fn connect(&self, addr: &str) -> std::io::Result<Self::Stream> {
+        Ok(match self {
+            Self::Turmoil => Box::new(turmoil::net::TcpStream::connect(addr.to_owned()).await?),
+            Self::Peers(peers) => Box::new(peers.connect()),
+        })
     }
+}
+
+/// [`elections`], with one type of `may_elect` for the same reason.
+fn call_elections(
+    raft: Raft<KvConfig>,
+    network: StreamNetworkFactory<KvConfig, Net>,
+    may_elect: impl Fn() -> bool + Send + 'static,
+) -> impl Future<Output = ()> + Send {
+    let may_elect: Box<dyn Fn() -> bool + Send> = Box::new(may_elect);
+    elections(raft, network, may_elect)
 }
 
 fn host(id: u64) -> String {
@@ -102,7 +130,7 @@ impl Cluster {
             let (barred, hung) = (Arc::clone(&barred), Arc::clone(&hung));
             async move {
                 let store = RedbLogStore::<KvConfig>::open(&path)?;
-                let network = StreamNetworkFactory::new(TurmoilConnector);
+                let network = StreamNetworkFactory::new(Net::Turmoil);
                 let config = Config {
                     heartbeat_interval: HEARTBEAT,
                     election_timeout_min: MIN,
@@ -115,7 +143,7 @@ impl Cluster {
                 let raft = Raft::new(id, config, network.clone(), store, machine).await?;
                 if timer == Timer::Elections {
                     let may_elect = move || !barred.lock().unwrap().contains(&id);
-                    tokio::spawn(elections(raft.clone(), network, may_elect));
+                    tokio::spawn(call_elections(raft.clone(), network, may_elect));
                 }
                 nodes.lock().unwrap().insert(id, raft.clone());
                 let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -192,6 +220,12 @@ impl Cluster {
     fn stop(&self, id: u64) {
         self.nodes.lock().unwrap().remove(&id);
         self.switched.lock().unwrap().push((id, false));
+    }
+
+    async fn restart_one(&self, id: u64) {
+        let running = self.nodes.lock().unwrap().len() as u64;
+        self.switched.lock().unwrap().push((id, true));
+        self.started(running + 1).await;
     }
 
     /// The nodes stop, all at once, and those of `again` start again.
@@ -309,6 +343,30 @@ fn nobody_says_yes_while_the_leader_has_a_quorum_nor_to_a_shorter_log() {
             assert!(!ask(id, None).await, "{id}");
             assert!(c.term(id) < 99);
         }
+        Ok(())
+    });
+}
+
+// The leader has purged what voter 2 lacks.
+// req: RFT-004
+#[test]
+fn a_voter_that_gets_a_snapshot_deposes_nobody() {
+    run(16, 3, Timer::Elections, async |c| {
+        let leader = c.raft(c.form(3, 1).await?);
+        let term = c.term(1);
+        c.stop(2);
+        let last = leader.client_write(set()).await?.log_id;
+        leader.trigger().snapshot().await?;
+        sleep(TICK).await;
+        leader.trigger().purge_log(last.index).await?;
+        leader
+            .wait(Some(LONGEST_WAIT))
+            .purged(Some(last), "purged")
+            .await?;
+        c.restart_one(2).await;
+        sleep(3 * LONGEST_WAIT).await;
+        assert_eq!(c.raft(2).metrics().borrow().snapshot, Some(last));
+        assert_eq!((c.term(1), c.term(2), c.term(3)), (term, term, term));
         Ok(())
     });
 }
@@ -700,54 +758,75 @@ fn a_voter_that_does_not_answer_counts_as_no_and_the_log_names_it_once() {
     assert_eq!((of("voter=3;"), of("voter=1;")), (1, 1), "{seen:#?}");
 }
 
-/// Voters 1 and 2 as node 3 reaches them.
+/// What [`Peers`] answer to each question.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    No,
+    /// Yes. After the first one the process of node 3 stands still for a minute.
+    YesThenFreeze,
+    /// Yes. Before the first one node 3 hears its leader.
+    YesAfterLeader,
+}
+
+/// See [`Net::Peers`].
 #[derive(Clone)]
 struct Peers {
-    /// What they answer to each question. After the first yes the process of node 3 stands still for a
-    /// minute.
-    answer: bool,
+    answer: Answer,
     /// The votes of the questions.
     asked: Arc<Mutex<Vec<Vote<u64>>>>,
+    asks: Arc<OnceLock<Raft<KvConfig>>>,
 }
 
 impl Peers {
-    fn new(answer: bool) -> Self {
+    fn new(answer: Answer) -> Self {
         Self {
             answer,
             asked: Arc::default(),
+            asks: Arc::default(),
         }
     }
-}
 
-impl Connector for Peers {
-    type Stream = tokio::io::DuplexStream;
-
-    fn connect(&self, _: &str) -> impl Future<Output = std::io::Result<Self::Stream>> + Send {
+    fn connect(&self) -> tokio::io::DuplexStream {
         let (client, mut peer) = tokio::io::duplex(1 << 16);
-        let (answer, asked) = (self.answer, Arc::clone(&self.asked));
+        let this = self.clone();
         tokio::spawn(async move {
             let envelope: Envelope<KvConfig> = read_frame(&mut peer).await.unwrap();
             if let Request::PreVote(question) = envelope.request {
-                let first = asked.lock().unwrap().is_empty();
-                asked.lock().unwrap().push(question.vote);
-                write_frame(&mut peer, &Response::<KvConfig>::PreVote(Ok(answer)))
+                let first = this.asked.lock().unwrap().is_empty();
+                this.asked.lock().unwrap().push(question.vote);
+                if first && this.answer == Answer::YesAfterLeader {
+                    hear(this.asks.get().unwrap(), Vec::new()).await;
+                }
+                let yes = this.answer != Answer::No;
+                write_frame(&mut peer, &Response::<KvConfig>::PreVote(Ok(yes)))
                     .await
                     .unwrap();
-                if answer && first {
+                if first && this.answer == Answer::YesThenFreeze {
                     tokio::time::advance(Duration::from_mins(1)).await;
                 }
             }
         });
-        std::future::ready(Ok(client))
+        client
     }
 }
 
+/// `raft` hears leader 1 of term 5.
+async fn hear(raft: &Raft<KvConfig>, entries: Vec<Entry<KvConfig>>) {
+    let request = AppendEntriesRequest {
+        vote: Vote::new_committed(5, 1),
+        prev_log_id: None,
+        leader_commit: None,
+        entries,
+    };
+    assert!(raft.append_entries(request).await.unwrap().is_success());
+}
+
 /// A node 3 that has heard leader 1 of term 5, on tokio's paused clock.
-async fn node<K: Connector>(
+async fn node(
     dir: &Path,
-    connector: K,
+    connector: Net,
     enable_elect: bool,
-) -> (Raft<KvConfig>, StreamNetworkFactory<KvConfig, K>) {
+) -> (Raft<KvConfig>, StreamNetworkFactory<KvConfig, Net>) {
     let store = RedbLogStore::<KvConfig>::open(dir.join("raft.redb")).unwrap();
     let config = Config {
         enable_elect,
@@ -755,72 +834,99 @@ async fn node<K: Connector>(
     };
     let config = Arc::new(config.validate().unwrap());
     let network = StreamNetworkFactory::new(connector);
-    let machine = KvStateMachine::default();
+    let machine = Slow::default();
     let raft = Raft::new(3, config, network.clone(), store, machine)
         .await
         .unwrap();
     let membership = Membership::new(vec![[1, 2, 3].into()], members(1..=3));
-    let request = AppendEntriesRequest {
-        vote: Vote::new_committed(5, 1),
-        prev_log_id: None,
-        leader_commit: None,
-        entries: vec![Entry {
-            log_id: LogId::new(CommittedLeaderId::new(5, 1), 0),
-            payload: EntryPayload::Membership(membership),
-        }],
+    let entry = Entry {
+        log_id: LogId::new(CommittedLeaderId::new(5, 1), 0),
+        payload: EntryPayload::Membership(membership),
     };
-    assert!(raft.append_entries(request).await.unwrap().is_success());
+    hear(&raft, vec![entry]).await;
     (raft, network)
 }
 
-// Another leader can be elected while a process stands still.
+// Another leader can be elected while a process stands still, and one that is heard counts more than
+// answers that came before.
 // req: RFT-004
 #[tokio::test(start_paused = true)]
-async fn answers_from_before_a_freeze_count_no_more() {
-    let dir = tempfile::tempdir().unwrap();
-    let peers = Peers::new(true);
-    let (raft, network) = node(dir.path(), peers.clone(), false).await;
-    tokio::spawn(elections(raft.clone(), network, || true));
-    let elects = |term| {
-        let raft = raft.clone();
-        async move {
-            let candidate = Vote::new(term, 3);
-            let elects = raft.wait(Some(Duration::from_mins(2)));
-            elects.metrics(|m| m.vote == candidate, "an election").await
-        }
-    };
-    elects(6).await.unwrap();
-    let asked = peers.asked.lock().unwrap().clone();
-    // Each question has the vote that would follow, and the first round was in vain.
-    assert!(asked.len() > 2, "{asked:?}");
-    assert!(
-        asked.iter().all(|vote| *vote == Vote::new(6, 3)),
-        "{asked:?}"
-    );
+async fn answers_from_before_a_freeze_or_a_leader_count_no_more() {
+    for answer in [Answer::YesThenFreeze, Answer::YesAfterLeader] {
+        let dir = tempfile::tempdir().unwrap();
+        let peers = Peers::new(answer);
+        let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
+        assert!(peers.asks.set(raft.clone()).is_ok());
+        tokio::spawn(call_elections(raft.clone(), network, || true));
+        let candidate = Vote::new(6, 3);
+        let elects = raft.wait(Some(Duration::from_mins(2)));
+        let elects = elects.metrics(|m| m.vote == candidate, "an election");
+        elects.await.unwrap();
+        // Each question has the vote that would follow, and the first round was in vain.
+        let asked = peers.asked.lock().unwrap().clone();
+        assert!(asked.len() > 2, "{asked:?}");
+        assert!(asked.iter().all(|vote| *vote == candidate), "{asked:?}");
+    }
 }
 
 // req: RFT-004
 #[tokio::test(start_paused = true)]
 async fn a_node_that_may_not_elect_any_more_leaves_a_round_without_an_election() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = Peers::new(true);
-    let (raft, network) = node(dir.path(), peers.clone(), false).await;
+    let peers = Peers::new(Answer::YesThenFreeze);
+    let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
     let asked = Arc::clone(&peers.asked);
     // The first round is in vain, and the next has begun when it turns false.
     let may_elect = move || asked.lock().unwrap().len() < 3;
-    tokio::spawn(elections(raft.clone(), network, may_elect));
+    tokio::spawn(call_elections(raft.clone(), network, may_elect));
     sleep(Duration::from_mins(2)).await;
     assert!(peers.asked.lock().unwrap().len() >= 3);
     assert_eq!(raft.metrics().borrow().current_term, 5);
+}
+
+// Its leader may need it for its quorum, and openraft sends it no heartbeat meanwhile.
+// req: RFT-004
+#[tokio::test(start_paused = true)]
+async fn a_node_that_installs_a_snapshot_asks_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let peers = Peers::new(Answer::No);
+    let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
+    tokio::spawn(call_elections(raft.clone(), network, || true));
+    let mut kv = KvStateMachine::default();
+    let entry = Entry {
+        log_id: LogId::new(CommittedLeaderId::new(5, 1), 9),
+        payload: EntryPayload::Membership(Membership::new(vec![[1, 2, 3].into()], members(1..=3))),
+    };
+    kv.apply([entry]).await.unwrap();
+    let snapshot = kv.build_snapshot().await.unwrap();
+    let begun = Instant::now();
+    let chunk = Request::Snapshot(InstallSnapshotRequest {
+        vote: Vote::new_committed(5, 1),
+        meta: snapshot.meta,
+        offset: 0,
+        data: snapshot.snapshot.into_inner(),
+        done: true,
+    });
+    let asked = async {
+        // At its very end a question can come before the leader's next word, which then counts more.
+        sleep(INSTALL.checked_sub(TICK).unwrap()).await;
+        peers.asked.lock().unwrap().len()
+    };
+    let (answer, asked) = tokio::join!(respond(&raft, chunk), asked);
+    assert!(matches!(answer, Response::Snapshot(Ok(_))), "{answer:?}");
+    assert!(begun.elapsed() >= INSTALL);
+    assert_eq!(asked, 0);
+    sleep(LONGEST_WAIT).await;
+    assert!(!peers.asked.lock().unwrap().is_empty());
 }
 
 // req: RFT-004
 #[tokio::test(start_paused = true)]
 async fn a_node_that_is_refused_asks_again_after_another_wait() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = Peers::new(false);
-    let (raft, network) = node(dir.path(), peers.clone(), false).await;
-    tokio::spawn(elections(raft.clone(), network, || true));
+    let peers = Peers::new(Answer::No);
+    let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
+    tokio::spawn(call_elections(raft.clone(), network, || true));
     sleep(Duration::from_mins(1)).await;
     // openraft's default waits are 150 to 300 ms, and it looks each 50 ms. Two are asked at a time.
     let rounds = peers.asked.lock().unwrap().len() / 2;
@@ -832,13 +938,17 @@ async fn a_node_that_is_refused_asks_again_after_another_wait() {
 #[tokio::test(start_paused = true)]
 async fn it_ends_with_raft_and_at_once_beside_the_timer_of_openraft() {
     let dir = tempfile::tempdir().unwrap();
-    let (raft, network) = node(dir.path(), TurmoilConnector, true).await;
-    let ended = timeout(Duration::from_millis(1), elections(raft, network, || true)).await;
+    let (raft, network) = node(dir.path(), Net::Turmoil, true).await;
+    let ended = timeout(
+        Duration::from_millis(1),
+        call_elections(raft, network, || true),
+    )
+    .await;
     assert!(ended.is_ok());
 
     let dir = tempfile::tempdir().unwrap();
-    let (raft, network) = node(dir.path(), TurmoilConnector, false).await;
-    let runs = tokio::spawn(elections(raft.clone(), network, || true));
+    let (raft, network) = node(dir.path(), Net::Turmoil, false).await;
+    let runs = tokio::spawn(call_elections(raft.clone(), network, || true));
     sleep(Duration::from_millis(100)).await;
     assert!(!runs.is_finished());
     raft.shutdown().await.unwrap();
