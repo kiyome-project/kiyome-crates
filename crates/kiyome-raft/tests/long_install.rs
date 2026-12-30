@@ -12,14 +12,15 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod slow;
+
 use kiyome_raft::durable::pair;
-use kiyome_raft::kv::{KvConfig, KvRequest, KvResponse, KvStateMachine};
+use kiyome_raft::kv::{KvConfig, KvRequest, KvStateMachine};
 use kiyome_raft::log_store::RedbLogStore;
 use kiyome_raft::network::{Connector, Request, Response, StreamNetworkFactory, serve};
 use kiyome_raft::{elections, respond};
@@ -27,16 +28,14 @@ use openraft::error::{Fatal, RaftError};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, VoteRequest,
 };
-use openraft::storage::{RaftStateMachine, Snapshot, SnapshotMeta};
+use openraft::storage::RaftStateMachine;
 use openraft::{
-    AnyError, BasicNode, CommittedLeaderId, Config, Entry, EntryPayload, LogId, Membership,
-    OptionalSend, Raft, RaftMetrics, SnapshotPolicy, StorageError, StorageIOError,
-    StoredMembership, Vote,
+    BasicNode, CommittedLeaderId, Config, Entry, EntryPayload, LogId, Membership, Raft,
+    RaftMetrics, SnapshotPolicy, Vote,
 };
+use slow::{INSTALL, Slow};
 use tokio::time::{Instant, sleep, timeout};
 
-/// Longer than the longest election wait, 600 ms at openraft's default timers.
-const INSTALL: Duration = Duration::from_secs(3);
 /// From the leader's last word: the lease, 300 ms, and an election timeout of 150 to 300 ms.
 const SHORTEST_WAIT: Duration = Duration::from_millis(450);
 const LONGEST_WAIT: Duration = Duration::from_millis(600);
@@ -49,63 +48,6 @@ const fn committed(term: u64, id: u64) -> Vote<u64> {
     Vote {
         leader_id: openraft::LeaderId { term, node_id: id },
         committed: true,
-    }
-}
-
-/// A key-value machine whose installs take [`INSTALL`].
-#[derive(Clone, Default)]
-struct Slow {
-    kv: KvStateMachine,
-    fails: bool,
-    /// How many installs have begun.
-    installs: Arc<AtomicUsize>,
-}
-
-impl RaftStateMachine<KvConfig> for Slow {
-    type SnapshotBuilder = KvStateMachine;
-
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
-        self.kv.applied_state().await
-    }
-
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<KvResponse>, StorageError<u64>>
-    where
-        I: IntoIterator<Item = Entry<KvConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
-        self.kv.apply(entries).await
-    }
-
-    async fn get_snapshot_builder(&mut self) -> KvStateMachine {
-        self.kv.clone()
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        self.kv.begin_receiving_snapshot().await
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), StorageError<u64>> {
-        self.installs.fetch_add(1, Ordering::Relaxed);
-        sleep(INSTALL).await;
-        if self.fails {
-            let e = StorageIOError::write_state_machine(AnyError::error("install failed"));
-            return Err(e.into());
-        }
-        self.kv.install_snapshot(meta, snapshot).await
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<KvConfig>>, StorageError<u64>> {
-        self.kv.get_current_snapshot().await
     }
 }
 
