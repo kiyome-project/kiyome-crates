@@ -23,6 +23,13 @@
 //! cluster that loses its leader gets no new one. The log names each voter that did not answer, at
 //! WARN. A server that is not switched yet can still depose a leader, so switch all of them.
 //!
+//! # A leader without a quorum
+//!
+//! openraft lets it lead on: its heartbeats renew the leases of the voters that they reach, and those
+//! refuse their votes to every other. With [`elections`] it steps down when no quorum has answered
+//! it for three times [`Config::election_timeout_max`]. It takes back its place only by an election,
+//! after the same question. A single voter never steps down.
+//!
 //! `Raft::trigger().elect()` and `Raft::initialize` call an election without the question, as before.
 //!
 //! [`respond`]: crate::respond
@@ -139,12 +146,29 @@ pub(crate) async fn answer<C: RaftTypeConfig>(
         && question.last_log_id >= seen.last_log))
 }
 
-/// Calls the elections of the node in place of openraft's timer: after the same waits, but only when
-/// a majority of the voters would vote for it. See the [module](self) for what else a product must
-/// do.
+/// The vote with which the leader of `vote`, one of several `nodes`, steps down: the least one, of
+/// another node, that is above its own.
 ///
-/// `factory` is one like Raft's own. While `may_elect` is false the node calls no election, but it
-/// goes on to answer and to vote: for a server that leaves. It calls none either while it installs a snapshot, however long that takes.
+/// The node keeps it, so it must not be above that of a leader elected meanwhile, which would then
+/// step down in turn. openraft orders votes by term and node ID, so each such leader has the same
+/// term and a higher ID, or a higher term, and thus a vote no less than this one.
+fn resignation<N: NodeId>(vote: &Vote<N>, nodes: &BTreeSet<N>) -> Vote<N> {
+    let term = vote.leader_id().term;
+    // The set is in order.
+    let above = nodes.iter().find(|id| **id > vote.leader_id().node_id);
+    above.map_or_else(
+        || Vote::new(term + 1, nodes.first().cloned().unwrap_or_default()),
+        |id| Vote::new(term, id.clone()),
+    )
+}
+
+/// Calls the elections of the node in place of openraft's timer: after the same waits, but only when
+/// a majority of the voters would vote for it. A leader without a quorum steps down. See the
+/// [module](self) for what else a product must do.
+///
+/// `factory` is a clone of Raft's own. While `may_elect` is false the node calls no election and does
+/// not step down, but it goes on to answer and to vote: for a server that leaves or hands its
+/// leadership over. It calls none either while it installs a snapshot, however long that takes.
 ///
 /// It ends when Raft does, and at once with [`Config::enable_elect`] on.
 pub async fn elections<C, K>(
@@ -180,13 +204,31 @@ where
     // The voters that did not answer since the node last had a leader: the log names each once.
     let mut silent = BTreeSet::new();
     let first = Seen::now(raft).await?;
+    // When a quorum last answered this leader, or it had a reason not to count.
+    let mut supported = InstantOf::<C>::now();
     loop {
         C::AsyncRuntime::sleep(Duration::from_millis(config.heartbeat_interval)).await;
         let seen = Seen::now(raft).await?;
         let voters: BTreeSet<_> = seen.members.voter_ids().collect();
 
+        let looked = InstantOf::<C>::now();
+        // openraft sends no heartbeat to a node that takes a snapshot.
+        let sends_snapshot = factory.sent_snapshot();
+        if seen.state != ServerState::Leader || !may_elect() || sends_snapshot {
+            supported = looked;
+        } else {
+            let answered = seen.answered.map(|ago| looked - ago);
+            supported = answered.map_or(supported, |at| at.max(supported));
+        }
         if seen.state == ServerState::Leader {
             silent.clear();
+            if voters.len() > 1 && supported.elapsed() > 3 * lease(config) {
+                let nodes = seen.members.nodes().map(|(id, _)| id.clone()).collect();
+                let vote = resignation(&seen.vote, &nodes);
+                tracing::info!(%vote, "no quorum has answered this leader for long: it steps down");
+                // Refused if it has appended an entry since: the next look tries again.
+                let _ = raft.vote(VoteRequest::new(vote, seen.last_log)).await;
+            }
             continue;
         }
 
@@ -295,5 +337,28 @@ mod tests {
         let joint = [ids(1..=3), ids(3..=5)];
         assert!(!is_quorum(&joint, &ids(1..=3)));
         assert!(is_quorum(&joint, &ids(2..=4)));
+    }
+
+    // req: RFT-004
+    #[test]
+    fn a_leader_steps_down_below_every_leader_that_can_follow_it() {
+        const TERM: u64 = 5;
+        for nodes in [vec![1, 2], vec![1, 2, 3], vec![2, 4, 7, 9]].map(BTreeSet::from_iter) {
+            for old in &nodes {
+                let vote = Vote::new_committed(TERM, *old);
+                let down = resignation(&vote, &nodes);
+                assert!(down > vote, "{down}");
+                assert_ne!(down.leader_id().node_id, *old);
+                for new in nodes.iter().filter(|new| *new != old) {
+                    for term in TERM..=TERM + 2 {
+                        let elected = Vote::new_committed(term, *new);
+                        // It needed the vote of one that had voted for the old leader.
+                        if elected > vote {
+                            assert!(elected >= down, "{elected} after {vote}: {down}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

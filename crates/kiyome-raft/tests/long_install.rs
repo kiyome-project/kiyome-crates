@@ -31,7 +31,7 @@ use openraft::raft::{
 use openraft::storage::RaftStateMachine;
 use openraft::{
     BasicNode, CommittedLeaderId, Config, Entry, EntryPayload, LogId, Membership, Raft,
-    RaftMetrics, SnapshotPolicy, Vote,
+    RaftMetrics, ServerState, SnapshotPolicy, Vote,
 };
 use slow::{INSTALL, Slow};
 use tokio::time::{Instant, sleep, timeout};
@@ -393,6 +393,13 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bo
     for raft in [&one.0, &two.0, &three] {
         let metrics = raft.metrics().borrow().clone();
         assert_eq!(metrics.vote, before.vote, "node {}", metrics.id);
+    }
+    if asks {
+        // The transfer is over, so nothing keeps a leader without a quorum.
+        nodes.0.lock().unwrap().remove("3");
+        three.shutdown().await.unwrap();
+        sleep(3 * LONGEST_WAIT).await;
+        assert_ne!(leader.metrics().borrow().state, ServerState::Leader);
     }
     for raft in [&one.0, &two.0, &three] {
         let _ = raft.shutdown().await;

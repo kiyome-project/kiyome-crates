@@ -465,7 +465,7 @@ fn a_leader_that_answers_but_reaches_nobody_is_replaced() {
         c.stop(3);
         c.raft(1).runtime_config().heartbeat(false);
         let (_, after) = c.elects(&[1, 2], Some(1)).await?;
-        assert!(after < 3 * LEASE, "{after:?}");
+        assert!(after < 3 * LEASE, "before it steps down itself: {after:?}");
         Ok(())
     });
 }
@@ -635,7 +635,7 @@ fn the_longest_log_leads_although_another_has_a_higher_term() {
 // It stopped before it won its last election.
 // req: RFT-004
 #[test]
-fn a_single_voter_elects_itself_at_once() {
+fn a_single_voter_elects_itself_at_once_and_never_steps_down() {
     let cluster = Cluster::new();
     let runtime = tokio::runtime::Builder::new_current_thread().build();
     let prepared = prepare(cluster.dir.path(), 1, 5, 1, 1);
@@ -646,6 +646,11 @@ fn a_single_voter_elects_itself_at_once() {
         cluster.started(1).await;
         let (_, after) = cluster.elects(&[1], None).await?;
         assert!(after < 3 * TICK, "{after:?}");
+        sleep(10 * LONGEST_WAIT).await;
+        assert_eq!(
+            (cluster.state(1), cluster.term(1)),
+            (ServerState::Leader, 6)
+        );
         Ok(())
     });
     sim.run().unwrap();
@@ -673,9 +678,81 @@ fn a_learner_calls_no_election() {
     });
 }
 
+// Of 5 voters one is dead, and the leader reaches only 2, whose lease it renews. 2, 3 and 4 are a
+// majority.
 // req: RFT-004
 #[test]
-fn a_node_that_may_not_elect_calls_no_election() {
+fn a_leader_that_reaches_too_few_steps_down_for_one_that_reaches_a_majority() {
+    run(11, 5, Timer::Elections, async |c| {
+        c.form(5, 1).await?;
+        c.stop(5);
+        cut_off(1, &[3, 4]);
+        let (_, after) = c.elects(&[2, 3, 4], Some(1)).await?;
+        assert!(after + 2 * TICK > 3 * LEASE, "{after:?}");
+        assert!(after < 3 * LEASE + 3 * LONGEST_WAIT, "{after:?}");
+        Ok(())
+    });
+}
+
+// openraft orders votes of one term by node ID, so each order is tried.
+// req: RFT-004
+#[test]
+fn a_leader_that_stepped_down_accepts_the_one_elected_meanwhile() {
+    for old in 1..=3 {
+        for new in others(3, old) {
+            run(12, 3, Timer::Elections, async move |c| {
+                c.form(3, old).await?;
+                let rest = others(3, old);
+                c.barred.lock().unwrap().extend(others(3, new));
+                c.barred.lock().unwrap().remove(&old);
+                cut_off(old, &rest);
+                sleep(2 * LEASE + 10 * TICK).await;
+                assert_eq!(c.state(old), ServerState::Leader);
+                sleep(5 * TICK).await;
+                assert_eq!(c.state(old), ServerState::Follower);
+                sleep(10 * LONGEST_WAIT).await;
+                assert_eq!(c.leader(&rest), Some(new));
+                let term = c.term(new);
+                reconnect(old, &rest);
+                sleep(10 * LONGEST_WAIT).await;
+                for id in 1..=3 {
+                    let metrics = c.raft(id).metrics();
+                    let metrics = metrics.borrow();
+                    assert_eq!(
+                        (metrics.current_term, metrics.current_leader),
+                        (term, Some(new)),
+                        "{id} after {old} and {new}"
+                    );
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+// Nobody else was elected meanwhile.
+// req: RFT-004
+#[test]
+fn a_cluster_whose_leader_stepped_down_gets_one_when_the_others_are_back() {
+    for old in 1..=3 {
+        run(13, 3, Timer::Elections, async move |c| {
+            c.form(3, old).await?;
+            cut_off(1, &[2, 3]);
+            cut_off(2, &[3]);
+            sleep(10 * LONGEST_WAIT).await;
+            assert_ne!(c.state(old), ServerState::Leader);
+            reconnect(1, &[2, 3]);
+            reconnect(2, &[3]);
+            let (_, after) = c.elects(&[1, 2, 3], None).await?;
+            assert!(after < 4 * LONGEST_WAIT, "{after:?}");
+            Ok(())
+        });
+    }
+}
+
+// req: RFT-004
+#[test]
+fn a_node_that_may_not_elect_calls_no_election_and_does_not_step_down() {
     run(14, 3, Timer::Elections, async |c| {
         c.form(3, 1).await?;
         let term = c.term(1);
