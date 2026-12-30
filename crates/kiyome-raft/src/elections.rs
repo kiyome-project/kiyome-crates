@@ -30,6 +30,13 @@
 //! it for three times [`Config::election_timeout_max`]. It takes back its place only by an election,
 //! after the same question. A single voter never steps down.
 //!
+//! # A leader that is gone
+//!
+//! With openraft's timer a node forgets its leader when it calls an election, since that takes a vote
+//! of its own. A node that only asks keeps its vote, so `RaftMetrics::current_leader` names the old
+//! leader for as long as no majority says yes. [`elections`] tells by `lost` which vote that is: while
+//! it is that of the metrics, the node has no leader, and a product must not show or call one.
+//!
 //! `Raft::trigger().elect()` and `Raft::initialize` call an election without the question, as before.
 //!
 //! [`respond`]: crate::respond
@@ -46,6 +53,7 @@ use openraft::{
     AsyncRuntime, BasicNode, Config, EffectiveMembership, Instant as _, LogId, NodeId, Raft,
     RaftNetworkFactory, RaftTypeConfig, ServerState, Vote,
 };
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::network::{Connector, Response, StreamNetworkFactory};
@@ -170,11 +178,16 @@ fn resignation<N: NodeId>(vote: &Vote<N>, nodes: &BTreeSet<N>) -> Vote<N> {
 /// not step down, but it goes on to answer and to vote: for a server that leaves or hands its
 /// leadership over. It calls none either while it installs a snapshot, however long that takes.
 ///
+/// `lost` gets the vote of the node's leader once the node has waited for it as long as before an
+/// election, and `None` when it hears that leader again, up to a heartbeat interval later. The
+/// metrics of Raft are published after each change of it.
+///
 /// It ends when Raft does, and at once with [`Config::enable_elect`] on.
 pub async fn elections<C, K>(
     raft: Raft<C>,
     factory: StreamNetworkFactory<C, K>,
     may_elect: impl Fn() -> bool,
+    lost: watch::Sender<Option<Vote<C::NodeId>>>,
 ) where
     C: RaftTypeConfig<Node = BasicNode>,
     K: Connector,
@@ -183,7 +196,7 @@ pub async fn elections<C, K>(
         tracing::error!("openraft's own election timer is on: `elections` does not run beside it");
         return;
     }
-    run(&raft, factory, may_elect).await;
+    run(&raft, factory, may_elect, lost).await;
 }
 
 /// [`elections`]: `None` once Raft stopped.
@@ -191,6 +204,7 @@ async fn run<C, K>(
     raft: &Raft<C>,
     mut factory: StreamNetworkFactory<C, K>,
     may_elect: impl Fn() -> bool,
+    lost: watch::Sender<Option<Vote<C::NodeId>>>,
 ) -> Option<Infallible>
 where
     C: RaftTypeConfig<Node = BasicNode>,
@@ -234,6 +248,7 @@ where
 
         if seen.vote.is_committed() && !seen.is_over(config, Duration::ZERO) {
             silent.clear();
+            lost.send_replace(None);
             continue;
         }
         // openraft names the snapshot as soon as its install begins. One that it named at its start
@@ -250,6 +265,7 @@ where
         if !due {
             continue;
         }
+        lost.send_replace(Some(seen.vote.clone()));
         let round = InstantOf::<C>::now();
         asked = Some(round);
         wait = draw();

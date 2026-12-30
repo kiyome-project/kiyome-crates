@@ -34,6 +34,7 @@ use openraft::{
     RaftMetrics, ServerState, SnapshotPolicy, Vote,
 };
 use slow::{INSTALL, Slow};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 /// From the leader's last word: the lease, 300 ms, and an election timeout of 150 to 300 ms.
@@ -351,7 +352,12 @@ async fn group_keeps_its_leader(durable: bool, gives_up: u64, lag: Lag, asks: bo
         let started = start(dir.path(), &nodes, id, config, machine.clone(), durable).await;
         let (raft, network) = started;
         if asks {
-            tokio::spawn(elections(raft.clone(), network, || true));
+            tokio::spawn(elections(
+                raft.clone(),
+                network,
+                || true,
+                watch::Sender::new(None),
+            ));
         }
         let mut running = nodes.0.lock().unwrap();
         running.insert(id.to_string(), raft.clone());

@@ -28,6 +28,7 @@ use openraft::{
 use slow::{INSTALL, Slow};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 const PORT: u16 = 9000;
@@ -71,9 +72,14 @@ fn call_elections(
     raft: Raft<KvConfig>,
     network: StreamNetworkFactory<KvConfig, Net>,
     may_elect: impl Fn() -> bool + Send + 'static,
+    lost: watch::Sender<Option<Vote<u64>>>,
 ) -> impl Future<Output = ()> + Send {
     let may_elect: Box<dyn Fn() -> bool + Send> = Box::new(may_elect);
-    elections(raft, network, may_elect)
+    elections(raft, network, may_elect, lost)
+}
+
+fn unwatched() -> watch::Sender<Option<Vote<u64>>> {
+    watch::Sender::new(None)
 }
 
 fn host(id: u64) -> String {
@@ -143,7 +149,12 @@ impl Cluster {
                 let raft = Raft::new(id, config, network.clone(), store, machine).await?;
                 if timer == Timer::Elections {
                     let may_elect = move || !barred.lock().unwrap().contains(&id);
-                    tokio::spawn(call_elections(raft.clone(), network, may_elect));
+                    tokio::spawn(call_elections(
+                        raft.clone(),
+                        network,
+                        may_elect,
+                        unwatched(),
+                    ));
                 }
                 nodes.lock().unwrap().insert(id, raft.clone());
                 let listener = turmoil::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -934,7 +945,7 @@ async fn answers_from_before_a_freeze_or_a_leader_count_no_more() {
         let peers = Peers::new(answer);
         let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
         assert!(peers.asks.set(raft.clone()).is_ok());
-        tokio::spawn(call_elections(raft.clone(), network, || true));
+        tokio::spawn(call_elections(raft.clone(), network, || true, unwatched()));
         let candidate = Vote::new(6, 3);
         let elects = raft.wait(Some(Duration::from_mins(2)));
         let elects = elects.metrics(|m| m.vote == candidate, "an election");
@@ -955,7 +966,12 @@ async fn a_node_that_may_not_elect_any_more_leaves_a_round_without_an_election()
     let asked = Arc::clone(&peers.asked);
     // The first round is in vain, and the next has begun when it turns false.
     let may_elect = move || asked.lock().unwrap().len() < 3;
-    tokio::spawn(call_elections(raft.clone(), network, may_elect));
+    tokio::spawn(call_elections(
+        raft.clone(),
+        network,
+        may_elect,
+        unwatched(),
+    ));
     sleep(Duration::from_mins(2)).await;
     assert!(peers.asked.lock().unwrap().len() >= 3);
     assert_eq!(raft.metrics().borrow().current_term, 5);
@@ -968,7 +984,7 @@ async fn a_node_that_installs_a_snapshot_asks_nobody() {
     let dir = tempfile::tempdir().unwrap();
     let peers = Peers::new(Answer::No);
     let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
-    tokio::spawn(call_elections(raft.clone(), network, || true));
+    tokio::spawn(call_elections(raft.clone(), network, || true, unwatched()));
     let mut kv = KvStateMachine::default();
     let entry = Entry {
         log_id: LogId::new(CommittedLeaderId::new(5, 1), 9),
@@ -1003,12 +1019,39 @@ async fn a_node_that_is_refused_asks_again_after_another_wait() {
     let dir = tempfile::tempdir().unwrap();
     let peers = Peers::new(Answer::No);
     let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
-    tokio::spawn(call_elections(raft.clone(), network, || true));
+    tokio::spawn(call_elections(raft.clone(), network, || true, unwatched()));
     sleep(Duration::from_mins(1)).await;
     // openraft's default waits are 150 to 300 ms, and it looks each 50 ms. Two are asked at a time.
     let rounds = peers.asked.lock().unwrap().len() / 2;
     assert!((60_000 / 400..60_000 / 150).contains(&rounds), "{rounds}");
     assert_eq!(raft.metrics().borrow().current_term, 5);
+}
+
+// Its metrics name the leader until another vote comes, and it asks without one.
+// req: RFT-004
+#[tokio::test(start_paused = true)]
+async fn a_node_tells_which_leader_it_lost_until_it_hears_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let peers = Peers::new(Answer::No);
+    let (raft, network) = node(dir.path(), Net::Peers(peers.clone()), false).await;
+    let lost = unwatched();
+    let mut seen = lost.subscribe();
+    tokio::spawn(call_elections(raft.clone(), network, || true, lost));
+    for _ in 0..2 {
+        // openraft's default: a lease of 300 ms, and a wait of 150 ms at least after it.
+        sleep(Duration::from_millis(400)).await;
+        assert_eq!(*seen.borrow_and_update(), None);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            *seen.borrow_and_update(),
+            Some(raft.metrics().borrow().vote)
+        );
+        assert_eq!(raft.metrics().borrow().current_leader, Some(1));
+        hear(&raft, Vec::new()).await;
+        sleep(2 * TICK).await;
+        assert_eq!(*seen.borrow_and_update(), None);
+        hear(&raft, Vec::new()).await;
+    }
 }
 
 // req: RFT-004
@@ -1018,14 +1061,14 @@ async fn it_ends_with_raft_and_at_once_beside_the_timer_of_openraft() {
     let (raft, network) = node(dir.path(), Net::Turmoil, true).await;
     let ended = timeout(
         Duration::from_millis(1),
-        call_elections(raft, network, || true),
+        call_elections(raft, network, || true, unwatched()),
     )
     .await;
     assert!(ended.is_ok());
 
     let dir = tempfile::tempdir().unwrap();
     let (raft, network) = node(dir.path(), Net::Turmoil, false).await;
-    let runs = tokio::spawn(call_elections(raft.clone(), network, || true));
+    let runs = tokio::spawn(call_elections(raft.clone(), network, || true, unwatched()));
     sleep(Duration::from_millis(100)).await;
     assert!(!runs.is_finished());
     raft.shutdown().await.unwrap();
