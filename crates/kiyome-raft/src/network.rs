@@ -939,9 +939,8 @@ mod tests {
         for ttl in [60 * MINUTE, MINUTE / 60] {
             hangs.store(true, Ordering::Relaxed);
             let mut net = factory.new_client(2, &BasicNode::new("peer")).await;
-            let begun = Instant::now();
             let send = async {
-                while begun.elapsed() < 30 * MINUTE {
+                loop {
                     let _ = net.install_snapshot(snapshot(), RPCOption::new(ttl)).await;
                 }
             };
@@ -954,7 +953,7 @@ mod tests {
                 looks
             };
             tokio::select! {
-                () = send => unreachable!(),
+                () = send => {}
                 looks = look => {
                     assert_eq!(looks[..9], [true; 9], "{ttl:?}");
                     assert_eq!(looks[10..], [false; 2], "{ttl:?}");
