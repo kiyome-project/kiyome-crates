@@ -448,6 +448,26 @@ fn leave_is_synced_and_ends_recording() {
 
 // req: WIRE-002
 #[test]
+fn rejoin_after_leave_ignores_the_leave_line() {
+    // gossip.md §14: a `leave` in the middle and one at the end.
+    let middle = "alive: n1 10.0.0.2:7000\nclock: 7\nevent-clock: 3\nleave\n\
+                  alive: n2 10.0.0.3:7000\nnot-alive: n3\nquery-clock: 2\n";
+    let end = format!("{middle}leave\n");
+    for (text, without, with) in [
+        (middle, &["n2"][..], ["n1", "n2"]),
+        (&end, &[], ["n1", "n2"]),
+    ] {
+        for (rejoin, names) in [(false, without), (true, &with)] {
+            let (_dir, path) = file_with(text.as_bytes());
+            let (_, r) = Snapshot::open_with(&path, &SerfLimits::default(), rejoin).unwrap();
+            assert_eq!(r.alive.keys().collect::<Vec<_>>(), names, "{rejoin} {text}");
+            assert_eq!((r.clock, r.event_clock, r.query_clock), (7, 3, 2));
+        }
+    }
+}
+
+// req: WIRE-002
+#[test]
 fn name_with_a_newline_is_never_written() {
     for name in ["", "a\nb", "a\rb", "a\r\nalive: x 10.0.0.1:1"] {
         assert_eq!(format_record(&alive(name, "10.0.0.1:7000")), None);

@@ -60,6 +60,9 @@ pub struct PoolConfig {
     /// Answers the keyring queries of other members, and so lets any member that has a key list
     /// and change the keyring here ([`Pool::key_op`]). Off, they are only passed on.
     pub key_queries: bool,
+    /// Joins the members of the snapshot at start also when the node left on purpose before
+    /// (gossip.md §14). What counts is the value at this start, not the one at the leave.
+    pub rejoin_after_leave: bool,
 }
 
 impl std::fmt::Debug for PoolConfig {
@@ -71,6 +74,7 @@ impl std::fmt::Debug for PoolConfig {
             .field("keyring_path", &self.keyring_path)
             .field("merge_check", &self.merge_check.is_some())
             .field("key_queries", &self.key_queries)
+            .field("rejoin_after_leave", &self.rejoin_after_leave)
             .finish()
     }
 }
@@ -86,6 +90,7 @@ impl PoolConfig {
             keyring_path: None,
             merge_check: None,
             key_queries: false,
+            rejoin_after_leave: false,
         }
     }
 }
@@ -471,6 +476,7 @@ impl<T: Transport> Pool<T> {
             keyring_path,
             merge_check,
             key_queries,
+            rejoin_after_leave,
         } = cfg;
         // A zero interval would make the Serf loop spin; checked before the snapshot opens.
         serf_cfg.validate()?;
@@ -492,7 +498,8 @@ impl<T: Transport> Pool<T> {
         }
         let snapshot = match snapshot_path {
             Some(path) => {
-                let (snap, replay) = blocking(move || Snapshot::open(&path, &limits)).await?;
+                let open = move || Snapshot::open_with(&path, &limits, rejoin_after_leave);
+                let (snap, replay) = blocking(open).await?;
                 serf.restore(&replay);
                 Some(snap)
             }

@@ -11,7 +11,7 @@
 mod support;
 
 use std::future::poll_fn;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -519,6 +519,34 @@ fn restart_from_snapshot_rejoins_without_join_addresses() {
         local.status_ltime >= status_before,
         "{local:?} after {status_before}"
     );
+}
+
+// req: WIRE-002
+#[test]
+fn a_node_that_left_rejoins_only_with_rejoin_after_leave() {
+    // gossip.md §14: the option at the start counts, not the one at the leave.
+    for (left_with, started_with) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let option = Arc::new(AtomicBool::new(left_with));
+        let shared = Arc::clone(&option);
+        let mut c = converged_with(3, |s| {
+            s.snapshot = Some(path.join(format!("{}.snap", s.name)));
+            s.rejoin_after_leave = Arc::clone(&shared);
+        });
+        c.call(2, |p| async move { p.leave().await }).unwrap();
+        c.shutdown(2);
+        assert_eq!(c.peers[0].status_of("n2"), Some(MemberStatus::Left));
+        c.peers[2].view.lock().unwrap().clear();
+        option.store(started_with, Ordering::SeqCst);
+        c.restart(2);
+        let (who, names) = (all(3), c.names(&all(3)));
+        let back = c.run_until(5 * S, |c| c.all_alive(&who, &names)).is_some();
+        assert_eq!(back, started_with, "left with {left_with}");
+        if !started_with {
+            assert!(c.all_alive(&[2], &c.names(&[2])), "n2 is alone");
+        }
+    }
 }
 
 // req: WIRE-002

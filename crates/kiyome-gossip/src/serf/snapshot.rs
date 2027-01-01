@@ -120,7 +120,7 @@ impl Replay {
             SnapshotRecord::Clock(v) => self.clock = v,
             SnapshotRecord::EventClock(v) => self.event_clock = v,
             SnapshotRecord::QueryClock(v) => self.query_clock = v,
-            // gossip.md §14, rulings M4b-Q79, M4b-Q117: no rejoin after leave; the clocks stay.
+            // gossip.md §14, rulings M4b-Q79, M4b-Q117: the clocks stay.
             SnapshotRecord::Leave => self.alive.clear(),
         }
     }
@@ -162,12 +162,26 @@ impl Snapshot {
     /// empty; lines over `snapshot_line` bytes, malformed lines and a last line without its
     /// newline (a write cut short, which forces a compaction before the next append) are
     /// skipped; the alive set holds at most `max_state_entries` names; `leave` clears the
-    /// alive set but not the clocks (rulings M4b-Q79, M4b-Q117: no rejoin after leave).
+    /// alive set but not the clocks (rulings M4b-Q79, M4b-Q117: no rejoin after leave, unless
+    /// with [`Snapshot::open_with`]).
     ///
     /// # Errors
     /// Any I/O error, [`io::ErrorKind::InvalidInput`] when `path` is not a regular file and
     /// [`io::ErrorKind::InvalidData`] for a file over `snapshot_size` (ruling M4b-Q114).
     pub fn open(path: &Path, limits: &SerfLimits) -> io::Result<(Self, Replay)> {
+        Self::open_with(path, limits, false)
+    }
+
+    /// As [`Snapshot::open`]; with `rejoin_after_leave` a `leave` in the file is skipped, so the
+    /// alive set stays (gossip.md §14).
+    ///
+    /// # Errors
+    /// As [`Snapshot::open`].
+    pub fn open_with(
+        path: &Path,
+        limits: &SerfLimits,
+        rejoin_after_leave: bool,
+    ) -> io::Result<(Self, Replay)> {
         let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "snapshot is not a file");
         // ruling: M4b-Q114 — checked before the open too, which could block on a FIFO.
         if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
@@ -192,7 +206,8 @@ impl Snapshot {
                 format!("snapshot is {size} bytes, over {max}"),
             ));
         }
-        let (replay, torn) = replay(BufReader::new((&file).take(max)), limits)?;
+        let lines = BufReader::new((&file).take(max));
+        let (replay, torn) = replay(lines, limits, rejoin_after_leave)?;
         let snap = Self {
             path: path.to_owned(),
             file,
@@ -279,8 +294,8 @@ impl Snapshot {
         })
     }
 
-    /// Writes `leave` and syncs the file (gossip.md §14); nothing is recorded after it, and the
-    /// alive set is cleared (ruling M4b-Q79).
+    /// Writes `leave` and syncs the file (gossip.md §14); nothing is recorded after it. The alive
+    /// set stays in the file before it: the next start says whether the `leave` clears it.
     ///
     /// ruling: M4b-Q117 — a requested leave survives I/O errors: when this fails, every later
     /// compaction (the next due tick, or [`Snapshot::close`]) ends in `leave`.
@@ -292,7 +307,6 @@ impl Snapshot {
             return Ok(());
         }
         self.leaving = true;
-        self.state.alive.clear();
         // A partial last line would swallow the `leave`; a compaction writes it.
         let written = if self.broken || !self.fits(LEAVE.len()) {
             self.compact()
@@ -429,8 +443,12 @@ impl Snapshot {
 }
 
 /// Replays snapshot lines, each read up to `snapshot_line` bytes plus its newline; true when
-/// the last line has no newline (ruling M4b-Q117).
-fn replay(mut r: impl BufRead, limits: &SerfLimits) -> io::Result<(Replay, bool)> {
+/// the last line has no newline (ruling M4b-Q117). With `rejoin_after_leave`, `leave` is skipped.
+fn replay(
+    mut r: impl BufRead,
+    limits: &SerfLimits,
+    rejoin_after_leave: bool,
+) -> io::Result<(Replay, bool)> {
     let limit = u64::try_from(limits.snapshot_line)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -450,7 +468,9 @@ fn replay(mut r: impl BufRead, limits: &SerfLimits) -> io::Result<(Replay, bool)
             torn = !(over && skip_line(&mut r)?);
             continue;
         }
-        if let Some(rec) = std::str::from_utf8(&line).ok().and_then(parse_line) {
+        if let Some(rec) = std::str::from_utf8(&line).ok().and_then(parse_line)
+            && !(rejoin_after_leave && rec == SnapshotRecord::Leave)
+        {
             out.apply(rec, limits.max_state_entries);
         }
     }
@@ -510,10 +530,16 @@ mod tests {
         std::fs::remove_dir(&compact).unwrap();
         snap.tick(2 * FLUSH + RETRY, 1).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, "clock: 0\nevent-clock: 0\nquery-clock: 0\nleave\n");
+        assert_eq!(
+            text,
+            "alive: n1 10.0.0.2:7000\nclock: 0\nevent-clock: 0\nquery-clock: 0\nleave\n"
+        );
         snap.close().unwrap();
         let (_, r) = Snapshot::open(&path, &SerfLimits::default()).unwrap();
         assert!(r.alive.is_empty());
+        // The compaction kept the members for a start with `rejoin_after_leave`.
+        let (_, r) = Snapshot::open_with(&path, &SerfLimits::default(), true).unwrap();
+        assert_eq!(r.alive.keys().collect::<Vec<_>>(), ["n1"]);
 
         // The same through `close` after a failed `leave`.
         let path = dir.path().join("t");
