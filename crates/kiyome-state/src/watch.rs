@@ -301,7 +301,11 @@ mod tests {
         let hub = Hub::default();
         let mut set = WatchSet::new();
         set.table(0_u8);
-        let [before, after] = [4, 5].map(|index| Watch::new(&hub, &set, index));
+        let [before, after, gone] = [4, 5, 5].map(|index| Watch::new(&hub, &set, index));
+        // Coverage counts the best instantiation of a generic function, not the sum of all: the
+        // other ways through `fire` are here too, a watch given up and a table nobody watches.
+        drop(gone);
+        set.table(1);
         hub.fire(&set.slots, 5);
         assert!(before.waiter.is_fired());
         assert!(!after.waiter.is_fired());
