@@ -448,6 +448,25 @@ fn leave_is_synced_and_ends_recording() {
 
 // req: WIRE-002
 #[test]
+fn a_query_time_is_in_the_file_at_once() {
+    let (_dir, path) = file_with(b"");
+    let limits = SerfLimits::default();
+    let (mut snap, _) = Snapshot::open(&path, &limits).unwrap();
+    let seen = |path: &Path| Snapshot::open(path, &limits).unwrap().1.query_clock;
+    snap.sync_query(7).unwrap();
+    assert_eq!(seen(&path), 7);
+    // What the pool records later can be older.
+    snap.record(SnapshotRecord::QueryClock(6));
+    snap.tick(S, 0).unwrap();
+    assert_eq!(seen(&path), 7);
+    // `leave` stays the last line.
+    snap.leave().unwrap();
+    snap.sync_query(9).unwrap();
+    assert_eq!(seen(&path), 9);
+    assert!(read(&path).ends_with("leave\n"));
+}
+
+#[test]
 fn rejoin_after_leave_ignores_the_leave_line() {
     // gossip.md §14: a `leave` in the middle and one at the end.
     let middle = "alive: n1 10.0.0.2:7000\nclock: 7\nevent-clock: 3\nleave\n\

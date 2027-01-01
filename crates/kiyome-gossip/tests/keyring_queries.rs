@@ -17,8 +17,8 @@ use std::time::Duration;
 use kiyome_gossip::internals::serf::{KEY_REQUEST, Query, SerfMsg, encode_serf};
 use kiyome_gossip::internals::wire::{Msg, encode};
 use kiyome_gossip::{
-    KeyOp, KeyReport, Keyring, KeyringError, KeyringHandle, MemberStatus, PoolError, QueryParams,
-    QueryReply, SecretKey, read_keyring_file, write_keyring_file,
+    Framing, KeyOp, KeyReport, Keyring, KeyringError, KeyringHandle, MemberStatus, PoolError,
+    QueryParams, QueryReply, SecretKey, read_keyring_file, write_keyring_file,
 };
 use support::{P, PORT, PoolCluster, PoolSpec, S, TICK, ip_bytes, plain};
 
@@ -239,10 +239,22 @@ fn a_list_that_does_not_fit_is_a_refusal() {
 fn without_keys_all_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = cluster(2, dir.path(), &[], |_| {});
-    for op in [KeyOp::List, KeyOp::Install(key(1))] {
-        let r = ask(&mut c, op, 0, LONG);
-        let text = "Keyring is empty (encryption not enabled)";
-        assert_eq!(split(&r).1, [("n0", text), ("n1", text)]);
+    let recording = c.peers[1].transport.recording.clone();
+    let text = "Keyring is empty (encryption not enabled)";
+    let ops = [KeyOp::List, KeyOp::Install(key(2)), KeyOp::Use(key(2))];
+    *recording.lock().unwrap() = Some(Vec::new());
+    for op in ops.clone() {
+        let asked = c.call(0, |p| async move { p.key_op(op, 0, LONG).await });
+        assert_eq!(asked.unwrap_err().to_string(), text);
+    }
+    // Nothing was sent, as it would go out in plaintext.
+    c.run_for(5 * S);
+    let heard = recording.lock().unwrap().take().unwrap().concat();
+    assert!(!heard.is_empty() && !heard.windows(32).any(|w| w == [2; 32]));
+    // Who is asked says why.
+    for (op, id) in ops.iter().zip(1..) {
+        let why = refusal(&mut c, op, id, plain());
+        assert!(why.contains(text), "{why}");
     }
     assert!(!file(dir.path(), 0).exists());
 }
@@ -261,11 +273,6 @@ fn a_restart_lets_no_old_query_in() {
     let recorded = recording.lock().unwrap().take().unwrap();
     let r = ask(&mut c, KeyOp::Remove(key(2)), 0, LONG);
     assert_eq!(split(&r).0, ["n0", "n1"]);
-    // The snapshot is written every 500 ms (gossip.md §14), and in real time.
-    for _ in 0..5 {
-        c.run_for(S);
-        std::thread::sleep(Duration::from_millis(20));
-    }
     c.restart(1);
     let keys = |c: &mut PoolCluster<'_>| c.call(1, |p| async move { p.keyring().list() });
     assert_eq!(keys(&mut c), [key(1)]);
@@ -282,8 +289,8 @@ fn a_restart_lets_no_old_query_in() {
     assert_eq!(on_disk(dir.path(), 1), [key(1)]);
 }
 
-/// The text with which the one pool of `c` refuses `op` asked by a program that has its key.
-fn refusal(c: &mut PoolCluster<'_>, op: &KeyOp, id: u32) -> String {
+/// The text with which the first pool of `c` refuses `op`, asked by a program with `framing`.
+fn refusal(c: &mut PoolCluster<'_>, op: &KeyOp, id: u32, framing: Framing) -> String {
     let (name, key) = match op {
         KeyOp::List => ("_serf_list-keys", &[][..]),
         KeyOp::Install(_) => ("_serf_install-key", &[2; 32][..]),
@@ -307,9 +314,6 @@ fn refusal(c: &mut PoolCluster<'_>, op: &KeyOp, id: u32) -> String {
         ..Query::default()
     };
     c.call(0, move |_| async move {
-        // Its answers can be plaintext.
-        let ring = KeyringHandle::new(Keyring::new(vec![], self::key(1)));
-        let framing = plain().with_keyring(ring).with_verify(false, true);
         let me = turmoil::lookup("n0");
         let s = turmoil::net::UdpSocket::bind(("0.0.0.0", query.port))
             .await
@@ -326,6 +330,34 @@ fn refusal(c: &mut PoolCluster<'_>, op: &KeyOp, id: u32) -> String {
         let answer = framing.open_packet(&buf[..n]).unwrap().concat();
         String::from_utf8_lossy(&answer).into_owned()
     })
+}
+
+// req: SEC-002
+#[test]
+fn a_change_waits_for_its_time_in_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = dir.path().join("n1.snap");
+    // A cut line makes the next write a new file, which cannot be made for now.
+    std::fs::write(&snap, "clock: 1").unwrap();
+    let blocked = dir.path().join("n1.snap.compact");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut c = cluster(2, dir.path(), &[key(1)], |s| {
+        s.snapshot = Some(dir.path().join(format!("{}.snap", s.name)));
+    });
+    let r = ask(&mut c, KeyOp::Install(key(2)), 0, LONG);
+    let (did, not) = split(&r);
+    assert_eq!(did, ["n0"]);
+    assert!(
+        not[0].1.starts_with("nothing is changed, as the snapshot"),
+        "{not:?}"
+    );
+    assert_eq!(on_disk(dir.path(), 1), [key(1)]);
+    // A list changes nothing and needs no file.
+    let r = ask(&mut c, KeyOp::List, 0, LONG);
+    assert_eq!(r.replies["n1"].keys, [key(1)]);
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = ask(&mut c, KeyOp::Install(key(2)), 0, LONG);
+    assert_eq!(split(&r).0, ["n0", "n1"]);
 }
 
 // req: SEC-002, SEC-004
@@ -349,7 +381,10 @@ fn without_a_verify_flag_all_is_refused() {
         .zip(1..)
         {
             // It tells others why, and asks nobody itself.
-            let why = refusal(&mut c, &op, id);
+            let ring = KeyringHandle::new(Keyring::new(vec![], key(1)));
+            // Its answers can be plaintext.
+            let framing = plain().with_keyring(ring).with_verify(false, true);
+            let why = refusal(&mut c, &op, id, framing);
             assert!(why.contains(setting), "{why}");
             let asked = c.call(0, |p| async move { p.key_op(op, 0, LONG).await });
             let why = asked.unwrap_err().to_string();

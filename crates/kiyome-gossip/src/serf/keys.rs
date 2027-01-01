@@ -31,8 +31,6 @@ pub(crate) const MAX_KEYS: usize = 16;
 const KEY_SIZE: &str = "key size must be 16, 24 or 32 bytes";
 const NOT_FOUND: &str = "requested key is not in the keyring";
 const PRIMARY: &str = "removing the primary key is not allowed";
-/// gossip.md §7. Also for an install: it would cut this node off from the others.
-pub(crate) const NO_KEYS: &str = "Keyring is empty (encryption not enabled)";
 
 /// One operation on the keyrings of a pool, for [`crate::Pool::key_op`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +61,11 @@ impl KeyOp {
     /// Whether `name` is one of the four.
     pub(crate) fn is_query(name: &str) -> bool {
         [LIST, INSTALL, USE, REMOVE].contains(&name)
+    }
+
+    /// Whether the query `name` changes the keyring.
+    pub(crate) fn is_change(name: &str) -> bool {
+        name != LIST && Self::is_query(name)
     }
 
     /// Whether the query `name` changes the key that seals.
@@ -152,7 +155,9 @@ impl KeyReply {
         match e {
             KeyringError::NotFound => Self::refused(NOT_FOUND),
             KeyringError::RemovePrimary => Self::refused(PRIMARY),
-            KeyringError::Full | KeyringError::Unverified(_) => Self::refused(e.to_string()),
+            KeyringError::Full | KeyringError::Empty | KeyringError::Unverified(_) => {
+                Self::refused(e.to_string())
+            }
         }
     }
 
