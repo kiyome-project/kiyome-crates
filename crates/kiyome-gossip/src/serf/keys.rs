@@ -328,7 +328,8 @@ mod tests {
             SerfMsg::QueryResponse(answer),
             SerfMsg::Relay(RelayHeader::default(), relayed),
         );
-        assert!(text.contains("redacted") && text.contains("bytes>"));
+        assert!(text.contains("redacted"), "{text}");
+        assert!(text.contains("bytes>"), "{text}");
         let start = |bytes: &[u8]| format!("{bytes:?}").trim_matches(['[', ']']).to_owned();
         let base64 = key(K1).to_base64();
         for shown in [

@@ -137,6 +137,34 @@ fn replies(s: &mut Serf) -> Vec<(kiyome_gossip::internals::serf::QueryId, QueryR
     std::iter::from_fn(|| s.poll_reply()).collect()
 }
 
+// req: SEC-002, SEC-004
+#[test]
+fn an_own_key_query_ends_with_its_time_and_shows_no_key() {
+    const KEY: &[u8] = b"unsu-test-key";
+    let mut s = serf();
+    peers(&mut s, 2);
+    s.answer_key_queries();
+    let (now, params) = (Duration::ZERO, QueryParams::default());
+    let id = s.query("_serf_use-key", KEY, params, now).unwrap();
+    let q = s.poll_key_request().unwrap();
+    assert!(s.query_waits(&q));
+    s.answer_key(&q, KEY, now).unwrap();
+    let got = replies(&mut s);
+    let from = LOCAL.to_owned();
+    let payload = KEY.to_vec();
+    assert_eq!(got, [(id, QueryReply::Response { from, payload })]);
+    let text = format!("{s:?} {q:?} {got:?}");
+    assert!(text.contains("_serf_use-key"), "{text}");
+    for key in ["unsu-test", "117, 110, 115, 117"] {
+        assert!(!text.contains(key), "{text}");
+    }
+    // As any late answer.
+    s.handle_timeout(q.deadline);
+    assert!(!s.query_waits(&q));
+    let late = s.answer_key(&q, KEY, q.deadline);
+    assert!(matches!(late, Err(SerfError::DeadlinePassed)), "{late:?}");
+}
+
 /// Everything queued, then the queues drained (each message is retransmitted, §11.1).
 fn queued(s: &mut Serf) -> Vec<Vec<u8>> {
     let first = s.broadcasts(2, usize::MAX);

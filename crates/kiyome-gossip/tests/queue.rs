@@ -30,6 +30,16 @@ fn retransmit_limit_matches_the_documented_examples() {
     let _ = retransmit_limit(u32::MAX, usize::MAX);
 }
 
+// req: SEC-004
+#[test]
+fn debug_shows_no_message() {
+    let mut q = BroadcastQueue::new(4);
+    q.push(Some("n1".into()), vec![222, 173]);
+    let text = format!("{q:?}");
+    assert!(text.contains("\"n1\""), "{text}");
+    assert!(!text.contains("222"), "{text}");
+}
+
 /// Messages `[idx; len]` with distinct first bytes, so a returned message identifies itself.
 fn msgs() -> impl Strategy<Value = Vec<usize>> {
     proptest::collection::vec(1usize..40, 1..30)
