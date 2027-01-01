@@ -38,13 +38,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        product: [ronin, unsu]
-    container:
+        product: [ronin]
+    container: &container
       image: ${{ needs.image.outputs.ref }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
+    steps: &steps
       - uses: actions/checkout@v7.0.1
         with:
           path: kiyome-crates
@@ -96,9 +96,14 @@ jobs:
       - name: Test the product
         if: steps.has.outputs.workspace == 'true'
         working-directory: ${{ matrix.product }}
-        run: cargo nextest run --workspace --no-fail-fast
+        run: |
+          if [ -n "${{ matrix.part }}" ]; then
+            "$GITHUB_WORKSPACE/kiyome-crates/devenv/scripts/ci-part.sh" test "${{ matrix.part }}/3"
+          else
+            cargo nextest run --workspace --no-fail-fast
+          fi
       - name: Product gates
-        if: steps.has.outputs.workspace == 'true'
+        if: steps.has.outputs.workspace == 'true' && (matrix.part || 1) == 1
         working-directory: ${{ matrix.product }}
         run: |
           cargo xtask layers
@@ -108,3 +113,46 @@ jobs:
             cargo xtask structs-gen --check
             cargo xtask schema-check
           fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.part
+        with:
+          name: unsu-part-${{ matrix.part }}
+          path: unsu/target/part/
+          if-no-files-found: error
+          retention-days: 1
+          # A failed job that is run again.
+          overwrite: true
+
+  # The tests of unsu take 16 to 33 minutes in one job, by the runner, so they run in parts side by side. Those of
+  # ronin are done in 8.
+  unsu-part:
+    name: unsu ${{ matrix.part }}/3
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [unsu]
+        part: [1, 2, 3]
+    container: *container
+    steps: *steps
+
+  unsu:
+    needs: unsu-part
+    # A job that is skipped counts as a success for a required check.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Every part succeeded
+        run: '[ "${{ needs.unsu-part.result }}" = success ]'
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: unsu-part-*
+          path: parts/
+      - name: The parts are all tests, each once
+        run: devenv/scripts/ci-part.sh complete parts
