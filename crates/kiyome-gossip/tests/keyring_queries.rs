@@ -10,10 +10,12 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kiyome_gossip::{
-    KeyOp, KeyReport, Keyring, MemberStatus, SecretKey, read_keyring_file, write_keyring_file,
+    KeyOp, KeyReport, Keyring, MemberStatus, QueryParams, QueryReply, SecretKey, read_keyring_file,
+    write_keyring_file,
 };
 use support::{PoolCluster, PoolSpec, S, TICK};
 
@@ -240,6 +242,49 @@ fn without_keys_all_is_refused() {
         assert_eq!(split(&r).1, [("n0", text), ("n1", text)]);
     }
     assert!(!file(dir.path(), 0).exists());
+}
+
+// req: SEC-002
+#[test]
+fn a_use_that_reaches_nobody_is_done_here_in_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cluster(3, dir.path(), &[key(1), key(2)], |_| {});
+    // Every datagram of n0 waits, so the query does not go out.
+    c.peers[0].transport.stall_udp.store(true, Ordering::SeqCst);
+    let r = ask(&mut c, KeyOp::Use(key(2)), 0, Some(8 * S));
+    assert!(r.silent.ends_with(&["n1".into(), "n2".into()]), "{r:?}");
+    let keys = c.call(0, |p| async move { p.keyring().list() });
+    assert_eq!(keys, [key(2), key(1)]);
+}
+
+// req: SEC-002
+#[test]
+fn other_queries_go_on_to_the_product() {
+    let dir = tempfile::tempdir().unwrap();
+    let pong = |s: &mut PoolSpec| s.respond = Some(b"pong".to_vec());
+    let mut c = cluster(2, dir.path(), &[key(1)], pong);
+    for (name, answer) in [
+        ("ping", "pong"),
+        // And this is none for it.
+        ("_serf_use-key", "the key query does not decode"),
+    ] {
+        let replies = c.call(0, move |p| async move {
+            let mut h = p.query(name, b"junk", QueryParams::default()).unwrap();
+            let mut got = Vec::new();
+            while let Some(r) = h.next().await {
+                got.push(r);
+            }
+            got
+        });
+        assert_eq!(replies.len(), 2, "{name}");
+        for r in replies {
+            let QueryReply::Response { payload, .. } = r else {
+                panic!("{r:?}");
+            };
+            let text = String::from_utf8_lossy(&payload);
+            assert!(text.contains(answer), "{name}: {text}");
+        }
+    }
 }
 
 // req: SEC-002

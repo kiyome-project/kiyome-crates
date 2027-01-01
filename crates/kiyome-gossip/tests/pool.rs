@@ -848,6 +848,10 @@ async fn start_refuses_a_bad_config_or_snapshot_or_keyring_file() {
     let r = start_on_loopback(|c| c.keyring_path = Some(ring.clone())).await;
     assert!(matches!(r, Err(PoolError::KeyringFile(_))), "{r:?}");
     std::fs::remove_file(&ring).unwrap();
+    // Nor does one that cannot be read, here a directory.
+    let folder = dir.path().to_owned();
+    let r = start_on_loopback(|c| c.keyring_path = Some(folder)).await;
+    assert!(matches!(r, Err(PoolError::KeyringFile(_))), "{r:?}");
     let pool = start_on_loopback(|c| c.keyring_path = Some(ring.clone()))
         .await
         .unwrap();
