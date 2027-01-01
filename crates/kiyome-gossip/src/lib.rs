@@ -104,7 +104,9 @@
 //!   [`PoolConfig::key_queries`]. Whoever can send a query that this node accepts reads and
 //!   changes its keys, so the option needs a keyring and both verification flags: without
 //!   `verify_incoming` any sender can ask, and without `verify_outgoing` the keys go out in
-//!   plaintext. They wait in a queue of `query_rate` (64) and are answered one after the other,
+//!   plaintext. With one of them off every keyring query is refused, asked or to be answered. A new
+//!   key travels sealed with the old one, so whoever has the old one and listens gets it too: to shut
+//!   out somebody who has a key, bring the new one by another way. They wait in a queue of `query_rate` (64) and are answered one after the other,
 //!   each change with a file write; those on top get no answer. A keyring takes 16 keys this
 //!   way, and a list that does not fit `query_response_size` is a refusal. Keys are in no
 //!   `Debug`, but messages that wait to be sent hold them in memory that is not zeroized.

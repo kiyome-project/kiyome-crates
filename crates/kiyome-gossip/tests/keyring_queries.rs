@@ -10,14 +10,17 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use kiyome_gossip::internals::serf::{KEY_REQUEST, Query, SerfMsg, encode_serf};
+use kiyome_gossip::internals::wire::{Msg, encode};
 use kiyome_gossip::{
-    KeyOp, KeyReport, Keyring, MemberStatus, QueryParams, QueryReply, SecretKey, read_keyring_file,
-    write_keyring_file,
+    KeyOp, KeyReport, Keyring, KeyringError, KeyringHandle, MemberStatus, PoolError, QueryParams,
+    QueryReply, SecretKey, read_keyring_file, write_keyring_file,
 };
-use support::{PoolCluster, PoolSpec, S, TICK};
+use support::{P, PORT, PoolCluster, PoolSpec, S, TICK, ip_bytes, plain};
 
 const LIMIT: Duration = Duration::from_secs(120);
 /// For changes: files are written in real time, and simulated time goes on meanwhile.
@@ -242,6 +245,146 @@ fn without_keys_all_is_refused() {
         assert_eq!(split(&r).1, [("n0", text), ("n1", text)]);
     }
     assert!(!file(dir.path(), 0).exists());
+}
+
+// req: SEC-002
+#[test]
+fn a_restart_lets_no_old_query_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cluster(2, dir.path(), &[key(1)], |s| {
+        s.snapshot = Some(dir.path().join(format!("{}.snap", s.name)));
+    });
+    let recording = c.peers[1].transport.recording.clone();
+    *recording.lock().unwrap() = Some(Vec::new());
+    let r = ask(&mut c, KeyOp::Install(key(2)), 0, LONG);
+    assert_eq!(split(&r).0, ["n0", "n1"]);
+    let recorded = recording.lock().unwrap().take().unwrap();
+    let r = ask(&mut c, KeyOp::Remove(key(2)), 0, LONG);
+    assert_eq!(split(&r).0, ["n0", "n1"]);
+    // The snapshot is written every 500 ms (gossip.md §14), and in real time.
+    for _ in 0..5 {
+        c.run_for(S);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.restart(1);
+    let keys = |c: &mut PoolCluster<'_>| c.call(1, |p| async move { p.keyring().list() });
+    assert_eq!(keys(&mut c), [key(1)]);
+    // Whoever heard them sends them again, and needs no key.
+    c.call(0, |_| async move {
+        let s = turmoil::net::UdpSocket::bind(("0.0.0.0", 0)).await.unwrap();
+        for datagram in recorded {
+            let to = (turmoil::lookup("n1"), PORT);
+            s.send_to(&datagram, to).await.unwrap();
+        }
+    });
+    c.run_for(5 * S);
+    assert_eq!(keys(&mut c), [key(1)]);
+    assert_eq!(on_disk(dir.path(), 1), [key(1)]);
+}
+
+/// The text with which the one pool of `c` refuses `op` asked by a program that has its key.
+fn refusal(c: &mut PoolCluster<'_>, op: &KeyOp, id: u32) -> String {
+    let (name, key) = match op {
+        KeyOp::List => ("_serf_list-keys", &[][..]),
+        KeyOp::Install(_) => ("_serf_install-key", &[2; 32][..]),
+        KeyOp::Use(_) => ("_serf_use-key", &[1; 32][..]),
+        KeyOp::Remove(_) => ("_serf_remove-key", &[2; 32][..]),
+    };
+    let payload = [
+        &[KEY_REQUEST, 0x81, 0xa3][..],
+        b"Key",
+        &[0xda, 0, u8::try_from(key.len()).unwrap()],
+        key,
+    ];
+    let query = Query {
+        ltime: 5,
+        id,
+        port: 9,
+        source_node: "asks".into(),
+        timeout: 60_000_000_000,
+        name: name.into(),
+        payload: payload.concat(),
+        ..Query::default()
+    };
+    c.call(0, move |_| async move {
+        // Its answers can be plaintext.
+        let ring = KeyringHandle::new(Keyring::new(vec![], self::key(1)));
+        let framing = plain().with_keyring(ring).with_verify(false, true);
+        let me = turmoil::lookup("n0");
+        let s = turmoil::net::UdpSocket::bind(("0.0.0.0", query.port))
+            .await
+            .unwrap();
+        let query = Query {
+            addr: ip_bytes((me, query.port).into()),
+            ..query
+        };
+        let msg = encode(&Msg::User(encode_serf(&SerfMsg::Query(query))));
+        let datagram = framing.seal_packet(&msg).unwrap();
+        s.send_to(&datagram, (me, PORT)).await.unwrap();
+        let mut buf = vec![0; 2048];
+        let (n, _) = s.recv_from(&mut buf).await.unwrap();
+        let answer = framing.open_packet(&buf[..n]).unwrap().concat();
+        String::from_utf8_lossy(&answer).into_owned()
+    })
+}
+
+// req: SEC-002, SEC-004
+#[test]
+fn without_a_verify_flag_all_is_refused() {
+    // ruling: M13-Q19a (unsu).
+    for (verify, setting) in [
+        ((false, true), "encrypt_verify_incoming"),
+        ((true, false), "encrypt_verify_outgoing"),
+        ((false, false), "encrypt_verify_incoming"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cluster(1, dir.path(), &[key(1)], |s| s.verify = verify);
+        for (op, id) in [
+            KeyOp::List,
+            KeyOp::Install(key(2)),
+            KeyOp::Use(key(1)),
+            KeyOp::Remove(key(2)),
+        ]
+        .into_iter()
+        .zip(1..)
+        {
+            // It tells others why, and asks nobody itself.
+            let why = refusal(&mut c, &op, id);
+            assert!(why.contains(setting), "{why}");
+            let asked = c.call(0, |p| async move { p.key_op(op, 0, LONG).await });
+            let why = asked.unwrap_err().to_string();
+            assert!(why.contains(setting), "{why}");
+        }
+        // Nor by the name of the query.
+        let raw = |p: Arc<P>| async move {
+            let asked = p.query("_serf_list-keys", b"", QueryParams::default());
+            asked.err().map(|e| e.to_string())
+        };
+        assert!(c.call(0, raw).unwrap().contains(setting));
+        assert_eq!(on_disk(dir.path(), 0), [key(1)]);
+    }
+}
+
+// req: SEC-002
+#[test]
+fn a_node_without_the_key_does_not_ask_others_to_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cluster(3, dir.path(), &[key(1)], |_| {});
+    for i in [1, 2] {
+        c.call(i, |p| async move { p.keyring().install(key(2)).await })
+            .unwrap();
+    }
+    let op = KeyOp::Use(key(2));
+    let asked = c.call(0, |p| async move { p.key_op(op, 0, LONG).await });
+    assert!(
+        matches!(asked, Err(PoolError::Keyring(KeyringError::NotFound))),
+        "{asked:?}"
+    );
+    c.run_for(5 * S);
+    for i in [1, 2] {
+        let keys = c.call(i, |p| async move { p.keyring().list() });
+        assert_eq!(keys, [key(1), key(2)]);
+    }
 }
 
 // req: SEC-002

@@ -28,6 +28,7 @@ socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-util.workspace = true
+tracing.workspace = true
 turmoil = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["serde"] }
 

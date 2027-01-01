@@ -12,8 +12,12 @@
 //! held to what Consul checks (§8.8): a `Vsn` of at least six bytes (M4b-Q20) and an `Addr` of
 //! 4 or 16 (M4b-Q22).
 
+use std::fmt;
+
 use kiyome_codec::Options;
 use serde::{Deserialize, Serialize};
+
+use crate::serf::Hidden;
 
 /// ping (gossip.md §8.1).
 pub const PING: u8 = 0; // gossip.md §8.1
@@ -306,7 +310,7 @@ pub struct PushNodeState {
 
 /// A message that is dispatched on its own (gossip.md §8.2 step 4). Compound and compress
 /// are framing; push/pull and the stream `user` form are stream messages.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Msg {
     /// ping.
     Ping(Ping),
@@ -326,6 +330,24 @@ pub enum Msg {
     User(Vec<u8>),
     /// err.
     Err(ErrResp),
+}
+
+/// Without what `user` carries, which can hold a gossip key.
+impl fmt::Debug for Msg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, body): (_, &dyn fmt::Debug) = match self {
+            Self::Ping(b) => ("Ping", b),
+            Self::IndirectPing(b) => ("IndirectPing", b),
+            Self::Ack(b) => ("Ack", b),
+            Self::Nack(b) => ("Nack", b),
+            Self::Suspect(b) => ("Suspect", b),
+            Self::Alive(b) => ("Alive", b),
+            Self::Dead(b) => ("Dead", b),
+            Self::User(b) => ("User", &Hidden(b)),
+            Self::Err(b) => ("Err", b),
+        };
+        f.debug_tuple(name).field(body).finish()
+    }
 }
 
 /// A message that could not be decoded.
