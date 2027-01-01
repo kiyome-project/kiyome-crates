@@ -3,10 +3,12 @@
 //! Every write is one redb transaction committed with immediate durability, so
 //! when a method returns (or the flush callback fires) the data is on disk.
 //!
-//! On a slow disk a commit takes seconds. It and the reads of entries run in
+//! On a slow disk a commit takes seconds. All reads and writes run in
 //! [`tokio::task::block_in_place`], so the other tasks of the runtime go on; those of the same task,
-//! say in a `select!` or a `join!` with the store, do not. On a current-thread runtime nothing goes
-//! on meanwhile. In a `LocalSet` of a multi-thread runtime they panic.
+//! say in a `select!` or a `join!` with the store, do not. Nor does anything go on meanwhile on a
+//! current-thread runtime, or on one whose blocking threads are all busy. In a `LocalSet` of a
+//! multi-thread runtime they panic. Not covered is the end: redb writes and syncs once more when the
+//! last clone of the store is dropped, on the thread that drops it.
 
 use std::ffi::OsString;
 use std::fmt::Debug;
@@ -233,12 +235,14 @@ where
     }
 
     fn read_meta<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(META)?;
-        match table.get(key)? {
-            Some(bytes) => Ok(Some(postcard::from_bytes(bytes.value())?)),
-            None => Ok(None),
-        }
+        blocking(|| {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(META)?;
+            match table.get(key)? {
+                Some(bytes) => Ok(Some(postcard::from_bytes(bytes.value())?)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn write_meta<T: Serialize>(&self, key: &str, value: &T) -> Result<(), StoreError> {
@@ -263,12 +267,14 @@ where
     }
 
     fn last_entry(&self) -> Result<Option<C::Entry>, StoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(LOGS)?;
-        match table.last()? {
-            Some((_, value)) => Ok(Some(postcard::from_bytes(value.value())?)),
-            None => Ok(None),
-        }
+        blocking(|| {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(LOGS)?;
+            match table.last()? {
+                Some((_, value)) => Ok(Some(postcard::from_bytes(value.value())?)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn append_entries<I: IntoIterator<Item = C::Entry>>(
@@ -402,6 +408,7 @@ mod tests {
     use std::task::Poll;
     use std::time::{Duration, Instant};
 
+    use openraft::storage::RaftLogStorageExt as _;
     use openraft::{CommittedLeaderId, Entry, EntryPayload};
 
     use super::*;
@@ -537,7 +544,6 @@ mod tests {
     const HANG: Duration = Duration::from_secs(1);
 
     /// A disk whose next sync or read takes [`HANG`] once `slow` is set.
-
     #[derive(Debug)]
     struct SlowDisk {
         file: FileBackend,
@@ -585,12 +591,14 @@ mod tests {
                 payload: EntryPayload::Blank,
             }
         }
-        let work: [(&str, Work); 5] = [
+        let work: [(&str, Work); 7] = [
             ("vote", |s| s.write_meta(KEY_VOTE, &Vote::<u64>::new(3, 1))),
             ("append", |s| s.append_entries([entry(4)])),
             ("truncate", |s| s.truncate_from(4)),
             ("purge", |s| s.purge_upto(&id(1))),
             ("read", |s| s.entries(..).map(drop)),
+            ("meta", |s| s.read_meta::<Vote<u64>>(KEY_VOTE).map(drop)),
+            ("last", |s| s.last_entry().map(drop)),
         ];
         let dir = tempfile::tempdir().unwrap();
         open(&dir).append_entries((1..=3).map(entry)).unwrap();
@@ -642,11 +650,24 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = open(&dir);
+            let entry = Entry {
+                log_id: LogId::new(CommittedLeaderId::new(2, 1), 1),
+                payload: EntryPayload::Blank,
+            };
+            let (reader, mut log) = (store.clone(), store.clone());
             runtime.build().unwrap().block_on(async move {
                 let vote = Vote::new(2, 1);
                 let mut saved = std::pin::pin!(store.save_vote(&vote));
                 let first = std::future::poll_fn(|cx| Poll::Ready(saved.as_mut().poll(cx)));
                 assert_eq!(first.await.is_pending(), waits);
+                if waits {
+                    saved.await.unwrap();
+                }
+                // What openraft hears of an append is true when the task first waits.
+                let mut saved = std::pin::pin!(log.blocking_append([entry.clone()]));
+                let first = std::future::poll_fn(|cx| Poll::Ready(saved.as_mut().poll(cx)));
+                assert_eq!(first.await.is_pending(), waits);
+                assert_eq!(reader.entries(..).unwrap(), [entry]);
                 if waits {
                     saved.await.unwrap();
                 }
