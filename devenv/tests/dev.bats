@@ -316,6 +316,27 @@ EOF
     run ! logged --memory
 }
 
+# req: DEV-004
+@test "CPUS limits the CPU time" {
+    CPUS=4 run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --cpus "$LOG" | grep -qxF 4
+    : >"$LOG"
+    run "$WS/dev" true
+    run ! logged --cpus
+}
+
+# req: DEV-004
+@test "a container gives way when the CPU is busy, but not in CI" {
+    run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    grep -xF -A1 -- --cpu-shares "$LOG" | grep -qxF 128
+    : >"$LOG"
+    CI=true run "$WS/dev" true
+    [ "$status" -eq 0 ]
+    run ! logged --cpu-shares
+}
+
 @test "image verify pins the signer to the protected ref and cosign to a digest" {
     printf 'image = "ghcr.io/o/kiyome-dev"\ndigest = "%s"\n' "$DIGEST" >"$WS/devenv/image.lock"
     run "$WS/dev" image verify
