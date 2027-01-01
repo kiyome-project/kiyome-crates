@@ -19,7 +19,7 @@ postcard.workspace = true
 redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -27,7 +27,7 @@ fjall.workspace = true
 # The crate's own tests cover `pre-vote`.
 kiyome-raft = { workspace = true, features = ["pre-vote"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 turmoil.workspace = true
 
 [[bench]]
