@@ -100,6 +100,14 @@
 //!   (16 384) acks and responses, each up to 1 KiB plus the node name, until its timeout; the
 //!   caller bounds how many queries run at once, and replies stay queued until polled. Query
 //!   times pass the M4b-Q102 check. Gossip encryption with `verify_incoming` is the defence.
+//! - **Keyring queries** (unsu `docs/protocol/agent-operations.md` §8). Only with
+//!   [`PoolConfig::key_queries`]. Whoever can send a query that this node accepts reads and
+//!   changes its keys, so the option needs a keyring and both verification flags: without
+//!   `verify_incoming` any sender can ask, and without `verify_outgoing` the keys go out in
+//!   plaintext. They wait in a queue of `query_rate` (64) and are answered one after the other,
+//!   each change with a file write; those on top get no answer. A keyring takes 16 keys this
+//!   way, and a list that does not fit `query_response_size` is a refusal. Keys are in no
+//!   `Debug`, but messages that wait to be sent hold them in memory that is not zeroized.
 //! - **Serf push/pull state** (gossip.md §12.4, rulings M4b-Q75, M4b-Q84, M4b-Q98, M4b-Q104,
 //!   M4b-Q105). A state is decoded with the budget `min(2 x len, 2 x max_state_entries +
 //!   event_buffer x (4 + 3 x slot_entries) + 16)`, refused whole above `max_state_entries`
@@ -211,9 +219,9 @@ pub use memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, Sta
 pub use members::{Member, MemberEvent};
 pub use pool::{EventStream, Pool, PoolConfig, PoolError, PoolKeyring, QueryHandle};
 pub use serf::{
-    Filter, MemberStatus, MergeCheck, QueryParams, QueryReply, QueryRequest, SerfConfig,
-    SerfConfigError, SerfError, SerfEvent, SerfLimits, SerfMember, SerfTimings, TagsError,
-    UserEventInfo,
+    Filter, KeyOp, KeyReply, KeyReport, MemberStatus, MergeCheck, QueryParams, QueryReply,
+    QueryRequest, SerfConfig, SerfConfigError, SerfError, SerfEvent, SerfLimits, SerfMember,
+    SerfTimings, TagsError, UserEventInfo,
 };
 #[cfg(feature = "turmoil")]
 pub use transport::TurmoilTransport;

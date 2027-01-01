@@ -8,6 +8,7 @@
 //! (rulings M4b-Q18, M4b-Q19, M4b-Q21).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use kiyome_codec::Options;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,15 @@ pub const RELAY: u8 = 9; // gossip.md §12.2
 pub const QUERY_FLAG_ACK: u32 = 1; // gossip.md §12.2
 /// Query flag: do not rebroadcast.
 pub const QUERY_FLAG_NO_BROADCAST: u32 = 2; // gossip.md §12.2
+
+/// Bytes that `Debug` shows only the length of: a keyring query and its answer hold keys.
+pub(crate) struct Hidden<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
 
 /// ruling: M4b-Q97 — nil in a list or map field decodes as empty; encoding writes `90`/`80`.
 fn nil_as_empty<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -114,7 +124,7 @@ pub struct UserEvent {
 }
 
 /// query (gossip.md §12.2, §13.5).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Query {
     /// Query clock time.
@@ -149,8 +159,27 @@ pub struct Query {
     pub payload: Vec<u8>,
 }
 
+/// Without the payload, which can hold a gossip key.
+impl fmt::Debug for Query {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Query")
+            .field("ltime", &self.ltime)
+            .field("id", &self.id)
+            .field("addr", &self.addr)
+            .field("port", &self.port)
+            .field("source_node", &self.source_node)
+            .field("filters", &self.filters)
+            .field("flags", &self.flags)
+            .field("relay_factor", &self.relay_factor)
+            .field("timeout", &self.timeout)
+            .field("name", &self.name)
+            .field("payload", &Hidden(&self.payload))
+            .finish()
+    }
+}
+
 /// queryResponse (gossip.md §12.2, §13.5). An ack has [`QUERY_FLAG_ACK`] and no payload.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct QueryResponse {
     /// The query's `LTime`.
@@ -169,6 +198,19 @@ pub struct QueryResponse {
         deserialize_with = "raw::deserialize"
     )]
     pub payload: Vec<u8>,
+}
+
+/// Without the payload, which can hold a gossip key.
+impl fmt::Debug for QueryResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryResponse")
+            .field("ltime", &self.ltime)
+            .field("id", &self.id)
+            .field("from", &self.from)
+            .field("flags", &self.flags)
+            .field("payload", &Hidden(&self.payload))
+            .finish()
+    }
 }
 
 /// The `DestAddr` of a relay (gossip.md §12.2).
@@ -297,7 +339,7 @@ pub fn decode_conflict_response(buf: &[u8]) -> Option<Option<MemberRecord>> {
 }
 
 /// A Serf message (gossip.md §12.2). Conflict responses and key messages are payloads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SerfMsg {
     /// leave intent.
     Leave(LeaveIntent),
@@ -314,6 +356,25 @@ pub enum SerfMsg {
     QueryResponse(QueryResponse),
     /// relay: the header and the wrapped `[type][msgpack]` message, undecoded.
     Relay(RelayHeader, Vec<u8>),
+}
+
+/// Without what a relay wraps, which can hold a gossip key.
+impl fmt::Debug for SerfMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, body): (_, &dyn fmt::Debug) = match self {
+            Self::Leave(b) => ("Leave", b),
+            Self::Join(b) => ("Join", b),
+            Self::PushPull(b) => ("PushPull", b),
+            Self::UserEvent(b) => ("UserEvent", b),
+            Self::Query(b) => ("Query", b),
+            Self::QueryResponse(b) => ("QueryResponse", b),
+            Self::Relay(header, inner) => {
+                let mut t = f.debug_tuple("Relay");
+                return t.field(header).field(&Hidden(inner)).finish();
+            }
+        };
+        f.debug_tuple(name).field(body).finish()
+    }
 }
 
 /// A Serf message that could not be decoded.

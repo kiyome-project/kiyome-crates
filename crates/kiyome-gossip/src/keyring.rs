@@ -39,8 +39,14 @@ impl SecretKey {
         Self::try_from(bytes.to_vec())
     }
 
-    fn to_base64(&self) -> Zeroizing<String> {
+    /// The key in standard base64, for who shows or stores it on purpose.
+    #[must_use]
+    pub fn to_base64(&self) -> Zeroizing<String> {
         Zeroizing::new(STANDARD.encode(&*self.0))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
     }
 
     fn cipher(&self) -> Option<LessSafeKey> {
@@ -95,6 +101,9 @@ pub enum KeyringError {
     /// `remove` of the primary key.
     #[error("the primary key cannot be removed")]
     RemovePrimary,
+    /// A keyring query would add a key to a keyring of 16: their list must fit one answer.
+    #[error("the keyring holds 16 keys already; remove one first")]
+    Full,
 }
 
 /// Sealing failed.

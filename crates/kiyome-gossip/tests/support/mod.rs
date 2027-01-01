@@ -917,6 +917,7 @@ pub struct PoolSpec {
     pub snapshot: Option<PathBuf>,
     pub keyring: Option<PathBuf>,
     pub merge_check: Option<MergeCheck>,
+    pub key_queries: bool,
     /// Every query that applies here is answered with this payload.
     pub respond: Option<Vec<u8>>,
     /// At the end, drop the pool instead of calling `shutdown`.
@@ -936,6 +937,7 @@ impl PoolSpec {
             snapshot: None,
             keyring: None,
             merge_check: None,
+            key_queries: false,
             respond: None,
             drop_pool: false,
         }
@@ -1013,6 +1015,7 @@ impl PoolPeer {
             cfg.snapshot_path = spec.snapshot.clone();
             cfg.keyring_path = spec.keyring.clone();
             cfg.merge_check = spec.merge_check.clone();
+            cfg.key_queries = spec.key_queries;
             let env = Env::new(
                 Arc::new(SystemClock::new()),
                 Arc::new(SeededRng::new(spec.seed)),

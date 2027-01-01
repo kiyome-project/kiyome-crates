@@ -6,6 +6,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,9 +19,10 @@ use regex::RegexBuilder;
 
 use super::clock::{LamportClock, TOP};
 use super::config::{META_LIMIT, SerfConfig, SerfLimits};
+use super::keys::KeyOp;
 use super::messages::{
-    EventEntry, EventSlot, Filter, JOIN, JoinIntent, LEAVE, LeaveIntent, MemberRecord, QUERY,
-    QUERY_FLAG_ACK, QUERY_FLAG_NO_BROADCAST, QUERY_RESPONSE, Query, QueryResponse, RELAY,
+    EventEntry, EventSlot, Filter, Hidden, JOIN, JoinIntent, LEAVE, LeaveIntent, MemberRecord,
+    QUERY, QUERY_FLAG_ACK, QUERY_FLAG_NO_BROADCAST, QUERY_RESPONSE, Query, QueryResponse, RELAY,
     RelayAddr, RelayHeader, SerfMsg, SerfPushPull, SerfWireError, USER_EVENT, UserEvent,
     decode_conflict_response, decode_filter, decode_serf, decode_state, encode_conflict_response,
     encode_filter, encode_serf,
@@ -169,7 +171,7 @@ pub struct QueryId {
 }
 
 /// A query that applies here (gossip.md §13.5).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryRequest {
     /// Query clock time.
     pub ltime: u64,
@@ -193,6 +195,23 @@ pub struct QueryRequest {
     responded: Responded,
 }
 
+/// Without the payload, which can hold a gossip key.
+impl fmt::Debug for QueryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryRequest")
+            .field("ltime", &self.ltime)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("payload", &Hidden(&self.payload))
+            .field("source_node", &self.source_node)
+            .field("deadline", &self.deadline)
+            .field("to", &self.to)
+            .field("relay_factor", &self.relay_factor)
+            .field("responded", &self.responded)
+            .finish()
+    }
+}
+
 /// Whether a [`QueryRequest`] was answered. Clones share it, and equality ignores it.
 #[derive(Debug, Clone, Default)]
 struct Responded(Arc<AtomicBool>);
@@ -206,7 +225,7 @@ impl PartialEq for Responded {
 impl Eq for Responded {}
 
 /// An ack or response to a query sent from here (gossip.md §13.5).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueryReply {
     /// The query reached `from` and applies there.
@@ -223,9 +242,24 @@ pub enum QueryReply {
     },
 }
 
+/// Without the payload, which can hold a gossip key.
+impl fmt::Debug for QueryReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ack { from } => f.debug_struct("Ack").field("from", from).finish(),
+            Self::Response { from, payload } => f
+                .debug_struct("Response")
+                .field("from", from)
+                .field("payload", &Hidden(payload))
+                .finish(),
+        }
+    }
+}
+
 /// A local query collecting acks and responses until its deadline (gossip.md §13.5).
 #[derive(Debug)]
 struct Pending {
+    sent: BroadcastId,
     deadline: Duration,
     acks: BTreeSet<String>,
     responses: BTreeSet<String>,
@@ -499,7 +533,6 @@ pub fn begin_state_merge(
 }
 
 /// Serf over memberlist, sans-I/O (ARC-2).
-#[derive(Debug)]
 pub struct Serf {
     name: String,
     /// Set only by `begin_leave` and `finish_leave` (ruling M4b-Q103).
@@ -530,6 +563,10 @@ pub struct Serf {
     query_buffer: Vec<Option<(u64, Vec<u32>)>>,
     query_rate: Rate,
     relay_rate: Rate,
+    /// Keyring queries are answered ([`Serf::answer_key_queries`]).
+    key_queries: bool,
+    /// Those not yet polled.
+    key_requests: VecDeque<QueryRequest>,
     /// Local queries collecting replies.
     pending: BTreeMap<QueryId, Pending>,
     replies: VecDeque<(QueryId, QueryReply)>,
@@ -559,6 +596,15 @@ pub struct Serf {
     /// The latest coordinate of each member (§15.6): at most one per member of `members`,
     /// dropped on erase (ruling M4b-Q82).
     coords: BTreeMap<String, Coordinate>,
+}
+
+/// The name only: the queues can hold gossip keys.
+impl fmt::Debug for Serf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Serf")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Serf {
@@ -597,6 +643,8 @@ impl Serf {
             query_buffer: vec![None; cfg.limits.query_buffer],
             query_rate: Rate::new(cfg.limits.query_rate),
             relay_rate: Rate::new(cfg.limits.relay_rate),
+            key_queries: false,
+            key_requests: VecDeque::new(),
             pending: BTreeMap::new(),
             replies: VecDeque::new(),
             join_ignore_old: false,
@@ -895,13 +943,13 @@ impl Serf {
         }
         let id = QueryId { ltime, id: q.id };
         let pending = Pending {
+            sent: self.queries.push(None, msg),
             deadline: now.saturating_add(timeout),
             acks: BTreeSet::new(),
             responses: BTreeSet::new(),
         };
         self.pending.insert(id, pending);
         self.on_query(&q, now, false);
-        self.queries.push(None, msg);
         Ok(id)
     }
 
@@ -972,11 +1020,69 @@ impl Serf {
         if q.name == CONFLICT_QUERY {
             self.answer_conflict(&req, &q.payload);
         }
-        if !q.name.starts_with(INTERNAL_QUERY) {
+        if self.key_queries && KeyOp::is_query(&q.name) {
+            self.key_requests.push_back(req);
+        } else if !q.name.starts_with(INTERNAL_QUERY) {
             self.snap_clock(2, q.ltime);
             self.out.push_back(SerfEvent::Query(req));
         }
         true
+    }
+
+    /// From now on a keyring query is kept for [`Serf::poll_key_request`]; before, as any
+    /// internal query without an answer here, it is only rebroadcast.
+    pub fn answer_key_queries(&mut self) {
+        self.key_queries = true;
+    }
+
+    /// The next keyring query to answer with [`Serf::answer_key`], oldest first.
+    pub fn poll_key_request(&mut self) -> Option<QueryRequest> {
+        self.key_requests.pop_front()
+    }
+
+    /// Whether other members still wait for the query `q` of this node.
+    #[must_use]
+    pub fn query_waits(&self, q: &QueryRequest) -> bool {
+        let id = QueryId {
+            ltime: q.ltime,
+            id: q.id,
+        };
+        let alive = |m: &SerfMember| m.name != self.name && m.status == MemberStatus::Alive;
+        q.source_node == self.name
+            && self
+                .pending
+                .get(&id)
+                .is_some_and(|p| !self.queries.is_done(p.sent))
+            && self.members.values().any(alive)
+    }
+
+    /// As [`Serf::respond`], but an own query is answered without a packet
+    /// (agent-operations.md §8.1), which need not come back to this node.
+    ///
+    /// # Errors
+    /// As [`Serf::respond`].
+    pub fn answer_key(
+        &mut self,
+        q: &QueryRequest,
+        payload: &[u8],
+        now: Duration,
+    ) -> Result<(), SerfError> {
+        let id = QueryId {
+            ltime: q.ltime,
+            id: q.id,
+        };
+        if q.source_node != self.name || !self.pending.contains_key(&id) {
+            return self.respond(q, payload, now);
+        }
+        let r = QueryResponse {
+            ltime: q.ltime,
+            id: q.id,
+            from: self.name.clone(),
+            flags: 0,
+            payload: payload.to_vec(),
+        };
+        self.on_response(r, now);
+        Ok(())
     }
 
     /// gossip.md §13.7: every receiver but the node named answers with `[6]` + its record
