@@ -151,7 +151,8 @@
 //!   above `u64::MAX - 2^32` and at most 2^32 ahead, so a corrupt file cannot cut the node off
 //!   from Serf; a pool clock above 2^32 can then make a restarted node deliver some buffered
 //!   events again. Whoever can write the file (mode 0600, the node's own user) can still,
-//!   by naming alive members, choose where the node rejoins. Compaction waits for
+//!   by naming alive members, choose where the node rejoins; after a `leave` only with
+//!   [`PoolConfig::rejoin_after_leave`]. Compaction waits for
 //!   `snapshot_min_compact` (128 KiB) and for twice the size after the last compaction, so
 //!   long network-sourced names cannot force a rewrite every flush, but never past half of
 //!   `snapshot_size`; it writes alive lines in name order

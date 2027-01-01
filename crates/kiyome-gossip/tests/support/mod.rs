@@ -918,6 +918,8 @@ pub struct PoolSpec {
     pub keyring: Option<PathBuf>,
     pub merge_check: Option<MergeCheck>,
     pub key_queries: bool,
+    /// Read at each start, so a restart can have another value.
+    pub rejoin_after_leave: Arc<AtomicBool>,
     /// Every query that applies here is answered with this payload.
     pub respond: Option<Vec<u8>>,
     /// At the end, drop the pool instead of calling `shutdown`.
@@ -938,6 +940,7 @@ impl PoolSpec {
             keyring: None,
             merge_check: None,
             key_queries: false,
+            rejoin_after_leave: Arc::default(),
             respond: None,
             drop_pool: false,
         }
@@ -1016,6 +1019,7 @@ impl PoolPeer {
             cfg.keyring_path = spec.keyring.clone();
             cfg.merge_check = spec.merge_check.clone();
             cfg.key_queries = spec.key_queries;
+            cfg.rejoin_after_leave = spec.rejoin_after_leave.load(Ordering::SeqCst);
             let env = Env::new(
                 Arc::new(SystemClock::new()),
                 Arc::new(SeededRng::new(spec.seed)),
