@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::config::MemberlistConfig;
 use crate::coordinate::Coordinate;
+use crate::frame::Framing;
 use crate::keyring::{
     KeyringError, KeyringFileError, KeyringHandle, SecretKey, read_keyring_file, write_keyring_file,
 };
@@ -30,7 +31,7 @@ use crate::memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, 
 use crate::members::{Member, MemberEvent};
 use crate::queue::BroadcastId;
 use crate::serf::{
-    KeyOp, KeyReply, KeyReport, MAX_KEYS, MemberStatus, MergeCheck, NO_KEYS, QueryId, QueryParams,
+    KeyOp, KeyReply, KeyReport, MAX_KEYS, MemberStatus, MergeCheck, QueryId, QueryParams,
     QueryReply, QueryRequest, Serf, SerfAction, SerfConfig, SerfConfigError, SerfDelegate,
     SerfError, SerfEvent, SerfLimits, SerfMember, SerfTimings, Snapshot, SnapshotRecord, TagsError,
     begin_state_merge,
@@ -64,6 +65,10 @@ pub struct PoolConfig {
     /// [`KeyringError::Unverified`], an own one before it is sent: without the first anybody could
     /// change the keys, also without having one, and without the second they would go out in
     /// plaintext. Consul makes no such difference.
+    ///
+    /// The time of a change is in the snapshot before it is made. Without
+    /// [`snapshot_path`](Self::snapshot_path) whoever recorded a change can have it made once more
+    /// after a restart.
     pub key_queries: bool,
     /// Joins the members of the snapshot at start also when the node left on purpose before
     /// (gossip.md §14). What counts is the value at this start, not the one at the leave.
@@ -186,6 +191,10 @@ pub struct PoolKeyring {
     write: Arc<tokio::sync::Mutex<()>>,
 }
 
+fn verify_flags(f: &Framing) -> (bool, bool) {
+    (f.verify_incoming, f.verify_outgoing)
+}
+
 impl PoolKeyring {
     /// Adds `key`; it becomes primary only when the keyring was empty.
     ///
@@ -221,24 +230,24 @@ impl PoolKeyring {
         self.ring.list()
     }
 
-    /// Whether keyring queries are safe here.
+    /// Whether keyring queries are safe here, to ask and to answer.
     // ruling: M13-Q19a (unsu)
-    fn verified(&self) -> Result<(), KeyringError> {
+    fn allows_queries(&self) -> Result<(), KeyringError> {
         match self.verify {
             (false, _) => Err(KeyringError::Unverified("encrypt_verify_incoming")),
             (_, false) => Err(KeyringError::Unverified("encrypt_verify_outgoing")),
+            // Also for an install: a key would cut this node off from the others.
+            _ if self.ring.read().keys().is_empty() => Err(KeyringError::Empty),
             _ => Ok(()),
         }
     }
 
     /// Does what the keyring query `q` asks; a change is in the file before this returns.
     async fn answer(&self, q: &QueryRequest) -> KeyReply {
-        if let Err(e) = self.verified() {
+        if let Err(e) = self.allows_queries() {
             return KeyReply::refused_by(&e);
         }
         let op = match KeyOp::read(&q.name, &q.payload) {
-            // Also for an install: a key would cut this node off from the others.
-            _ if self.ring.read().keys().is_empty() => return KeyReply::refused(NO_KEYS),
             Some(Ok(op)) => op,
             Some(Err(why)) => return KeyReply::refused(why),
             None => return KeyReply::default(),
@@ -536,8 +545,7 @@ impl<T: Transport> Pool<T> {
             wake: wake.clone(),
         });
         let (name, gossip_interval) = (memberlist.name.clone(), memberlist.timings.gossip_interval);
-        let framing = &memberlist.framing;
-        let verify = (framing.verify_incoming, framing.verify_outgoing);
+        let verify = verify_flags(&memberlist.framing);
         let stop = stop.child_token();
         let ml = Memberlist::start(t, udp, listener, memberlist, env, waking, stop.clone()).await?;
         let keyring = PoolKeyring {
@@ -730,7 +738,7 @@ impl<T: Transport> Pool<T> {
     /// [`PoolError::Serf`] with [`SerfError::ProtocolTooOld`] below Serf protocol 4,
     /// [`SerfError::ClockExhausted`] when the query clock is above `u64::MAX - 2^32`, or
     /// [`SerfError::QueryTooLarge`] for an encoded query over `SerfLimits::query_size`;
-    /// [`PoolError::Keyring`] for a keyring query without both verification flags
+    /// [`PoolError::Keyring`] for a keyring query without a key or without both verification flags
     /// ([`PoolConfig::key_queries`]); [`PoolError::Stopped`] once the pool stopped (nothing is sent
     /// then).
     pub fn query(
@@ -772,12 +780,11 @@ impl<T: Transport> Pool<T> {
             timeout,
             ..QueryParams::default()
         };
-        if let KeyOp::Use(key) = &op {
-            let keys = self.s.keyring.list();
-            // Without any, each member says so.
-            if !keys.is_empty() && !keys.contains(key) {
-                return Err(KeyringError::NotFound.into());
-            }
+        self.s.keyring.allows_queries()?;
+        if let KeyOp::Use(key) = &op
+            && !self.s.keyring.list().contains(key)
+        {
+            return Err(KeyringError::NotFound.into());
         }
         let alive = |s: &Serf| -> BTreeSet<String> {
             let alive = s.members().filter(|m| m.status == MemberStatus::Alive);
@@ -802,7 +809,7 @@ impl<T: Transport> Pool<T> {
     ) -> Result<(QueryHandle, R), PoolError> {
         self.s.live()?;
         if KeyOp::is_query(name) {
-            self.s.keyring.verified()?;
+            self.s.keyring.allows_queries()?;
         }
         let cap = self
             .s
@@ -991,7 +998,13 @@ impl<T: Transport> Shared<T> {
             if KeyOp::is_use(&q.name) {
                 self.query_sent(&q).await;
             }
-            let reply = self.keyring.answer(&q).await;
+            let reply = match self.note_change(&q).await {
+                Ok(()) => self.keyring.answer(&q).await,
+                // unsu text
+                Err(e) => KeyReply::refused(format!(
+                    "nothing is changed, as the snapshot could not be written: {e}"
+                )),
+            };
             let send = |r: &KeyReply| self.with_serf(|s, now| s.answer_key(&q, &r.payload(), now));
             if let Err(SerfError::ResponseTooLarge { .. }) = send(&reply) {
                 // unsu text
@@ -1000,6 +1013,22 @@ impl<T: Transport> Shared<T> {
                 let _ = send(&KeyReply::refused(why));
             }
         }
+    }
+
+    /// Has the time of `q` in the snapshot before it changes the keyring: else the same query, sent
+    /// again after a restart, would do it once more.
+    async fn note_change(&self, q: &QueryRequest) -> io::Result<()> {
+        let refused = self.keyring.allows_queries().is_err();
+        if !self.snapshotting || refused || !KeyOp::is_change(&q.name) {
+            return Ok(());
+        }
+        let (snap, ltime) = (Arc::clone(&self.snapshot), q.ltime);
+        blocking(move || {
+            let mut snap = snap.lock().unwrap_or_else(PoisonError::into_inner);
+            let closed = || Err(io::Error::other("the pool stops"));
+            snap.as_mut().map_or_else(closed, |s| s.sync_query(ltime))
+        })
+        .await
     }
 
     /// Waits until an own query `q` went out, at most half of its time. A node that uses a new
@@ -1330,6 +1359,8 @@ mod tests {
     async fn a_pool_that_stops_ends_the_wait_for_key_answers() {
         // Without `key_queries` not even this member answers.
         let pool = start().await;
+        let key = SecretKey::try_from(vec![1; 32]).unwrap();
+        pool.keyring().install(key).await.unwrap();
         let wait = pool.key_op(KeyOp::List, 0, Some(T));
         let stop = async {
             tokio::time::sleep(Duration::from_millis(50)).await;

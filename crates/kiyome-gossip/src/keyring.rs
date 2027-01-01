@@ -104,6 +104,9 @@ pub enum KeyringError {
     /// A keyring query would add a key to a keyring of 16: their list must fit one answer.
     #[error("the keyring holds 16 keys already; remove one first")]
     Full,
+    /// A keyring query of a node without a key (gossip.md §7): it would go out in plaintext.
+    #[error("Keyring is empty (encryption not enabled)")]
+    Empty,
     /// A keyring query while the setting named is off: `encrypt_verify_incoming`
     /// ([`Framing::verify_incoming`](crate::Framing::verify_incoming)) or `encrypt_verify_outgoing`
     /// ([`Framing::verify_outgoing`](crate::Framing::verify_outgoing)).

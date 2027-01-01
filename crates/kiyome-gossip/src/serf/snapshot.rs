@@ -237,6 +237,10 @@ impl Snapshot {
         if self.leaving || r == SnapshotRecord::Leave {
             return;
         }
+        // `sync_query` can be ahead.
+        if matches!(r, SnapshotRecord::QueryClock(v) if v <= self.state.query_clock) {
+            return;
+        }
         if let SnapshotRecord::Alive { name, .. } = &r
             && self.state.alive.len() >= self.max_alive
             && !self.state.alive.contains_key(name)
@@ -292,6 +296,23 @@ impl Snapshot {
         self.compact().inspect_err(|_| {
             self.retry_at = Some(now.saturating_add(RETRY));
         })
+    }
+
+    /// Records the query time `ltime`, writes all that is buffered and syncs the file, so that no
+    /// start from now on takes a query of this time again. Also after [`Snapshot::leave`].
+    ///
+    /// # Errors
+    /// Any I/O error; a later tick or [`Snapshot::close`] tries again.
+    pub fn sync_query(&mut self, ltime: u64) -> io::Result<()> {
+        self.record(SnapshotRecord::QueryClock(ltime));
+        self.state.query_clock = self.state.query_clock.max(ltime);
+        // `leave` stays the last line: only a compaction writes before it.
+        if self.leaving || self.broken || !self.fits(0) {
+            return self.compact();
+        }
+        let written = self.append().and_then(|()| self.file.sync_all());
+        self.broken = written.is_err();
+        written
     }
 
     /// Writes `leave` and syncs the file (gossip.md §14); nothing is recorded after it. The alive
