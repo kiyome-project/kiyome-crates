@@ -757,6 +757,22 @@ mod tests {
         assert!(!gone.exists());
     }
 
+    // req: RFT-003 (a log behind a link, say on another disk, is used there)
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_log_is_followed_and_kept() {
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [vote, next] = [2, 3].map(|term| Vote::<u64>::new(term, 1));
+        open(&disk).write_meta(KEY_VOTE, &vote).unwrap();
+        let (path, log) = (dir.path().join("raft.redb"), disk.path().join("raft.redb"));
+        std::os::unix::fs::symlink(&log, &path).unwrap();
+        assert_eq!(open(&dir).read_meta(KEY_VOTE).unwrap(), Some(vote));
+        open(&dir).write_meta(KEY_VOTE, &next).unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), log);
+        let stored = open(&disk).read_meta(KEY_VOTE).unwrap();
+        assert_eq!(stored, Some(next));
+    }
+
     // req: RFT-003 (of two starts at once one has the log, and the other changes nothing in it)
     #[test]
     fn two_starts_at_once_make_one_log() {
