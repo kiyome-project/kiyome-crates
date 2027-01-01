@@ -2,6 +2,11 @@
 //!
 //! Every write is one redb transaction committed with immediate durability, so
 //! when a method returns (or the flush callback fires) the data is on disk.
+//!
+//! On a slow disk a commit takes seconds. It and the reads of entries run in
+//! [`tokio::task::block_in_place`], so the other tasks of the runtime go on; those of the same task,
+//! say in a `select!` or a `join!` with the store, do not. On a current-thread runtime nothing goes
+//! on meanwhile. In a `LocalSet` of a multi-thread runtime they panic.
 
 use std::ffi::OsString;
 use std::fmt::Debug;
@@ -19,9 +24,11 @@ use openraft::{
 use redb::backends::FileBackend;
 use redb::{
     Database, DatabaseError, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    WriteTransaction,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 const LOGS: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_logs");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
@@ -133,6 +140,26 @@ fn make_tables(db: &Database) -> Result<(), StoreError> {
     Ok(txn.commit()?)
 }
 
+/// Runs `f`, which waits for the disk. A worker of a multi-thread runtime first hands its other
+/// work on: it can be the one that waits for all sockets and timers.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        // No other thread to go on with, or nothing that would wait.
+        _ => f(),
+    }
+}
+
+/// Gives `done`, the result of [`blocking`], back on a worker. Until the task has waited once it goes
+/// on outside of them, and what it wakes runs beside it at once: openraft's state machine would
+/// answer a write before openraft's core has shown it in the metrics, which was rare before.
+async fn returned<T>(done: T) -> T {
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::yield_now().await;
+    }
+    done
+}
+
 fn read_err<NID: openraft::NodeId>(e: &StoreError) -> StorageError<NID> {
     StorageIOError::read_logs(AnyError::new(e)).into()
 }
@@ -173,7 +200,10 @@ where
     /// # Errors
     /// Fails if the database cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = path.as_ref();
+        blocking(|| Self::open_at(path.as_ref()))
+    }
+
+    fn open_at(path: &Path) -> Result<Self, StoreError> {
         let new = if exists(path)? {
             None
         } else {
@@ -190,6 +220,18 @@ where
         })
     }
 
+    /// Commits what `f` writes, durably.
+    fn write(
+        &self,
+        f: impl FnOnce(&WriteTransaction) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        blocking(|| {
+            let txn = self.db.begin_write()?;
+            f(&txn)?;
+            Ok(txn.commit()?)
+        })
+    }
+
     fn read_meta<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StoreError> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(META)?;
@@ -201,21 +243,23 @@ where
 
     fn write_meta<T: Serialize>(&self, key: &str, value: &T) -> Result<(), StoreError> {
         let bytes = postcard::to_stdvec(value)?;
-        let txn = self.db.begin_write()?;
-        txn.open_table(META)?.insert(key, bytes.as_slice())?;
-        txn.commit()?;
-        Ok(())
+        self.write(|txn| {
+            txn.open_table(META)?.insert(key, bytes.as_slice())?;
+            Ok(())
+        })
     }
 
     fn entries<RB: RangeBounds<u64>>(&self, range: RB) -> Result<Vec<C::Entry>, StoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(LOGS)?;
-        let mut out = Vec::new();
-        for item in table.range(range)? {
-            let (_, value) = item?;
-            out.push(postcard::from_bytes(value.value())?);
-        }
-        Ok(out)
+        blocking(|| {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(LOGS)?;
+            let mut out = Vec::new();
+            for item in table.range(range)? {
+                let (_, value) = item?;
+                out.push(postcard::from_bytes(value.value())?);
+            }
+            Ok(out)
+        })
     }
 
     fn last_entry(&self) -> Result<Option<C::Entry>, StoreError> {
@@ -231,35 +275,30 @@ where
         &self,
         entries: I,
     ) -> Result<(), StoreError> {
-        let txn = self.db.begin_write()?;
-        {
+        self.write(|txn| {
             let mut table = txn.open_table(LOGS)?;
             for entry in entries {
                 let bytes = postcard::to_stdvec(&entry)?;
                 table.insert(entry.get_log_id().index, bytes.as_slice())?;
             }
-        }
-        txn.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Removes entries from `from` (inclusive) onwards.
     fn truncate_from(&self, from: u64) -> Result<(), StoreError> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(LOGS)?.retain_in(from.., |_, _| false)?;
-        txn.commit()?;
-        Ok(())
+        self.write(|txn| Ok(txn.open_table(LOGS)?.retain_in(from.., |_, _| false)?))
     }
 
     /// Removes entries up to `log_id` (inclusive) and records it as purged, atomically.
     fn purge_upto(&self, log_id: &LogId<C::NodeId>) -> Result<(), StoreError> {
         let bytes = postcard::to_stdvec(log_id)?;
-        let txn = self.db.begin_write()?;
-        txn.open_table(META)?.insert(KEY_PURGED, bytes.as_slice())?;
-        txn.open_table(LOGS)?
-            .retain_in(..=log_id.index, |_, _| false)?;
-        txn.commit()?;
-        Ok(())
+        self.write(|txn| {
+            txn.open_table(META)?.insert(KEY_PURGED, bytes.as_slice())?;
+            txn.open_table(LOGS)?
+                .retain_in(..=log_id.index, |_, _| false)?;
+            Ok(())
+        })
     }
 }
 
@@ -272,7 +311,7 @@ where
         &mut self,
         range: RB,
     ) -> Result<Vec<C::Entry>, StorageError<C::NodeId>> {
-        self.entries(range).map_err(|e| read_err(&e))
+        returned(self.entries(range).map_err(|e| read_err(&e))).await
     }
 }
 
@@ -301,8 +340,8 @@ where
     }
 
     async fn save_vote(&mut self, vote: &Vote<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
-        self.write_meta(KEY_VOTE, vote)
-            .map_err(|e| StorageIOError::write_vote(AnyError::new(&e)).into())
+        let saved = self.write_meta(KEY_VOTE, vote);
+        returned(saved.map_err(|e| StorageIOError::write_vote(AnyError::new(&e)).into())).await
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<C::NodeId>>, StorageError<C::NodeId>> {
@@ -314,8 +353,8 @@ where
         &mut self,
         committed: Option<LogId<C::NodeId>>,
     ) -> Result<(), StorageError<C::NodeId>> {
-        self.write_meta(KEY_COMMITTED, &committed)
-            .map_err(|e| write_err(&e))
+        let saved = self.write_meta(KEY_COMMITTED, &committed);
+        returned(saved.map_err(|e| write_err(&e))).await
     }
 
     async fn read_committed(
@@ -344,22 +383,24 @@ where
                 .copied()
                 .map_err(|e| std::io::Error::other(e.to_string())),
         );
-        result.map_err(|e| write_err(&e))
+        returned(result.map_err(|e| write_err(&e))).await
     }
 
     async fn truncate(&mut self, log_id: LogId<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
-        self.truncate_from(log_id.index).map_err(|e| write_err(&e))
+        returned(self.truncate_from(log_id.index).map_err(|e| write_err(&e))).await
     }
 
     async fn purge(&mut self, log_id: LogId<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
-        self.purge_upto(&log_id).map_err(|e| write_err(&e))
+        returned(self.purge_upto(&log_id).map_err(|e| write_err(&e))).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
 
     use openraft::{CommittedLeaderId, Entry, EntryPayload};
 
@@ -490,6 +531,128 @@ mod tests {
         fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
             self.change()?;
             self.file.write(offset, data)
+        }
+    }
+
+    const HANG: Duration = Duration::from_secs(1);
+
+    /// A disk whose next sync or read takes [`HANG`] once `slow` is set.
+
+    #[derive(Debug)]
+    struct SlowDisk {
+        file: FileBackend,
+        slow: Arc<AtomicBool>,
+    }
+
+    impl SlowDisk {
+        fn hang(&self) {
+            if self.slow.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(HANG);
+            }
+        }
+    }
+
+    impl StorageBackend for SlowDisk {
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.hang();
+            self.file.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.hang();
+            self.file.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.file.write(offset, data)
+        }
+    }
+
+    // req: ARC-3 (a slow disk stops no timer and no socket: the one worker here waits for both)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_disk_does_not_stop_the_runtime() {
+        type Work = fn(&RedbLogStore<KvConfig>) -> Result<(), StoreError>;
+        fn id(index: u64) -> LogId<u64> {
+            LogId::new(CommittedLeaderId::new(2, 1), index)
+        }
+        fn entry(index: u64) -> Entry<KvConfig> {
+            Entry {
+                log_id: id(index),
+                payload: EntryPayload::Blank,
+            }
+        }
+        let work: [(&str, Work); 5] = [
+            ("vote", |s| s.write_meta(KEY_VOTE, &Vote::<u64>::new(3, 1))),
+            ("append", |s| s.append_entries([entry(4)])),
+            ("truncate", |s| s.truncate_from(4)),
+            ("purge", |s| s.purge_upto(&id(1))),
+            ("read", |s| s.entries(..).map(drop)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        open(&dir).append_entries((1..=3).map(entry)).unwrap();
+        let mut file = File::options();
+        file.read(true).write(true);
+        let file = file.open(dir.path().join("raft.redb")).unwrap();
+        let slow = Arc::new(AtomicBool::new(false));
+        let disk = SlowDisk {
+            file: FileBackend::new(file).unwrap(),
+            slow: Arc::clone(&slow),
+        };
+        // Without a cache the entries are read from the disk.
+        let db = Database::builder()
+            .set_cache_size(0)
+            .create_with_backend(disk);
+        let store = RedbLogStore::<KvConfig> {
+            db: Arc::new(db.unwrap()),
+            _types: PhantomData,
+        };
+        for (what, work) in work {
+            slow.store(true, Ordering::SeqCst);
+            let store = store.clone();
+            let task = tokio::spawn(async move {
+                let start = Instant::now();
+                work(&store).unwrap();
+                start.elapsed()
+            });
+            let mut late = Duration::ZERO;
+            while !task.is_finished() {
+                let start = Instant::now();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                late = late.max(start.elapsed());
+            }
+            let took = task.await.unwrap();
+            assert!(took >= HANG, "{what}: {took:?}");
+            assert!(late < HANG / 2, "{what}: a timer came after {late:?}");
+        }
+        assert_eq!(store.entries(..).unwrap(), [entry(2), entry(3)]);
+        let purged = store.read_meta::<LogId<u64>>(KEY_PURGED).unwrap();
+        assert_eq!(purged, Some(id(1)));
+    }
+
+    // The task is on a worker again when a write is over; a current-thread runtime has no other.
+    #[test]
+    fn a_write_returns_to_a_worker() {
+        for (mut runtime, waits) in [
+            (tokio::runtime::Builder::new_multi_thread(), true),
+            (tokio::runtime::Builder::new_current_thread(), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open(&dir);
+            runtime.build().unwrap().block_on(async move {
+                let vote = Vote::new(2, 1);
+                let mut saved = std::pin::pin!(store.save_vote(&vote));
+                let first = std::future::poll_fn(|cx| Poll::Ready(saved.as_mut().poll(cx)));
+                assert_eq!(first.await.is_pending(), waits);
+                if waits {
+                    saved.await.unwrap();
+                }
+            });
+            let vote = open(&dir).read_meta::<Vote<u64>>(KEY_VOTE).unwrap();
+            assert_eq!(vote, Some(Vote::new(2, 1)));
         }
     }
 
