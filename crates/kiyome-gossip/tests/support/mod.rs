@@ -449,6 +449,8 @@ pub struct KnobTransport {
     pub stall_udp: Arc<AtomicBool>,
     /// Datagrams received so far.
     pub received: Arc<AtomicUsize>,
+    /// Keeps what it receives, if set.
+    pub recording: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
 }
 
 /// A turmoil stream whose writes wait while its switch is set.
@@ -517,6 +519,9 @@ impl Transport for KnobTransport {
     async fn recv_from(&self, s: &Self::Udp, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let got = TurmoilTransport.recv_from(s, buf).await;
         self.received.fetch_add(1, Ordering::SeqCst);
+        if let (Ok((n, _)), Some(kept)) = (&got, &mut *self.recording.lock().unwrap()) {
+            kept.push(buf[..*n].to_vec());
+        }
         got
     }
 
@@ -918,6 +923,8 @@ pub struct PoolSpec {
     pub keyring: Option<PathBuf>,
     pub merge_check: Option<MergeCheck>,
     pub key_queries: bool,
+    /// `verify_incoming` and `verify_outgoing`.
+    pub verify: (bool, bool),
     /// Read at each start, so a restart can have another value.
     pub rejoin_after_leave: Arc<AtomicBool>,
     /// Every query that applies here is answered with this payload.
@@ -940,6 +947,7 @@ impl PoolSpec {
             keyring: None,
             merge_check: None,
             key_queries: false,
+            verify: (true, true),
             rejoin_after_leave: Arc::default(),
             respond: None,
             drop_pool: false,
@@ -1008,7 +1016,7 @@ impl PoolPeer {
                 spec.name.clone(),
                 advertise,
                 test_lan(),
-                plain(),
+                plain().with_verify(spec.verify.0, spec.verify.1),
                 VSN,
                 Vec::new(),
             )?;

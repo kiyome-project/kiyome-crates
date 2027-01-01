@@ -104,6 +104,12 @@ pub enum KeyringError {
     /// A keyring query would add a key to a keyring of 16: their list must fit one answer.
     #[error("the keyring holds 16 keys already; remove one first")]
     Full,
+    /// A keyring query while the setting named is off: `encrypt_verify_incoming`
+    /// ([`Framing::verify_incoming`](crate::Framing::verify_incoming)) or `encrypt_verify_outgoing`
+    /// ([`Framing::verify_outgoing`](crate::Framing::verify_outgoing)).
+    // ruling: M13-Q19a (unsu)
+    #[error("key queries need {0} = true: without it, keys can be read or changed without a key")]
+    Unverified(&'static str),
 }
 
 /// Sealing failed.

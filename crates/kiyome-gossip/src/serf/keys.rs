@@ -41,7 +41,9 @@ pub enum KeyOp {
     List,
     /// Add a key.
     Install(SecretKey),
-    /// Make an installed key the primary one, which seals.
+    /// Make an installed key the primary one, which seals. Of two at once each node keeps the one
+    /// that came last, and both can report that all have done it: list the keys before the next
+    /// step.
     Use(SecretKey),
     /// Remove a key that is not the primary one; an unknown one counts as removed.
     Remove(SecretKey),
@@ -150,7 +152,7 @@ impl KeyReply {
         match e {
             KeyringError::NotFound => Self::refused(NOT_FOUND),
             KeyringError::RemovePrimary => Self::refused(PRIMARY),
-            KeyringError::Full => Self::refused(e.to_string()),
+            KeyringError::Full | KeyringError::Unverified(_) => Self::refused(e.to_string()),
         }
     }
 

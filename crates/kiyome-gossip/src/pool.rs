@@ -59,6 +59,11 @@ pub struct PoolConfig {
     pub merge_check: Option<MergeCheck>,
     /// Answers the keyring queries of other members, and so lets any member that has a key list
     /// and change the keyring here ([`Pool::key_op`]). Off, they are only passed on.
+    ///
+    /// With `verify_incoming` or `verify_outgoing` of the framing off, each is refused with
+    /// [`KeyringError::Unverified`], an own one before it is sent: without the first anybody could
+    /// change the keys, also without having one, and without the second they would go out in
+    /// plaintext. Consul makes no such difference.
     pub key_queries: bool,
     /// Joins the members of the snapshot at start also when the node left on purpose before
     /// (gossip.md §14). What counts is the value at this start, not the one at the leave.
@@ -175,6 +180,8 @@ impl QueryHandle {
 pub struct PoolKeyring {
     ring: KeyringHandle,
     path: Option<PathBuf>,
+    /// `verify_incoming` and `verify_outgoing`.
+    verify: (bool, bool),
     /// Held across a change and its file write, so the file follows the ring's order.
     write: Arc<tokio::sync::Mutex<()>>,
 }
@@ -214,8 +221,21 @@ impl PoolKeyring {
         self.ring.list()
     }
 
+    /// Whether keyring queries are safe here.
+    // ruling: M13-Q19a (unsu)
+    fn verified(&self) -> Result<(), KeyringError> {
+        match self.verify {
+            (false, _) => Err(KeyringError::Unverified("encrypt_verify_incoming")),
+            (_, false) => Err(KeyringError::Unverified("encrypt_verify_outgoing")),
+            _ => Ok(()),
+        }
+    }
+
     /// Does what the keyring query `q` asks; a change is in the file before this returns.
     async fn answer(&self, q: &QueryRequest) -> KeyReply {
+        if let Err(e) = self.verified() {
+            return KeyReply::refused_by(&e);
+        }
         let op = match KeyOp::read(&q.name, &q.payload) {
             // Also for an install: a key would cut this node off from the others.
             _ if self.ring.read().keys().is_empty() => return KeyReply::refused(NO_KEYS),
@@ -516,11 +536,14 @@ impl<T: Transport> Pool<T> {
             wake: wake.clone(),
         });
         let (name, gossip_interval) = (memberlist.name.clone(), memberlist.timings.gossip_interval);
+        let framing = &memberlist.framing;
+        let verify = (framing.verify_incoming, framing.verify_outgoing);
         let stop = stop.child_token();
         let ml = Memberlist::start(t, udp, listener, memberlist, env, waking, stop.clone()).await?;
         let keyring = PoolKeyring {
             ring: ml.keyring(),
             path: keyring_path,
+            verify,
             write: Arc::default(),
         };
         // As many as the query rate lets in at once; what a flood brings on top gets no answer.
@@ -707,7 +730,9 @@ impl<T: Transport> Pool<T> {
     /// [`PoolError::Serf`] with [`SerfError::ProtocolTooOld`] below Serf protocol 4,
     /// [`SerfError::ClockExhausted`] when the query clock is above `u64::MAX - 2^32`, or
     /// [`SerfError::QueryTooLarge`] for an encoded query over `SerfLimits::query_size`;
-    /// [`PoolError::Stopped`] once the pool stopped (nothing is sent then).
+    /// [`PoolError::Keyring`] for a keyring query without both verification flags
+    /// ([`PoolConfig::key_queries`]); [`PoolError::Stopped`] once the pool stopped (nothing is sent
+    /// then).
     pub fn query(
         &self,
         name: &str,
@@ -720,7 +745,8 @@ impl<T: Transport> Pool<T> {
     /// Lists or changes the keys of every member by a keyring query (gossip.md §8.5; unsu
     /// `docs/protocol/agent-operations.md` §8) and waits until all that are alive now have
     /// answered, or for `timeout`, by default that of a query (§13.5). `relay` members pass on
-    /// each answer as well.
+    /// each answer as well, if it fits with its header: one that does not is logged. With a ring of
+    /// 16 keys of 32 bytes a list passes no relay from a node whose name is over 48 bytes.
     ///
     /// Members need [`PoolConfig::key_queries`], this one too: one that does not answer is in
     /// [`KeyReport::silent`]. A change is made by whoever gets the query, also after the timeout
@@ -730,7 +756,9 @@ impl<T: Transport> Pool<T> {
     /// stay out of the pool.
     ///
     /// # Errors
-    /// As [`Pool::query`]; [`PoolError::Stopped`] also when the pool stops meanwhile.
+    /// As [`Pool::query`]; [`PoolError::Keyring`] also for the use of a key that this node lacks,
+    /// which would cut it off from the others; [`PoolError::Stopped`] also when the pool stops
+    /// meanwhile.
     // ruling: M13 plan (unsu), Task 1: from 10 living members on the default is twice as long, as
     // for every query; the recorded pools had 3 and 4.
     pub async fn key_op(
@@ -744,6 +772,13 @@ impl<T: Transport> Pool<T> {
             timeout,
             ..QueryParams::default()
         };
+        if let KeyOp::Use(key) = &op {
+            let keys = self.s.keyring.list();
+            // Without any, each member says so.
+            if !keys.is_empty() && !keys.contains(key) {
+                return Err(KeyringError::NotFound.into());
+            }
+        }
         let alive = |s: &Serf| -> BTreeSet<String> {
             let alive = s.members().filter(|m| m.status == MemberStatus::Alive);
             alive.map(|m| m.name.clone()).collect()
@@ -766,6 +801,9 @@ impl<T: Transport> Pool<T> {
         also: impl FnOnce(&Serf) -> R,
     ) -> Result<(QueryHandle, R), PoolError> {
         self.s.live()?;
+        if KeyOp::is_query(name) {
+            self.s.keyring.verified()?;
+        }
         let cap = self
             .s
             .limits

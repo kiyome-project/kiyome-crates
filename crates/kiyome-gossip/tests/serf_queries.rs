@@ -12,7 +12,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiyome_gossip::internals::members::{Member, MemberState};
@@ -153,7 +153,8 @@ fn an_own_key_query_ends_with_its_time_and_shows_no_key() {
     let from = LOCAL.to_owned();
     let payload = KEY.to_vec();
     assert_eq!(got, [(id, QueryReply::Response { from, payload })]);
-    let text = format!("{s:?} {q:?} {got:?}");
+    let sent = kiyome_gossip::internals::wire::Msg::User(KEY.to_vec());
+    let text = format!("{s:?} {q:?} {got:?} {sent:?}");
     assert!(text.contains("_serf_use-key"), "{text}");
     for key in ["unsu-test", "117, 110, 115, 117"] {
         assert!(!text.contains(key), "{text}");
@@ -163,6 +164,68 @@ fn an_own_key_query_ends_with_its_time_and_shows_no_key() {
     assert!(!s.query_waits(&q));
     let late = s.answer_key(&q, KEY, q.deadline);
     assert!(matches!(late, Err(SerfError::DeadlinePassed)), "{late:?}");
+}
+
+/// Collects the fields of every event.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let logs = Arc::clone(&self.0);
+        event.record(
+            &mut move |f: &tracing::field::Field, v: &dyn std::fmt::Debug| {
+                logs.lock().unwrap().push(format!("{f}={v:?}"));
+            },
+        );
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+// req: SEC-002, SEC-004
+#[test]
+fn a_key_answer_too_long_for_a_relay_is_logged() {
+    let mut s = serf();
+    peers(&mut s, 1);
+    s.answer_key_queries();
+    let logs = Logs::default();
+    // 940 bytes fit the answer and not the relay; without a relay there is nothing to tell.
+    for (id, name, len, relay_factor, told) in [
+        (1, "_serf_list-keys", 940, 1, true),
+        (2, "_serf_list-keys", 10, 1, false),
+        (3, "_serf_list-keys", 940, 0, false),
+        (4, "q", 940, 1, false),
+    ] {
+        let mut q = query(5, id);
+        (q.flags, q.relay_factor) = (0, relay_factor);
+        name.clone_into(&mut q.name);
+        s.on_message(&enc(&q), S);
+        let q = s
+            .poll_key_request()
+            .unwrap_or_else(|| requests(&mut s).remove(0));
+        let answer = || s.respond(&q, &vec![b'k'; len], S).unwrap();
+        tracing::subscriber::with_default(logs.clone(), answer);
+        let direct = s.take_sends();
+        assert_eq!(direct.len(), if len == 10 { 2 } else { 1 });
+        let lines = std::mem::take(&mut *logs.0.lock().unwrap());
+        assert_eq!(!lines.is_empty(), told, "{id}: {lines:?}");
+        assert!(!lines.concat().contains("107, 107"), "{lines:?}");
+    }
 }
 
 /// Everything queued, then the queues drained (each message is retransmitted, §11.1).

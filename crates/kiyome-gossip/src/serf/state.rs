@@ -1021,6 +1021,8 @@ impl Serf {
             self.answer_conflict(&req, &q.payload);
         }
         if self.key_queries && KeyOp::is_query(&q.name) {
+            // Else the same datagram, sent again after a restart, works once more.
+            self.snap_clock(2, q.ltime);
             self.key_requests.push_back(req);
         } else if !q.name.starts_with(INTERNAL_QUERY) {
             self.snap_clock(2, q.ltime);
@@ -1214,6 +1216,15 @@ impl Serf {
         if relay.len() <= max {
             self.sends
                 .extend(targets.into_iter().map(|to| (to, relay.clone())));
+        } else if KeyOp::is_query(&q.name) && !targets.is_empty() {
+            // unsu text
+            tracing::warn!(
+                query = q.name,
+                from = q.source_node,
+                bytes = relay.len(),
+                max,
+                "the answer to a key query is too long for a relay and goes directly only"
+            );
         }
         Ok(())
     }
