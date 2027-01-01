@@ -29,7 +29,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-util.workspace = true
 turmoil = { workspace = true, optional = true }
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 # The crate's own tests run on its turmoil `Transport`.

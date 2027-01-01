@@ -7,7 +7,7 @@
 //! replies and stashed push/pull states. Lock order (ruling M4b-Q92): the core lock, then the
 //! Serf lock; the pool never holds the Serf lock across a memberlist call or an `.await`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use kiyome_core::{Clock, Env};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
+use zeroize::Zeroizing;
 
 use crate::config::MemberlistConfig;
 use crate::coordinate::Coordinate;
@@ -29,9 +30,10 @@ use crate::memberlist::{Delegate, JoinError, LeaveError, Memberlist, MetaError, 
 use crate::members::{Member, MemberEvent};
 use crate::queue::BroadcastId;
 use crate::serf::{
-    MemberStatus, MergeCheck, QueryId, QueryParams, QueryReply, QueryRequest, Serf, SerfAction,
-    SerfConfig, SerfConfigError, SerfDelegate, SerfError, SerfEvent, SerfLimits, SerfMember,
-    SerfTimings, Snapshot, SnapshotRecord, TagsError, begin_state_merge,
+    KeyOp, KeyReply, KeyReport, MAX_KEYS, MemberStatus, MergeCheck, NO_KEYS, QueryId, QueryParams,
+    QueryReply, QueryRequest, Serf, SerfAction, SerfConfig, SerfConfigError, SerfDelegate,
+    SerfError, SerfEvent, SerfLimits, SerfMember, SerfTimings, Snapshot, SnapshotRecord, TagsError,
+    begin_state_merge,
 };
 use crate::transport::Transport;
 
@@ -55,6 +57,9 @@ pub struct PoolConfig {
     /// `alive` (§13.8). For an `alive` it is called under the memberlist core lock, so it must
     /// not call into the [`Pool`] or the `Memberlist` (deadlock).
     pub merge_check: Option<MergeCheck>,
+    /// Answers the keyring queries of other members, and so lets any member that has a key list
+    /// and change the keyring here ([`Pool::key_op`]). Off, they are only passed on.
+    pub key_queries: bool,
 }
 
 impl std::fmt::Debug for PoolConfig {
@@ -65,6 +70,7 @@ impl std::fmt::Debug for PoolConfig {
             .field("snapshot_path", &self.snapshot_path)
             .field("keyring_path", &self.keyring_path)
             .field("merge_check", &self.merge_check.is_some())
+            .field("key_queries", &self.key_queries)
             .finish()
     }
 }
@@ -79,6 +85,7 @@ impl PoolConfig {
             snapshot_path: None,
             keyring_path: None,
             merge_check: None,
+            key_queries: false,
         }
     }
 }
@@ -202,6 +209,41 @@ impl PoolKeyring {
         self.ring.list()
     }
 
+    /// Does what the keyring query `q` asks; a change is in the file before this returns.
+    async fn answer(&self, q: &QueryRequest) -> KeyReply {
+        let op = match KeyOp::read(&q.name, &q.payload) {
+            // Also for an install: a key would cut this node off from the others.
+            _ if self.ring.read().keys().is_empty() => return KeyReply::refused(NO_KEYS),
+            Some(Ok(op)) => op,
+            Some(Err(why)) => return KeyReply::refused(why),
+            None => return KeyReply::default(),
+        };
+        let done = match op {
+            KeyOp::List => return KeyReply::list(self.list()),
+            KeyOp::Install(key) => {
+                let install = |r: &KeyringHandle| {
+                    let keys = r.list();
+                    if keys.len() >= MAX_KEYS && !keys.contains(&key) {
+                        return Err(KeyringError::Full);
+                    }
+                    r.install(key);
+                    Ok(())
+                };
+                self.change(install).await
+            }
+            KeyOp::Use(key) => self.use_key(&key).await,
+            KeyOp::Remove(key) => self.remove(&key).await,
+        };
+        match done {
+            Ok(()) => KeyReply::done(),
+            Err(PoolError::Keyring(e)) => KeyReply::refused_by(&e),
+            // unsu text
+            Err(e) => KeyReply::refused(format!(
+                "the keyring is changed, but its file was not written: {e}"
+            )),
+        }
+    }
+
     async fn change(
         &self,
         f: impl FnOnce(&KeyringHandle) -> Result<(), KeyringError>,
@@ -255,6 +297,8 @@ struct Shared<T: Transport> {
     dropped: AtomicU64,
     /// The running local queries.
     routes: Mutex<Routes>,
+    /// To [`Shared::answer_keys`]; without `key_queries` nothing is sent.
+    keys: mpsc::Sender<QueryRequest>,
     tasks: TaskTracker,
     stop: CancellationToken,
 }
@@ -354,6 +398,47 @@ async fn blocking<R: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
+/// What the members `silent` answer, until all have or `answers` ends.
+async fn key_report(mut answers: QueryHandle, mut silent: BTreeSet<String>) -> KeyReport {
+    let mut report = KeyReport {
+        nodes: silent.len(),
+        ..KeyReport::default()
+    };
+    while !silent.is_empty() {
+        match answers.next().await {
+            Some(QueryReply::Response { from, payload }) => {
+                let payload = Zeroizing::new(payload);
+                // Only a member that was asked counts, and once.
+                if silent.remove(&from) {
+                    report.replies.insert(from, KeyReply::read(&payload));
+                }
+            }
+            Some(QueryReply::Ack { .. }) => {}
+            None => break,
+        }
+    }
+    report.silent = silent.into_iter().collect();
+    report
+}
+
+/// Adds the keys of the file at `path` after those of `cfg`; a missing file holds none.
+async fn load_keyring(path: PathBuf, cfg: &mut MemberlistConfig) -> Result<(), PoolError> {
+    match blocking(move || Ok(read_keyring_file(&path))).await? {
+        Ok(file) => {
+            let ring = cfg
+                .framing
+                .keyring
+                .get_or_insert_with(KeyringHandle::default);
+            for k in file.keys() {
+                ring.install(k.clone());
+            }
+        }
+        Err(KeyringFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 impl<T: Transport> Pool<T> {
     /// Starts a pool member on `udp` and `listener` (as [`Memberlist::start`]):
     /// 1. checks `cfg.serf` and loads the keyring file, whose keys follow those of
@@ -385,23 +470,12 @@ impl<T: Transport> Pool<T> {
             snapshot_path,
             keyring_path,
             merge_check,
+            key_queries,
         } = cfg;
         // A zero interval would make the Serf loop spin; checked before the snapshot opens.
         serf_cfg.validate()?;
         if let Some(path) = keyring_path.clone() {
-            match blocking(move || Ok(read_keyring_file(&path))).await? {
-                Ok(file) => {
-                    let ring = memberlist
-                        .framing
-                        .keyring
-                        .get_or_insert_with(KeyringHandle::default);
-                    for k in file.keys() {
-                        ring.install(k.clone());
-                    }
-                }
-                Err(KeyringFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            load_keyring(path, &mut memberlist).await?;
         }
         let (clock, rng) = (env.clock().clone(), env.rng().clone());
         let limits = serf_cfg.limits;
@@ -413,6 +487,9 @@ impl<T: Transport> Pool<T> {
             clock.monotonic(),
         );
         memberlist.meta = serf.set_tags(serf_cfg.tags.clone())?;
+        if key_queries {
+            serf.answer_key_queries();
+        }
         let snapshot = match snapshot_path {
             Some(path) => {
                 let (snap, replay) = blocking(move || Snapshot::open(&path, &limits)).await?;
@@ -439,6 +516,9 @@ impl<T: Transport> Pool<T> {
             path: keyring_path,
             write: Arc::default(),
         };
+        // As many as the query rate lets in at once; what a flood brings on top gets no answer.
+        let waiting = usize::try_from(limits.query_rate).unwrap_or(1);
+        let (keys, asked) = mpsc::channel(waiting.clamp(1, Semaphore::MAX_PERMITS));
         let s = Arc::new(Shared {
             ml,
             serf: d,
@@ -458,12 +538,17 @@ impl<T: Transport> Pool<T> {
             stopped: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             routes: Mutex::default(),
+            keys,
             tasks: TaskTracker::new(),
             stop: stop.clone(),
         });
         let (tx, rx) = mpsc::channel(limits.event_stream.clamp(1, Semaphore::MAX_PERMITS));
         // Not cut at the stop token: it closes the snapshot after its last pass.
         s.tasks.spawn(Arc::clone(&s).run(tx));
+        if key_queries {
+            let k = Arc::clone(&s);
+            s.spawn(async move { k.answer_keys(asked).await });
+        }
         // The snapshot rejoin runs in the background (ruling M4b-Q124).
         let rejoin = s.serf.with(|s| s.rejoin_list());
         if !rejoin.is_empty() {
@@ -622,6 +707,57 @@ impl<T: Transport> Pool<T> {
         payload: &[u8],
         params: QueryParams,
     ) -> Result<QueryHandle, PoolError> {
+        Ok(self.ask(name, payload, params, |_| ())?.0)
+    }
+
+    /// Lists or changes the keys of every member by a keyring query (gossip.md §8.5; unsu
+    /// `docs/protocol/agent-operations.md` §8) and waits until all that are alive now have
+    /// answered, or for `timeout`, by default that of a query (§13.5). `relay` members pass on
+    /// each answer as well.
+    ///
+    /// Members need [`PoolConfig::key_queries`], this one too: one that does not answer is in
+    /// [`KeyReport::silent`]. A change is made by whoever gets the query, also after the timeout
+    /// or when this future is dropped. One that changes to a key this node lacks is in `silent`
+    /// too, as its answer is sealed with that key. To change the key: install it, use it, and remove the old
+    /// one, each only once all members have done the step before; a member that misses one can
+    /// stay out of the pool.
+    ///
+    /// # Errors
+    /// As [`Pool::query`]; [`PoolError::Stopped`] also when the pool stops meanwhile.
+    // ruling: M13 plan (unsu), Task 1: from 10 living members on the default is twice as long, as
+    // for every query; the recorded pools had 3 and 4.
+    pub async fn key_op(
+        &self,
+        op: KeyOp,
+        relay: u8,
+        timeout: Option<Duration>,
+    ) -> Result<KeyReport, PoolError> {
+        let params = QueryParams {
+            relay_factor: relay,
+            timeout,
+            ..QueryParams::default()
+        };
+        let alive = |s: &Serf| -> BTreeSet<String> {
+            let alive = s.members().filter(|m| m.status == MemberStatus::Alive);
+            alive.map(|m| m.name.clone()).collect()
+        };
+        let (answers, asked) = self.ask(op.query(), &op.payload(), params, alive)?;
+        let report = key_report(answers, asked).await;
+        // Only a pool that stopped ends the answers early.
+        if !report.silent.is_empty() && self.s.is_stopped() {
+            return Err(PoolError::Stopped);
+        }
+        Ok(report)
+    }
+
+    /// As [`Pool::query`]; `also` reads Serf in the same moment.
+    fn ask<R>(
+        &self,
+        name: &str,
+        payload: &[u8],
+        params: QueryParams,
+        also: impl FnOnce(&Serf) -> R,
+    ) -> Result<(QueryHandle, R), PoolError> {
         self.s.live()?;
         let cap = self
             .s
@@ -629,7 +765,7 @@ impl<T: Transport> Pool<T> {
             .query_responses
             .clamp(1, Semaphore::MAX_PERMITS);
         let (tx, rx) = mpsc::channel(cap);
-        self.s.with_serf(|s, now| {
+        let also = self.s.with_serf(|s, now| {
             // Under the Serf lock, so no reply to `id` is drained before the route exists.
             let mut routes = self.s.routes();
             if routes.closed {
@@ -637,9 +773,9 @@ impl<T: Transport> Pool<T> {
             }
             let id = s.query(name, payload, params, now)?;
             routes.map.insert(id, tx);
-            Ok(())
+            Ok(also(s))
         })?;
-        Ok(QueryHandle { rx })
+        Ok((QueryHandle { rx }, also))
     }
 
     /// Answers a query from the event stream (gossip.md §13.5), sent best-effort.
@@ -804,6 +940,36 @@ impl<T: Transport> Shared<T> {
         });
     }
 
+    /// Answers the keyring queries one after the other, as each changes the ring and its file.
+    async fn answer_keys(&self, mut asked: mpsc::Receiver<QueryRequest>) {
+        while let Some(q) = asked.recv().await {
+            if KeyOp::is_use(&q.name) {
+                self.query_sent(&q).await;
+            }
+            let reply = self.keyring.answer(&q).await;
+            let send = |r: &KeyReply| self.with_serf(|s, now| s.answer_key(&q, &r.payload(), now));
+            if let Err(SerfError::ResponseTooLarge { .. }) = send(&reply) {
+                // unsu text
+                let n = reply.keys.len();
+                let why = format!("the list of {n} keys does not fit an answer");
+                let _ = send(&KeyReply::refused(why));
+            }
+        }
+    }
+
+    /// Waits until an own query `q` went out, at most half of its time. A node that uses a new
+    /// key before that seals the query with it, and a member without the key cannot refuse.
+    async fn query_sent(&self, q: &QueryRequest) {
+        let now = self.clock.monotonic();
+        let end = now.saturating_add(q.deadline.saturating_sub(now) / 2);
+        while self.serf.with(|s| s.query_waits(q)) {
+            let left = end.saturating_sub(self.clock.monotonic());
+            if left.is_zero() || !self.pause(self.gossip_interval.min(left)).await {
+                return;
+            }
+        }
+    }
+
     /// Waits until the intent `id` went out or the broadcast timeout passed, checking every
     /// gossip interval (gossip.md §13.3); returns early when the pool stops.
     async fn wait_intent(&self, id: Option<BroadcastId>) {
@@ -880,6 +1046,9 @@ impl<T: Transport> Shared<T> {
         let routes: Vec<QueryId> = self.routes().map.keys().copied().collect();
         let (events, actions, replies, done) = self.serf.with(|s| {
             records.extend(std::iter::from_fn(|| s.poll_snapshot()));
+            while let Some(q) = s.poll_key_request() {
+                let _ = self.keys.try_send(q);
+            }
             let events: Vec<SerfEvent> = std::iter::from_fn(|| s.poll_event()).collect();
             let actions: Vec<SerfAction> = std::iter::from_fn(|| s.poll_action()).collect();
             let replies: Vec<(QueryId, QueryReply)> =
@@ -1036,11 +1205,8 @@ mod tests {
         }
     }
 
-    // req: WIRE-002
-    #[tokio::test]
-    async fn dropped_join_clears_the_ignore_old_mark() {
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let to = silent.local_addr().unwrap().to_string();
+    /// Pool `a` on a free loopback port.
+    async fn start() -> Pool<TokioTransport> {
         let (udp, listener, port) = loop {
             let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let port = TokioTransport.udp_local_addr(&udp).unwrap().port();
@@ -1063,16 +1229,17 @@ mod tests {
         serf.ignore_old_events_on_join = true;
         let cfg = PoolConfig::new(ml, serf);
         let env = Env::system().unwrap();
-        let (pool, _events) = Pool::start(
-            TokioTransport,
-            udp,
-            listener,
-            cfg,
-            env,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let stop = CancellationToken::new();
+        let started = Pool::start(TokioTransport, udp, listener, cfg, env, stop).await;
+        started.unwrap().0
+    }
+
+    // req: WIRE-002
+    #[tokio::test]
+    async fn dropped_join_clears_the_ignore_old_mark() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = silent.local_addr().unwrap().to_string();
+        let pool = start().await;
         let mark = |p: &Pool<TokioTransport>| p.s.serf.with(|s| s.join_ignore_old());
         let addrs = [to];
         let mut join = Box::pin(pool.join(&addrs));
@@ -1086,6 +1253,46 @@ mod tests {
         assert!(!mark(&pool));
         assert!(pool.join(&["127.0.0.1:1".to_owned()]).await.is_err());
         assert!(!mark(&pool));
+        pool.shutdown().await;
+    }
+
+    // req: SEC-002
+    #[tokio::test]
+    async fn an_answer_of_a_stranger_does_not_count() {
+        let (tx, rx) = mpsc::channel(8);
+        let answer = |from: &str, r: &KeyReply| QueryReply::Response {
+            from: from.to_owned(),
+            payload: r.payload().to_vec(),
+        };
+        for reply in [
+            answer("stranger", &KeyReply::done()),
+            QueryReply::Ack { from: "b".into() },
+            answer("a", &KeyReply::refused("no")),
+            answer("a", &KeyReply::done()),
+        ] {
+            tx.send(reply).await.unwrap();
+        }
+        drop(tx);
+        let asked = ["a", "b"].map(str::to_owned).into();
+        let got = key_report(QueryHandle { rx }, asked).await;
+        assert_eq!((got.nodes, got.silent), (2, vec!["b".to_owned()]));
+        let one = BTreeMap::from([("a".to_owned(), KeyReply::refused("no"))]);
+        assert_eq!(got.replies, one);
+    }
+
+    // req: SEC-002
+    #[tokio::test]
+    async fn a_pool_that_stops_ends_the_wait_for_key_answers() {
+        // Without `key_queries` not even this member answers.
+        let pool = start().await;
+        let wait = pool.key_op(KeyOp::List, 0, Some(T));
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pool.s.stop.cancel();
+        };
+        let both = async { tokio::join!(wait, stop) };
+        let (got, ()) = tokio::time::timeout(T / 2, both).await.unwrap();
+        assert!(matches!(got, Err(PoolError::Stopped)), "{got:?}");
         pool.shutdown().await;
     }
 }

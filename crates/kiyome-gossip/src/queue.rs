@@ -8,12 +8,23 @@ use std::ops::Bound;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BroadcastId(u64);
 
-#[derive(Debug)]
 struct Entry {
     id: u64,
     name: Option<String>,
     msg: Vec<u8>,
     transmits: u32,
+}
+
+/// Without the message, which can hold a gossip key.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("len", &self.msg.len())
+            .field("transmits", &self.transmits)
+            .finish()
+    }
 }
 
 impl Entry {
