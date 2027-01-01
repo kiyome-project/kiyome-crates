@@ -184,6 +184,44 @@ fn a_join_during_the_leave_does_not_undo_it() {
     assert_eq!(c.peers[0].status_of("n1"), Some(MemberStatus::Left));
 }
 
+// As above, with a join of the leaving node itself, and one when it has left.
+// req: WIRE-002
+#[test]
+fn an_own_join_during_or_after_the_leave_does_not_undo_it() {
+    for after in [Some(0), Some(100), Some(300), None] {
+        let mut c = converged(3);
+        let addr = vec![c.peers[0].host.clone()];
+        let to = addr.clone();
+        let (left, joined) = c.call(2, move |p| async move {
+            if let Some(after) = after {
+                let join = async {
+                    tokio::time::sleep(Duration::from_millis(after)).await;
+                    p.join(&to).await
+                };
+                tokio::join!(p.leave(), join)
+            } else {
+                (p.leave().await, p.join(&to).await)
+            }
+        });
+        left.unwrap();
+        assert_eq!(joined.unwrap(), 1);
+        // At once: as long as it runs, the others can still ask it.
+        c.shutdown(2);
+        c.run_for(30 * S);
+        for p in &c.peers[..2] {
+            assert_eq!(p.status_of("n2"), Some(MemberStatus::Left), "{after:?}");
+            let failed = p.events_where(|e| is_member_event(e, "n2", failed_of));
+            assert!(failed.is_empty(), "{after:?}: {failed:?}");
+        }
+        // Started again it is a member as any other.
+        c.restart(2);
+        c.join(2, &[&addr[0]]).unwrap();
+        let (who, names) = (all(3), c.names(&all(3)));
+        let back = c.run_until(LIMIT, |c| c.all_alive(&who, &names));
+        assert!(back.is_some(), "back, {after:?}");
+    }
+}
+
 // req: WIRE-002
 #[test]
 fn crashed_member_is_failed_then_reaped() {

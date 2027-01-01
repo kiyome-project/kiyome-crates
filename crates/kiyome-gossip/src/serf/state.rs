@@ -1614,12 +1614,16 @@ impl Serf {
     }
 
     /// Sends the join intent after a successful join (gossip.md §13.3): `LTime` is the member
-    /// clock, which then witnesses it; it is applied locally and queued.
+    /// clock, which then witnesses it; it is applied locally and queued. Nothing once a leave has
+    /// begun: the others would take the node for alive again, and for failed when it goes.
     ///
     /// # Errors
     /// [`SerfError::ClockExhausted`] when the member clock is above `u64::MAX - 2^32`
     /// (ruling M4b-Q102); nothing changes.
     pub fn join_intent(&mut self, now: Duration) -> Result<(), SerfError> {
+        if self.lifecycle != Lifecycle::Alive {
+            return Ok(());
+        }
         self.local_intent_allowed()?;
         let j = JoinIntent {
             ltime: self.member_clock.time(),
