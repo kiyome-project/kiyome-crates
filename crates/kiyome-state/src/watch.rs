@@ -289,3 +289,25 @@ impl Future for Watch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: STS-3 (a watch that registers between the publish of a commit and its wakeups has seen
+    // the change, and waits for the next one)
+    #[test]
+    fn a_watch_from_after_the_publish_waits_for_the_next_commit() {
+        let hub = Hub::default();
+        let mut set = WatchSet::new();
+        set.table(0_u8);
+        let [before, after] = [4, 5].map(|index| Watch::new(&hub, &set, index));
+        hub.fire(&set.slots, 5);
+        assert!(before.waiter.is_fired());
+        assert!(!after.waiter.is_fired());
+        assert_eq!(hub.registered(), 1);
+        hub.fire(&set.slots, 6);
+        assert!(after.waiter.is_fired());
+        assert_eq!(hub.registered(), 0);
+    }
+}
