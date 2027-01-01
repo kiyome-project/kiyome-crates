@@ -72,6 +72,33 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// As redb does: a file system without locks is used without one.
+fn lock(tried: Result<(), TryLockError>) -> Result<(), StoreError> {
+    match tried {
+        Err(TryLockError::WouldBlock) => Err(DatabaseError::DatabaseAlreadyOpen.into()),
+        Err(TryLockError::Error(e)) if e.kind() != io::ErrorKind::Unsupported => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the file at `path`. The error for a link to nothing says where it leads.
+fn open_file(path: &Path) -> Result<Database, StoreError> {
+    if let Ok(target) = fs::read_link(path)
+        && !path.try_exists()?
+    {
+        let text = format!(
+            "{} is a link to {}, which is not there",
+            path.display(),
+            target.display()
+        );
+        return Err(io::Error::new(io::ErrorKind::NotFound, text).into());
+    }
+    let db = Database::open(path)?;
+    // One of an older version can be cut short before its tables.
+    make_tables(&db)?;
+    Ok(db)
+}
+
 /// Makes the file under another name first, so that one cut short (a full disk, a crash) is never
 /// taken for a damaged log. `None` if another process has just made it.
 fn create<B: StorageBackend>(
@@ -88,10 +115,7 @@ fn create<B: StorageBackend>(
         .truncate(false)
         .open(&tmp)?;
     // Held until the file has its name: nobody else empties it.
-    file.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => DatabaseError::DatabaseAlreadyOpen.into(),
-        TryLockError::Error(e) => StoreError::from(e),
-    })?;
+    lock(file.try_lock())?;
     if exists(path)? {
         return Ok(None);
     }
@@ -99,8 +123,6 @@ fn create<B: StorageBackend>(
     let db = Database::builder().create_with_backend(backend(file)?)?;
     make_tables(&db)?;
     fs::rename(&tmp, path)?;
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
     Ok(Some(db))
 }
 
@@ -157,14 +179,11 @@ where
         } else {
             create(path, FileBackend::new)?
         };
-        let db = if let Some(db) = new {
-            db
-        } else {
-            let db = Database::open(path)?;
-            // One of an older version can be cut short before its tables.
-            make_tables(&db)?;
-            db
-        };
+        let db = new.map_or_else(|| open_file(path), Ok)?;
+        // Also for a file that was there: a start can end between the rename and this, and if the
+        // rename is lost, the next start empties the file with the vote in it.
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(Self {
             db: Arc::new(db),
             _types: PhantomData,
@@ -565,7 +584,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, gone) = (dir.path().join("raft.redb"), dir.path().join("gone"));
         std::os::unix::fs::symlink(&gone, &path).unwrap();
-        RedbLogStore::<KvConfig>::open(&path).unwrap_err();
+        let why = RedbLogStore::<KvConfig>::open(&path)
+            .unwrap_err()
+            .to_string();
+        for file in [&path, &gone] {
+            assert!(why.contains(file.to_str().unwrap()), "{why}");
+        }
         assert_eq!(fs::read_link(&path).unwrap(), gone);
         assert!(!gone.exists());
     }
@@ -628,6 +652,14 @@ mod tests {
             StoreError::Db(redb::Error::DatabaseAlreadyOpen)
         ));
         assert_eq!(fs::read(&tmp).unwrap(), b"half");
+    }
+
+    // req: RFT-003 (a file system without locks takes a log; any other failure of the lock does not)
+    #[test]
+    fn a_missing_lock_is_no_error_where_there_are_none() {
+        let error = |kind: io::ErrorKind| Err(TryLockError::Error(kind.into()));
+        assert!(lock(error(io::ErrorKind::Unsupported)).is_ok());
+        assert!(lock(error(io::ErrorKind::Other)).is_err());
     }
 
     // req: RFT-003 (a file that kiyome-raft up to 0.20 made under its final name, also one cut
