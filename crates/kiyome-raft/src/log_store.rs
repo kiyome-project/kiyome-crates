@@ -3,7 +3,10 @@
 //! Every write is one redb transaction committed with immediate durability, so
 //! when a method returns (or the flush callback fires) the data is on disk.
 
+use std::ffi::OsString;
 use std::fmt::Debug;
+use std::fs::{self, File, TryLockError};
+use std::io;
 use std::marker::PhantomData;
 use std::ops::RangeBounds;
 use std::path::Path;
@@ -13,7 +16,10 @@ use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{
     AnyError, LogId, OptionalSend, RaftLogId, RaftTypeConfig, StorageError, StorageIOError, Vote,
 };
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::backends::FileBackend;
+use redb::{
+    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -52,6 +58,59 @@ from_redb!(
     redb::CommitError
 );
 
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Db(redb::Error::Io(e))
+    }
+}
+
+/// Whether `path` is there, be it a link to a file that is not, say on a disk not mounted.
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        found => found.map(|_| true),
+    }
+}
+
+/// Makes the file under another name first, so that one cut short (a full disk, a crash) is never
+/// taken for a damaged log. `None` if another process has just made it.
+fn create<B: StorageBackend>(
+    path: &Path,
+    backend: impl FnOnce(File) -> Result<B, DatabaseError>,
+) -> Result<Option<Database>, StoreError> {
+    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+    name.push(".new");
+    let tmp = path.with_file_name(name);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&tmp)?;
+    // Held until the file has its name: nobody else empties it.
+    file.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => DatabaseError::DatabaseAlreadyOpen.into(),
+        TryLockError::Error(e) => StoreError::from(e),
+    })?;
+    if exists(path)? {
+        return Ok(None);
+    }
+    file.set_len(0)?;
+    let db = Database::builder().create_with_backend(backend(file)?)?;
+    make_tables(&db)?;
+    fs::rename(&tmp, path)?;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(Some(db))
+}
+
+fn make_tables(db: &Database) -> Result<(), StoreError> {
+    let txn = db.begin_write()?;
+    txn.open_table(LOGS)?;
+    txn.open_table(META)?;
+    Ok(txn.commit()?)
+}
+
 fn read_err<NID: openraft::NodeId>(e: &StoreError) -> StorageError<NID> {
     StorageIOError::read_logs(AnyError::new(e)).into()
 }
@@ -86,16 +145,26 @@ where
     C: RaftTypeConfig,
     C::Entry: Serialize + DeserializeOwned,
 {
-    /// Opens (or creates) the store at `path`.
+    /// Opens the store at `path`, or creates it if there is no file: as `<path>.new`, which gets
+    /// its name once it is complete. A file that is there is never begun anew, also if it is empty.
     ///
     /// # Errors
-    /// Fails if the database cannot be opened or initialised.
+    /// Fails if the database cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let db = Database::create(path)?;
-        let txn = db.begin_write()?;
-        txn.open_table(LOGS)?;
-        txn.open_table(META)?;
-        txn.commit()?;
+        let path = path.as_ref();
+        let new = if exists(path)? {
+            None
+        } else {
+            create(path, FileBackend::new)?
+        };
+        let db = if let Some(db) = new {
+            db
+        } else {
+            let db = Database::open(path)?;
+            // One of an older version can be cut short before its tables.
+            make_tables(&db)?;
+            db
+        };
         Ok(Self {
             db: Arc::new(db),
             _types: PhantomData,
@@ -270,6 +339,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use openraft::{CommittedLeaderId, Entry, EntryPayload};
 
     use super::*;
@@ -286,6 +358,9 @@ mod tests {
         assert!(matches!(err, StoreError::Db(_)));
         assert!(err.to_string().starts_with("redb: "));
         assert!(format!("{:?}", open(&dir)).starts_with("RedbLogStore"));
+        // Nor does a path whose file cannot even be looked for count as a new one.
+        let below = dir.path().join("raft.redb/raft.redb");
+        RedbLogStore::<KvConfig>::open(below).unwrap_err();
     }
 
     #[tokio::test]
@@ -358,5 +433,222 @@ mod tests {
             store.get_log_state().await.unwrap().last_log_id,
             Some(log_id)
         );
+    }
+
+    /// A disk on which each change fails from the `left`th on.
+    #[derive(Debug)]
+    struct Disk {
+        file: FileBackend,
+        left: AtomicUsize,
+    }
+
+    impl Disk {
+        fn change(&self) -> io::Result<()> {
+            let left = self.left.load(Ordering::Relaxed);
+            if left == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.left.store(left - 1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl StorageBackend for Disk {
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.file.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.change()?;
+            self.file.set_len(len)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.change()?;
+            self.file.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.change()?;
+            self.file.write(offset, data)
+        }
+    }
+
+    // req: RFT-003 (a start on a full disk leaves no file that the next one refuses)
+    #[test]
+    fn a_creation_that_fails_is_begun_anew() {
+        for left in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("raft.redb");
+            let made = create(&path, |file| {
+                Ok(Disk {
+                    file: FileBackend::new(file)?,
+                    left: left.into(),
+                })
+            });
+            let done = made.is_ok();
+            assert_eq!(path.exists(), done, "{left}");
+            drop(made);
+            open(&dir);
+            assert!(!dir.path().join("raft.redb.new").exists(), "{left}");
+            if done {
+                assert!(left > 5, "{left}");
+                break;
+            }
+        }
+    }
+
+    // req: RFT-003 (what a start before left unfinished is no log, whatever is in it)
+    #[test]
+    fn an_unfinished_file_is_begun_anew() {
+        for left in [vec![], vec![0; 73_728], vec![0xa5; 100_000]] {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = dir.path().join("raft.redb.new");
+            fs::write(&tmp, left).unwrap();
+            open(&dir);
+            assert!(!tmp.exists());
+        }
+    }
+
+    /// The bytes of a log with a vote and 200 entries.
+    fn log_file(dir: &tempfile::TempDir) -> Vec<u8> {
+        let store = open(dir);
+        store.write_meta(KEY_VOTE, &Vote::<u64>::new(2, 1)).unwrap();
+        for index in 1..=200 {
+            store
+                .append_entries([Entry::<KvConfig> {
+                    log_id: LogId::new(CommittedLeaderId::new(2, 1), index),
+                    payload: EntryPayload::Blank,
+                }])
+                .unwrap();
+        }
+        drop(store);
+        fs::read(dir.path().join("raft.redb")).unwrap()
+    }
+
+    // req: RFT-003 (a log that is damaged, or lost but for its name, is never begun anew: the
+    // server would forget its vote and entries it has confirmed)
+    #[test]
+    fn a_damaged_log_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = log_file(&dir);
+        let path = dir.path().join("raft.redb");
+        let zeros = |n: usize| [vec![0; n], whole[n..].to_vec()].concat();
+        for (what, bytes) in [
+            ("empty", vec![]),
+            ("no beginning", zeros(4096)),
+            ("all zeros", zeros(whole.len())),
+            ("half", whole[..whole.len() / 2].to_vec()),
+            ("one page", whole[..4096].to_vec()),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let err = RedbLogStore::<KvConfig>::open(&path).unwrap_err();
+            let why = err.to_string();
+            assert!(why.starts_with("redb: "), "{what}: {why}");
+            assert_eq!(why.contains("is empty"), bytes.is_empty(), "{what}: {why}");
+            assert!(fs::read(&path).unwrap() == bytes, "{what}");
+        }
+
+        // redb trusts the pages of a file that was closed cleanly, and panics at such a one.
+        let junk: Vec<u8> = (0..=250).cycle().take(24_576).collect();
+        let bytes = [&whole[..16_384], &junk, &whole[40_960..]].concat();
+        fs::write(&path, bytes).unwrap();
+        let opened = std::panic::catch_unwind(|| RedbLogStore::<KvConfig>::open(&path).is_ok());
+        assert!(!opened.unwrap_or(false));
+        assert_eq!(fs::read(&path).unwrap()[16_384..40_960], junk);
+    }
+
+    // req: RFT-003 (a link to a file that is not there, say on a disk not mounted, is not replaced)
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_lost_log_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, gone) = (dir.path().join("raft.redb"), dir.path().join("gone"));
+        std::os::unix::fs::symlink(&gone, &path).unwrap();
+        RedbLogStore::<KvConfig>::open(&path).unwrap_err();
+        assert_eq!(fs::read_link(&path).unwrap(), gone);
+        assert!(!gone.exists());
+    }
+
+    // req: RFT-003 (of two starts at once one has the log, and the other changes nothing in it)
+    #[test]
+    fn two_starts_at_once_make_one_log() {
+        for round in 0..100 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("raft.redb");
+            let both = Barrier::new(2);
+            let start = |id: u64| {
+                both.wait();
+                let store = RedbLogStore::<KvConfig>::open(&path)?;
+                store.write_meta(KEY_VOTE, &Vote::<u64>::new(1, id))?;
+                Ok::<_, StoreError>((id, store))
+            };
+            let stores = std::thread::scope(|s| {
+                [1, 2]
+                    .map(|id| s.spawn(move || start(id)))
+                    .map(|t| t.join().unwrap())
+            });
+            let in_use =
+                |e: &StoreError| matches!(e, StoreError::Db(redb::Error::DatabaseAlreadyOpen));
+            let won: Vec<u64> = stores
+                .iter()
+                .filter_map(|s| match s {
+                    Ok((id, _)) => Some(*id),
+                    Err(e) => {
+                        assert!(in_use(e), "{round}: {e}");
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(won.len(), 1, "{round}");
+            drop(stores);
+            let vote = open(&dir).read_meta::<Vote<u64>>(KEY_VOTE).unwrap();
+            assert_eq!(vote, Some(Vote::new(1, won[0])), "{round}");
+        }
+    }
+
+    // req: RFT-003 (the look under the lock: a start that saw no log just before another made it)
+    #[test]
+    fn a_log_made_meanwhile_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = log_file(&dir);
+        let path = dir.path().join("raft.redb");
+        assert!(create(&path, FileBackend::new).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), whole);
+
+        // Nor is one emptied that another process is making.
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("raft.redb.new");
+        fs::write(&tmp, b"half").unwrap();
+        let other = File::open(&tmp).unwrap();
+        other.try_lock().unwrap();
+        let err = RedbLogStore::<KvConfig>::open(dir.path().join("raft.redb")).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Db(redb::Error::DatabaseAlreadyOpen)
+        ));
+        assert_eq!(fs::read(&tmp).unwrap(), b"half");
+    }
+
+    // req: RFT-003 (a file that kiyome-raft up to 0.20 made under its final name, also one cut
+    // short before its tables were there)
+    #[test]
+    fn a_file_of_an_older_version_opens() {
+        for tables in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::create(dir.path().join("raft.redb")).unwrap();
+            if tables {
+                let txn = db.begin_write().unwrap();
+                txn.open_table(LOGS).unwrap();
+                let vote = postcard::to_stdvec(&Vote::<u64>::new(3, 1)).unwrap();
+                let mut meta = txn.open_table(META).unwrap();
+                meta.insert(KEY_VOTE, vote.as_slice()).unwrap();
+                drop(meta);
+                txn.commit().unwrap();
+            }
+            drop(db);
+            let vote = open(&dir).read_meta::<Vote<u64>>(KEY_VOTE).unwrap();
+            assert_eq!(vote, tables.then(|| Vote::new(3, 1)));
+        }
     }
 }
