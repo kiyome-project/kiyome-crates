@@ -16,7 +16,8 @@
 # Env: NETWORK=<podman network> joins it; IP=<addr> (needs NETWORK=) sets a static address;
 #      DNS_SEARCH=<domain> sets --dns-search (default ".": the host's search domains stay out).
 #      Podman adds a domain to those of the host, it does not replace them, but on an --internal network;
-#      MEMORY=<size> limits the container's memory, without swap.
+#      MEMORY=<size> limits the container's memory, without swap;
+#      CPUS=<number> limits its CPU time to that of so many cores.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -36,7 +37,7 @@ die() {
 }
 
 usage() {
-    sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '5,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Read `key = "value"` from a flat TOML file.
@@ -181,6 +182,12 @@ run_in_container() {
     if [ -n "${MEMORY:-}" ]; then
         set -- --memory "$MEMORY" --memory-swap "$MEMORY" "$@"
     fi
+    if [ -n "${CPUS:-}" ]; then
+        set -- --cpus "$CPUS" "$@"
+    fi
+    # Gives way to other containers and programs when the CPU is busy: an eighth of the usual weight. In CI nothing
+    # runs beside it, and not every host there may set this.
+    [ -n "${CI:-}" ] || set -- --cpu-shares 128 "$@"
     # NETWORK=<podman network> joins a compose network (recorders talk to reference services by name).
     if [ -n "${NETWORK:-}" ]; then
         set -- --network "$NETWORK" "$@"
